@@ -36,6 +36,11 @@ pub(crate) fn validate_schedule_definition(
         .validate()
         .map_err(|error| ScheduleDefinitionValidationError::Invalid(error.into()))?;
     match &definition.action {
+        ScheduledAction::NetfactCollect { .. } => {
+            return Err(ScheduleDefinitionValidationError::Invalid(anyhow!(
+                "collection schedules are managed through netfact bindings"
+            )));
+        }
         ScheduledAction::Orchestrate { template_name, .. } => {
             if content_store::load_orchestration_template(template_name)
                 .map_err(ScheduleDefinitionValidationError::Infrastructure)?

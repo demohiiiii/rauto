@@ -30,6 +30,7 @@ mod execute;
 pub(crate) mod interactive_templates;
 mod json_templates;
 mod maintenance;
+mod netfact;
 mod profiles;
 mod replay;
 mod runtime;
@@ -98,6 +99,14 @@ pub use maintenance::{
     download_backup, download_connection_import_template, download_credential_import_template,
     get_task_run_detail, health, list_backups, list_blacklist_patterns, list_task_runs,
     restore_backup,
+};
+pub use netfact::{bind_normalizer, get_normalizer, list_normalizers, register_normalizer};
+pub use netfact::{
+    collect_binding, delete_binding, discard_delivery, inherit_binding, list_bindings,
+    list_deliveries, list_sinks, retry_delivery, status, upsert_binding,
+};
+pub use netfact::{
+    delete_binding_rule, list_binding_rules, preview_binding_rule, upsert_binding_rule,
 };
 pub use profiles::{
     create_or_update_custom_profile, delete_custom_profile, diagnose_profile,
@@ -179,3 +188,8 @@ fn saved_connection_detail_response(
 
 #[cfg(test)]
 mod tests;
+
+mod timers;
+pub use timers::{
+    create_timer, delete_timer, disable_timer, enable_timer, get_timer, list_timers, update_timer,
+};

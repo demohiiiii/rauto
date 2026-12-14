@@ -106,6 +106,10 @@ pub enum Commands {
     /// Fetch device configurations and manage config fetch commands
     Config(ConfigCmd),
 
+    /// Manage device bindings and track delivery of collected data
+    #[command(subcommand)]
+    Netfact(NetfactCommands),
+
     /// Manage custom TextFSM templates and profile command mappings
     #[command(subcommand)]
     Textfsm(TextfsmCommands),
@@ -118,13 +122,17 @@ pub enum Commands {
     #[command(subcommand)]
     Schedule(ScheduleCommands),
 
+    /// Manage reusable collection and task timers
+    #[command(subcommand)]
+    Timer(TimerCommands),
+
     /// Start web service with visual UI
     Web(WebArgs),
 
     /// Run the local execution service (use a service manager to keep it in the background)
     Serve(WebArgs),
 
-    /// Start managed agent service for rauto-manager
+    /// Start an Agent that receives tasks over an outbound gRPC channel
     Agent(AgentArgs),
 
     /// Inspect, manage, and replay session records; defaults to the most recent record
@@ -136,6 +144,174 @@ pub enum Commands {
 
     /// Generate static shell completions for commands and options
     Completion(super::completion::CompletionArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetfactCommands {
+    /// Collect one bound configuration or operational dataset and durably enqueue it
+    Collect {
+        connection_name: String,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+        #[arg(long, default_value = "running")]
+        kind: String,
+    },
+    /// Manage collector-side TextFSM and Rhai normalizers
+    #[command(subcommand)]
+    Normalizer(NetfactNormalizerCommands),
+    /// Manage dynamic bindings by inventory groups, labels and device facts
+    #[command(subcommand)]
+    Rule(NetfactRuleCommands),
+    /// Remove a single-device mapping or opt-out and inherit matching rules
+    Inherit {
+        connection_name: String,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+    },
+    /// List device bindings, including disabled bindings
+    Bindings {
+        #[arg(long)]
+        sink_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create, update or re-enable a saved connection's running-configuration binding
+    Bind {
+        /// Existing saved rauto connection name
+        connection_name: String,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+        /// Device ID in the target space (defaults to the saved connection name)
+        #[arg(long)]
+        device_id: Option<String>,
+        /// Source connection identity (defaults to the saved connection name)
+        #[arg(long)]
+        connection_id: Option<String>,
+        /// Show object to collect, or running for the full configuration
+        #[arg(long, default_value = "running")]
+        kind: String,
+        /// Format bound to a collector-side normalizer
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        json: bool,
+        /// Reusable timer ID; omit for manual collection only
+        #[arg(long)]
+        timer_id: Option<String>,
+    },
+    /// Disable a binding while retaining queued reports and delivery history
+    Unbind {
+        connection_name: String,
+        #[arg(long, default_value = "running")]
+        kind: String,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+    },
+    /// Inspect the local queue, retry reasons, and the last acceptance and publication times
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and recover durable deliveries that require operator action
+    #[command(subcommand)]
+    Deliveries(NetfactDeliveryCommands),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetfactDeliveryCommands {
+    /// List recent durable deliveries, including blocked and terminal states
+    List {
+        #[arg(long)]
+        sink_id: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        #[arg(long)]
+        blocked_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retry a blocked delivery without changing its immutable report
+    Retry {
+        id: i64,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+    },
+    /// Permanently discard a blocked delivery while retaining its audit state
+    Discard {
+        id: i64,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetfactNormalizerCommands {
+    /// List immutable definitions and active profile/format bindings
+    List,
+    /// Show the complete definition, including TextFSM and Rhai source, as JSON
+    Show {
+        id: String,
+        #[arg(long)]
+        version: String,
+    },
+    /// Register a normalizer definition from a JSON package
+    Register { file: std::path::PathBuf },
+    /// Select an installed normalizer version for a profile and format
+    Bind {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        normalizer_id: String,
+        #[arg(long)]
+        version: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetfactRuleCommands {
+    /// List rules and current match, effective and conflict counts
+    List {
+        #[arg(long)]
+        sink_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save and enable a rule; selectors of different categories are intersected
+    Set {
+        id: String,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+        #[arg(long = "group")]
+        groups: Vec<String>,
+        #[arg(long = "label", alias = "tag")]
+        labels: Vec<String>,
+        #[arg(long)]
+        vendor_regex: Option<String>,
+        #[arg(long)]
+        model_regex: Option<String>,
+        #[arg(long)]
+        version_regex: Option<String>,
+        #[arg(long)]
+        format: String,
+        /// Preview matches without saving the rule
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        json: bool,
+        /// Reusable timer ID for automatic collection of matching devices
+        #[arg(long)]
+        timer_id: Option<String>,
+    },
+    /// Disable future captures from a rule; retain queued reports
+    Disable {
+        id: String,
+        #[arg(long, default_value = "primary")]
+        sink_id: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -2191,4 +2367,222 @@ mod tests {
         };
         assert_eq!(args.run.max_parallel, None);
     }
+
+    #[test]
+    fn netfact_delivery_commands_require_a_reason_for_discard() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["rauto", "netfact", "deliveries"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["list", "--blocked-only", "--json"]).is_ok());
+        assert!(parse(&["retry", "42"]).is_ok());
+        assert!(parse(&["discard", "42"]).is_err());
+        assert!(parse(&["discard", "42", "--reason", "replaced"]).is_ok());
+    }
+
+    #[test]
+    fn service_netfact_destination_is_parsed_as_startup_configuration() {
+        for service in ["web", "serve", "agent"] {
+            for password_mode in [false, true] {
+                let mut options = vec![
+                    "rauto",
+                    service,
+                    "--netfact-endpoint",
+                    "https://netfact.example:50051",
+                    "--netfact-space",
+                    "east",
+                ];
+                if password_mode {
+                    options.extend([
+                        "--netfact-username",
+                        "rauto-east",
+                        "--netfact-password-env",
+                        "NETFACT_PASSWORD",
+                    ]);
+                } else {
+                    options.extend(["--netfact-agent-id", "rauto-east"]);
+                }
+                let cli = Cli::try_parse_from(options).unwrap();
+                let netfact = match cli.command {
+                    Commands::Web(args) | Commands::Serve(args) => args.netfact,
+                    Commands::Agent(args) => args.netfact,
+                    _ => panic!("service command expected"),
+                };
+                let sink = netfact.build_sink().unwrap().unwrap();
+                assert_eq!(sink.id, "primary");
+                assert_eq!(sink.space_id, "east");
+                assert!(!sink.create_space);
+                assert!(!sink.allow_insecure);
+                if !password_mode {
+                    assert_eq!(
+                        sink.auth,
+                        Some(crate::domain::netfact::Authentication::None {
+                            agent_id: "rauto-east".into(),
+                        })
+                    );
+                }
+                assert_eq!(
+                    matches!(
+                        sink.auth,
+                        Some(crate::domain::netfact::Authentication::Password { .. })
+                    ),
+                    password_mode
+                );
+            }
+        }
+
+        let cli = Cli::try_parse_from([
+            "rauto",
+            "web",
+            "--netfact-endpoint",
+            "https://netfact.example:50051",
+            "--netfact-space",
+            "east",
+        ])
+        .expect("argument parsing does not require auth values");
+        let Commands::Web(args) = cli.command else {
+            panic!("expected web command");
+        };
+        let sink = args.netfact.build_sink().unwrap().unwrap();
+        let hostname = hostname::get().unwrap();
+        assert_eq!(
+            sink.auth,
+            Some(crate::domain::netfact::Authentication::None {
+                agent_id: crate::domain::netfact::agent_id_from_hostname(
+                    &hostname.to_string_lossy()
+                )
+                .unwrap(),
+            })
+        );
+
+        let cli = Cli::try_parse_from(["rauto", "web"]).unwrap();
+        let Commands::Web(args) = cli.command else {
+            panic!("expected web command");
+        };
+        assert!(args.netfact.build_sink().unwrap().is_none());
+    }
+
+    #[test]
+    fn netfact_startup_rejects_partial_and_conflicting_authentication() {
+        for credentials in [
+            vec!["--netfact-username", "agent"],
+            vec!["--netfact-password-env", "NETFACT_PASSWORD"],
+            vec![
+                "--netfact-agent-id",
+                "agent",
+                "--netfact-username",
+                "agent",
+                "--netfact-password-env",
+                "NETFACT_PASSWORD",
+            ],
+        ] {
+            let mut options = vec![
+                "rauto",
+                "serve",
+                "--netfact-endpoint",
+                "https://netfact.example:50051",
+                "--netfact-space",
+                "east",
+            ];
+            options.extend(credentials);
+            assert!(Cli::try_parse_from(options).is_err());
+        }
+        for options in [
+            vec![
+                "rauto",
+                "serve",
+                "--netfact-space",
+                "east",
+                "--netfact-agent-id",
+                "agent",
+            ],
+            vec![
+                "rauto",
+                "serve",
+                "--netfact-endpoint",
+                "https://netfact.example:50051",
+                "--netfact-agent-id",
+                "agent",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(options).unwrap();
+            let Commands::Serve(args) = cli.command else {
+                panic!("serve expected")
+            };
+            assert!(args.netfact.build_sink().is_err());
+        }
+    }
+
+    #[test]
+    fn netfact_startup_allows_plaintext_for_a_remote_endpoint_without_extra_options() {
+        let cli = Cli::try_parse_from([
+            "rauto",
+            "serve",
+            "--netfact-endpoint",
+            "http://192.0.2.10:50051",
+            "--netfact-space",
+            "east",
+            "--netfact-agent-id",
+            "rauto-east",
+        ])
+        .unwrap();
+        let Commands::Serve(args) = cli.command else {
+            panic!("serve expected");
+        };
+        let sink = args.netfact.build_sink().unwrap().unwrap();
+        assert_eq!(sink.endpoint, "http://192.0.2.10:50051");
+        assert!(sink.allow_insecure);
+    }
+
+    #[test]
+    fn netfact_space_creation_requires_explicit_startup_opt_in() {
+        for service in ["web", "serve", "agent"] {
+            let cli = Cli::try_parse_from([
+                "rauto",
+                service,
+                "--netfact-endpoint",
+                "http://127.0.0.1:50051",
+                "--netfact-space",
+                "east",
+                "--netfact-create-space",
+            ])
+            .unwrap();
+            let netfact = match cli.command {
+                Commands::Web(args) | Commands::Serve(args) => args.netfact,
+                Commands::Agent(args) => args.netfact,
+                _ => panic!("service command expected"),
+            };
+            assert!(netfact.build_sink().unwrap().unwrap().create_space);
+        }
+        let cli = Cli::try_parse_from(["rauto", "web", "--netfact-create-space"]).unwrap();
+        let Commands::Web(args) = cli.command else {
+            panic!("expected web command");
+        };
+        assert!(args.netfact.build_sink().is_err());
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TimerCommands {
+    /// List reusable timers as JSON
+    List,
+    /// Show a timer by ID or exact name
+    Show { selector: String },
+    /// Create a timer from JSON
+    Create(ScheduleDefinitionArgs),
+    /// Replace a timer definition
+    Update {
+        selector: String,
+        #[command(flatten)]
+        definition: ScheduleDefinitionArgs,
+    },
+    /// Delete an unreferenced timer
+    Delete { selector: String },
+    /// Resume future triggers
+    Enable { selector: String },
+    /// Pause automatic triggers without changing references
+    Disable { selector: String },
 }

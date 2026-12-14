@@ -95,6 +95,7 @@ struct TestDevice {
 
 struct RouteTestContext {
     app: Router,
+    state: std::sync::Arc<AppState>,
     credential_id: String,
 }
 
@@ -114,9 +115,21 @@ impl RouteTestContext {
         labels: Vec<&str>,
         groups: Vec<&str>,
     ) -> TestDevice {
+        self.spawn_with_profile(connection_name, "cisco_ios", persona, labels, groups)
+            .await
+    }
+
+    async fn spawn_with_profile(
+        &self,
+        connection_name: &str,
+        profile: &str,
+        persona: DevicePersona,
+        labels: Vec<&str>,
+        groups: Vec<&str>,
+    ) -> TestDevice {
         let handle = FakeSshDevice::spawn(persona)
             .await
-            .expect("spawn Cisco virtual device");
+            .expect("spawn virtual device");
         let connection = handle
             .connection_request()
             .expect("build virtual device connection request");
@@ -132,7 +145,7 @@ impl RouteTestContext {
                 ssh_security: Some(SshSecurityProfile::TestNoCheck),
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),
-                device_profile: Some("cisco_ios".to_string()),
+                device_profile: Some(profile.to_string()),
                 enabled: true,
                 labels: labels.into_iter().map(str::to_string).collect(),
                 vars: json!({}),
@@ -161,7 +174,13 @@ impl RouteTestContext {
             .await
             .expect("route should return a response");
         let status = response.status();
-        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        // Configuration fetch returns the full configuration and session transcript.
+        let maximum = if path == "/api/config/fetch" {
+            8 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
+        let bytes = to_bytes(response.into_body(), maximum)
             .await
             .expect("read HTTP integration response body");
         let envelope: Value = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
@@ -318,9 +337,11 @@ where
                 ..Default::default()
             })
             .expect("create virtual device credential");
-            let app = build_local_app(AppState::new(defaults(), None, None));
+            let state = AppState::new(defaults(), None, None);
+            let app = build_local_app(state.clone());
             test(RouteTestContext {
                 app,
+                state,
                 credential_id: credential.id,
             })
             .await;
@@ -342,6 +363,592 @@ mode = "Enable"
 command = "show clock\nshow inventory\nshow interfaces"
 multiline_mode = "split_lines"
 "#
+}
+
+#[test]
+fn netfact_bindings_are_managed_by_the_rauto_api_and_use_saved_connection_metadata() {
+    run_route_test(|context| async move {
+        use crate::domain::netfact::{Authentication, Sink};
+        use crate::infrastructure::db::netfact_store as store;
+        let config = Sink {
+            id: "primary".into(),
+            endpoint: "http://127.0.0.1:9".into(),
+            space_id: "east".into(),
+            auth: Some(Authentication::None {
+                agent_id: "agent".into(),
+            }),
+            ca_file: None,
+            server_name: None,
+            allow_insecure: true,
+            create_space: false,
+            enabled: true,
+            max_pending_reports: 10000,
+            max_pending_bytes: 64 * 1024 * 1024,
+        };
+        let worker = crate::application::netfact::start_with_sink(
+            context.state.clone(),
+            Some(config.clone()),
+        )
+        .await
+        .unwrap();
+        let configuration = "hostname edge\ninterface GigabitEthernet0/1\n";
+        let persona = DevicePersona::builtin("cisco_ios")
+            .unwrap()
+            .with_canned_reply("show running-config", configuration);
+        let _device = context
+            .spawn_cisco_with("edge", persona, vec![], vec![])
+            .await;
+        let mut normalizer = crate::domain::netfact::normalization::bundled().remove(0).0;
+        normalizer.id = "test.cisco-interfaces".into();
+        context
+            .post_json(
+                "/api/netfact/normalizers",
+                serde_json::to_value(&normalizer).unwrap(),
+            )
+            .await
+            .assert_ok();
+        let response = context.app.clone().oneshot(Request::builder().method("PUT")
+            .uri("/api/netfact/normalizers/bindings").header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"profile":"cisco_ios", "format":"vendor-running-config", "normalizer_id":normalizer.id, "version":normalizer.version}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let normalizers = context.get_json("/api/netfact/normalizers").await;
+        assert!(
+            normalizers.assert_ok()["normalizers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "test.cisco-interfaces")
+        );
+        let binding_response = context
+            .post_json(
+                "/api/netfact/bindings",
+                json!({"sink_id":"primary", "connection_name":"edge", "device_id":"device-1", "connection_id":"connection-1", "format":"vendor-running-config"}),
+            )
+            .await;
+        let binding = binding_response.assert_ok();
+        assert_eq!(binding["profile"], "cisco_ios");
+        assert_eq!(binding["command"], "show running-config");
+        let record = store::sink("primary").await.unwrap();
+        store::save_session(
+            "primary",
+            &record.registration_id,
+            "agent",
+            "session",
+            b"session",
+        )
+        .await
+        .unwrap();
+        let response = context
+            .post_json(
+                "/api/config/fetch",
+                json!({"kind":"running", "connection":{"connection_name":"edge"}}),
+            )
+            .await;
+        let result = response.assert_ok();
+        assert_success_summary(result);
+        assert_eq!(result["netfact_deliveries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["content"].as_str().unwrap().trim(),
+            configuration.trim()
+        );
+        assert!(
+            crate::application::netfact::start_with_sink(context.state.clone(), Some(config))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store::prepare_capture("edge", "running")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(context.get_json("/api/netfact/sinks").await.assert_ok()[0]["id"] == "primary");
+        assert_eq!(
+            context.get_json("/api/netfact/status").await.assert_ok()[0]["sink_id"],
+            "primary"
+        );
+        assert_eq!(
+            context
+                .get_json("/api/netfact/bindings")
+                .await
+                .assert_ok()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        context.state.begin_shutdown();
+        worker.await.unwrap();
+    });
+}
+
+#[test]
+fn netfact_dataset_collect_reuses_native_show_and_preserves_running_binding() {
+    run_route_test(|context| async move {
+        use crate::domain::netfact::{Authentication, Sink};
+        use crate::infrastructure::db::netfact_store as store;
+        let sink = Sink {
+            id: "primary".into(),
+            endpoint: "http://127.0.0.1:9".into(),
+            space_id: "east".into(),
+            auth: Some(Authentication::None {
+                agent_id: "agent".into(),
+            }),
+            ca_file: None,
+            server_name: None,
+            allow_insecure: true,
+            create_space: false,
+            enabled: true,
+            max_pending_reports: 100,
+            max_pending_bytes: 64 * 1024 * 1024,
+        };
+        store::initialize_sink(&sink).await.unwrap();
+        context.state.bind_netfact(Some(sink)).unwrap();
+        let output = "Routing Table : Public\nDestinations : 1 Routes : 1\nDestination: 0.0.0.0/0\nProtocol: Static Process ID: 0\nPreference: 60 Cost: 0\nNextHop: 172.21.1.1 Neighbour: 0.0.0.0\nState: Active Adv Age: 1h\nRelayNextHop: 0.0.0.0 Interface: GE1/0/1\n";
+        let persona = DevicePersona::builtin("huawei")
+            .unwrap()
+            .with_canned_reply("display ip routing-table verbose", output);
+        let _device = context
+            .spawn_with_profile("Huawei-69", "huawei", persona, vec![], vec![])
+            .await;
+        context.post_json("/api/netfact/bindings",json!({"sink_id":"primary","connection_name":"Huawei-69","format":"huawei-vrp-running-config"})).await.assert_ok();
+        context.post_json("/api/netfact/bindings",json!({"sink_id":"primary","connection_name":"Huawei-69","kind":"route","format":"huawei-vrp-ipv4-routes"})).await.assert_ok();
+        let record = store::sink("primary").await.unwrap();
+        store::save_session(
+            "primary",
+            &record.registration_id,
+            "agent",
+            "session",
+            b"session",
+        )
+        .await
+        .unwrap();
+        let collected = context
+            .post_json(
+                "/api/netfact/collect",
+                json!({"sink_id":"primary","connection_name":"Huawei-69","kind":"route"}),
+            )
+            .await;
+        assert_eq!(collected.assert_ok().as_array().unwrap().len(), 1);
+        let pending = store::pending("primary").await.unwrap();
+        let capture = pending[0].capture.as_ref().unwrap();
+        assert_eq!(capture.command, "display ip routing-table verbose");
+        assert!(capture.content.contains("172.21.1.1"));
+        assert_eq!(
+            capture
+                .normalized
+                .as_ref()
+                .unwrap()
+                .data
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()["prefix"],
+            "0.0.0.0/0"
+        );
+        let show=context.post_json("/api/show/execute",json!({"object":"route","no_parse":true,"connection":{"connection_name":"Huawei-69"}})).await;
+        assert_eq!(
+            show.assert_ok()["netfact_deliveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let batch = context
+            .post_json(
+                "/api/show/batch-execute",
+                json!({"object":"route","no_parse":true,"targets":["Huawei-69"]}),
+            )
+            .await;
+        assert_eq!(
+            batch.assert_ok()["results"][0]["netfact_deliveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store::pending("primary").await.unwrap().len(), 3);
+        // A timer uses the same Show command, normalization and durable queue.
+        let timer = context
+            .post_json(
+                "/api/timers",
+                json!({"name":"routes-minute","cron_expression":"* * * * *","timezone":"UTC"}),
+            )
+            .await;
+        let timer_id = timer.assert_ok()["id"].as_str().unwrap();
+        context.post_json("/api/netfact/bindings",json!({"sink_id":"primary","connection_name":"Huawei-69","kind":"route","format":"huawei-vrp-ipv4-routes","timer_id":timer_id})).await.assert_ok();
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query("UPDATE schedules SET next_run_at_ms=? WHERE timer_id=?")
+            .bind(now - 1000)
+            .bind(timer_id)
+            .execute(crate::infrastructure::db::pool())
+            .await
+            .unwrap();
+        use crate::infrastructure::db::schedule_store;
+        assert_eq!(schedule_store::enqueue_due_runs(now, 10).await.unwrap(), 1);
+        assert_eq!(schedule_store::enqueue_due_runs(now, 10).await.unwrap(), 0);
+        let runs = schedule_store::claim_pending_runs("timer-worker", now, 10)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        crate::scheduler::execute_claimed_run(context.state.clone(), &runs[0])
+            .await
+            .unwrap();
+        let first = store::scheduled_delivery(&runs[0].run.id, "Huawei-69", "route", "primary")
+            .await
+            .unwrap()
+            .unwrap();
+        let recovered = schedule_store::claim_pending_runs("restarted", now + 86_400_000, 10)
+            .await
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].run.id, runs[0].run.id);
+        crate::scheduler::execute_claimed_run(context.state.clone(), &recovered[0])
+            .await
+            .unwrap();
+        schedule_store::finish_run(
+            &runs[0].run.id,
+            "restarted",
+            crate::domain::scheduling::ScheduleRunStatus::Success,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store::pending("primary").await.unwrap().len(), 4);
+        use crate::domain::netfact::DeliveryState;
+        store::finish(
+            first.id,
+            DeliveryState::Blocked,
+            Some("SESSION_CONFLICT"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let blocked = context
+            .get_json("/api/netfact/deliveries?sink_id=primary&blocked_only=true")
+            .await;
+        assert_eq!(blocked.assert_ok().as_array().unwrap().len(), 1);
+        assert_eq!(blocked.assert_ok()[0]["id"], first.id);
+        let retry = format!("/api/netfact/deliveries/{}/retry", first.id);
+        let discard = format!("/api/netfact/deliveries/{}/discard", first.id);
+        assert_eq!(
+            context
+                .post_json(&discard, json!({"reason":" "}))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            context.post_json(&retry, json!({})).await.assert_ok()["state"],
+            "captured"
+        );
+        assert_eq!(
+            context.post_json(&retry, json!({})).await.status,
+            StatusCode::CONFLICT
+        );
+        store::finish(
+            first.id,
+            DeliveryState::Blocked,
+            Some("SESSION_CONFLICT"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            context
+                .post_json(&discard, json!({"reason":"obsolete"}))
+                .await
+                .assert_ok()["state"],
+            "rejected"
+        );
+        assert_eq!(
+            schedule_store::list_schedule_runs(&runs[0].schedule.id, 10)
+                .await
+                .unwrap()[0]
+                .status,
+            crate::domain::scheduling::ScheduleRunStatus::Success
+        );
+
+        assert_eq!(
+            store::prepare_capture("Huawei-69", "running")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "rauto",
+            "netfact",
+            "collect",
+            "Huawei-69",
+            "--kind",
+            "route",
+        ])
+        .unwrap();
+        let prepared = crate::cli::execution::prepare(&cli).unwrap().unwrap();
+        let reply =
+            crate::application::dispatch::execute(context.state.clone(), prepared.request).await;
+        let crate::interfaces::api::models::ExecutionReply::Collected(queued) = reply else {
+            panic!("unexpected collection reply: {reply:?}");
+        };
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].sink_id, "primary");
+        let pending = store::pending("primary").await.unwrap();
+        let last = pending.last().unwrap();
+        assert_eq!(last.delivery.id, queued[0].id);
+        assert_eq!(last.capture.as_ref().unwrap().binding.kind, "route");
+    });
+}
+
+#[test]
+fn netfact_without_startup_target_cannot_be_enabled_by_api_or_saved_state() {
+    run_route_test(|context| async move {
+        use crate::cli::NetfactArgs;
+        use crate::infrastructure::db::netfact_store as store;
+        let config = NetfactArgs {
+            netfact_endpoint: Some("http://127.0.0.1:9".into()),
+            netfact_space: Some("east".into()),
+            netfact_agent_id: Some("agent".into()),
+            ..Default::default()
+        }
+        .build_sink()
+        .unwrap()
+        .unwrap();
+        store::initialize_sink(&config).await.unwrap();
+        let worker = crate::application::netfact::start_with_sink(context.state.clone(), None)
+            .await
+            .unwrap();
+        worker.await.unwrap();
+        assert!(!context.state.netfact_is_bound());
+        assert_eq!(
+            context.get_json("/api/netfact/sinks").await.assert_ok(),
+            &json!([])
+        );
+        assert!(store::list_sinks().await.unwrap().is_empty());
+        let response = context
+            .post_json(
+                "/api/netfact/bindings",
+                json!({
+                    "sink_id": "primary", "connection_name": "edge", "device_id": "device-1",
+                    "format": "cisco-ios-running-config"
+                }),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert!(
+            crate::application::netfact::start_with_sink(context.state.clone(), Some(config))
+                .await
+                .is_err()
+        );
+    });
+}
+
+/// Started by netfact-db with an isolated database and a real gRPC service.
+#[test]
+#[ignore = "requires NETFACT_E2E_ENDPOINT and NETFACT_E2E_AUTH_MODE from netfact-db"]
+fn netfact_real_database_push_loop() {
+    run_route_test(|context| async move {
+        use crate::domain::netfact::DeliveryState;
+        use crate::infrastructure::db::netfact_store;
+        use netfact_protocol::v1;
+        use std::time::Duration;
+        let endpoint = std::env::var("NETFACT_E2E_ENDPOINT").unwrap();
+        let profile = std::env::var("NETFACT_E2E_PROFILE").unwrap_or_else(|_| "cisco_ios".into());
+        let huawei = profile == "huawei";
+        let (command, format) = if huawei {
+            ("display current-configuration", "huawei-vrp-running-config")
+        } else {
+            ("show running-config", "cisco-ios-running-config")
+        };
+        let password_mode = std::env::var("NETFACT_E2E_AUTH_MODE").unwrap() == "password";
+        let credentials = if password_mode {
+            netfact_protocol::client::Credentials::Password {
+                username: "reader".into(),
+                password: std::env::var("NETFACT_E2E_USER_PASSWORD").unwrap(),
+            }
+        } else {
+            netfact_protocol::client::Credentials::None { agent_id: None }
+        };
+        use clap::Parser;
+        let _device = context
+            .spawn_with_profile(
+                "push-edge",
+                &profile,
+                DevicePersona::builtin(&profile)
+                    .unwrap()
+                    .with_canned_reply(command, ""),
+                vec![],
+                vec![],
+            )
+            .await;
+        let mut startup_args = vec![
+            "rauto",
+            "serve",
+            "--netfact-endpoint",
+            &endpoint,
+            "--netfact-space",
+            "tenant-a",
+            "--netfact-max-pending-reports",
+            "100",
+            "--netfact-max-pending-bytes",
+            "16777216",
+        ];
+        if password_mode {
+            startup_args.extend([
+                "--netfact-username",
+                "agent-01",
+                "--netfact-password-env",
+                "NETFACT_E2E_AGENT_PASSWORD",
+            ]);
+        } else {
+            startup_args.push("--netfact-create-space");
+        }
+        let cli = crate::cli::Cli::try_parse_from(startup_args).unwrap();
+        let crate::cli::Commands::Serve(args) = cli.command else {
+            panic!("serve startup options expected");
+        };
+        let state = context.state.clone();
+        let worker = crate::application::netfact::start_with_sink(
+            state.clone(),
+            args.netfact.build_sink().unwrap(),
+        )
+        .await
+        .unwrap();
+        context
+            .post_json(
+                "/api/netfact/bindings",
+                json!({
+                    "sink_id": "primary", "connection_name": "push-edge",
+                    "device_id": "device-001", "connection_id": "connection-001",
+                    "format": format
+                }),
+            )
+            .await
+            .assert_ok();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if netfact_store::sink("primary")
+                    .await
+                    .unwrap()
+                    .session_id
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("initial source registration");
+        let channel = tonic::transport::Channel::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut snapshots = v1::snapshot_service_client::SnapshotServiceClient::new(channel);
+        for (description, snapshot_name) in [
+            ("first capture", "rauto-before"),
+            ("second capture", "rauto-after"),
+        ] {
+            let padding = (2..602)
+                .map(|i| {
+                    if huawei {
+                        format!(
+                            "interface GE1/1/{i}\n description {}\n#\n",
+                            "x".repeat(2048)
+                        )
+                    } else {
+                        format!(
+                            "interface GigabitEthernet0/{i}\n description {}\n!\n",
+                            "x".repeat(2048)
+                        )
+                    }
+                })
+                .collect::<String>();
+            let mut content = if huawei {
+                include_str!("../../../examples/normalizers/huawei-vrp.cfg")
+                    .replace(
+                        "interface MEth0/0/0\n",
+                        &format!("interface MEth0/0/0\n description {description}\n"),
+                    )
+                    .replace("return\n", &padding)
+            } else {
+                format!(
+                    "hostname edge\n{padding}!\ninterface GigabitEthernet0/1\n description {description}\n ip address 192.0.2.1 255.255.255.0\n switchport mode trunk\n!\nend\n"
+                )
+            };
+            if huawei && description == "second capture" {
+                content = content.replace(
+                    "interface GE1/0/1\n",
+                    "interface GE1/0/1\n ip binding vpn-instance blue\n ip address 192.0.2.9 32\n",
+                );
+                content.push_str("#\nip vpn-instance blue\n ipv4-family\n#\nip route-static vpn-instance blue 0.0.0.0 0 192.0.2.254\nip route-static vpn-instance blue 0.0.0.0 0 192.0.2.253\n");
+            }
+            let persona = DevicePersona::builtin(&profile)
+                .unwrap()
+                .with_canned_reply(command, content);
+            let _device = context
+                .spawn_with_profile("push-edge", &profile, persona, vec![], vec![])
+                .await;
+            let response = context
+                .post_json(
+                    "/api/config/fetch",
+                    json!({"kind":"running", "connection":{"connection_name":"push-edge"}}),
+                )
+                .await;
+            let body = response.assert_ok();
+            assert!(body["error"].is_null(), "{}", body["error"]);
+            assert!(body["content"].as_str().unwrap().len() > 1024 * 1024);
+            assert_eq!(body["netfact_deliveries"].as_array().unwrap().len(), 1);
+            let id = body["netfact_deliveries"][0]["id"].as_i64().unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let delivery = netfact_store::list_deliveries(Some("primary"), 10)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|d| d.id == id)
+                        .unwrap();
+                    match delivery.state {
+                        DeliveryState::Published => break,
+                        DeliveryState::Quarantined
+                        | DeliveryState::Failed
+                        | DeliveryState::Rejected
+                        | DeliveryState::Blocked => panic!("delivery failed: {delivery:?}"),
+                        _ => tokio::time::sleep(Duration::from_millis(25)).await,
+                    }
+                }
+            })
+            .await
+            .expect("configuration publication");
+            let mut request = tonic::Request::new(v1::CreateSnapshotRequest {
+                device_id: "device-001".into(),
+                name: snapshot_name.into(),
+                request_id: snapshot_name.into(),
+                expected_state_seq: None,
+                include_extensions: true,
+            });
+            credentials.apply(&mut request).unwrap();
+            request
+                .metadata_mut()
+                .insert("x-netfact-space", "tenant-a".parse().unwrap());
+            snapshots.create_snapshot(request).await.unwrap();
+        }
+        state.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            netfact_store::statuses().await.unwrap()[0].pending_reports,
+            0
+        );
+    });
 }
 
 fn assert_success_summary(body: &Value) {

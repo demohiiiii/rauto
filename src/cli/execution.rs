@@ -113,6 +113,14 @@ pub fn prepare(cli: &Cli) -> Result<Option<PreparedExecution>> {
     // JSON is built only at this CLI adapter boundary and immediately decoded
     // into the same concrete request enum used by the service.
     let (kind, request) = match &cli.command {
+        Commands::Netfact(NetfactCommands::Collect {
+            sink_id,
+            connection_name,
+            kind,
+        }) => (
+            "netfact_collect",
+            json!({"sink_id": sink_id, "connection_name": connection_name, "kind": kind}),
+        ),
         Commands::Exec(command) if command.command.is_none() => {
             let a = &command.run;
             templates = a
@@ -316,6 +324,10 @@ pub fn prepare(cli: &Cli) -> Result<Option<PreparedExecution>> {
 
 pub fn present(reply: ExecutionReply, options: &Presentation) -> Result<()> {
     let output = match reply {
+        ExecutionReply::Collected(queued) => {
+            println!("{}", serde_json::to_string_pretty(&queued)?);
+            return Ok(());
+        }
         ExecutionReply::Failed(error) => bail!("{}: {}", error.code, error.message),
         ExecutionReply::Completed(output) => *output,
     };

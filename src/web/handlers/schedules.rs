@@ -89,7 +89,7 @@ pub async fn run_schedule_now(
 ) -> Result<(StatusCode, Json<ScheduleRun>), ApiError> {
     let run = schedule_store::enqueue_manual_run(&id)
         .await
-        .map_err(ApiError::from)?
+        .map_err(map_store_error)?
         .ok_or_else(|| not_found("schedule not found"))?;
     state.notify_schedule_changed();
     Ok((StatusCode::ACCEPTED, Json(run)))
@@ -139,7 +139,7 @@ async fn set_enabled(
 ) -> Result<Json<StoredSchedule>, ApiError> {
     let schedule = schedule_store::set_schedule_enabled(&id, enabled)
         .await
-        .map_err(ApiError::from)?
+        .map_err(map_store_error)?
         .ok_or_else(|| not_found("schedule not found"))?;
     state.notify_schedule_changed();
     Ok(Json(schedule))
@@ -166,6 +166,14 @@ fn map_store_error(error: anyhow::Error) -> ApiError {
         ApiError::conflict("a schedule with this name already exists")
     } else if message.contains("schedule has an active run") {
         ApiError::conflict("a schedule with an active run cannot be deleted")
+    } else if message == "timer not found"
+        || error
+            .downcast_ref::<crate::domain::scheduling::ScheduleValidationError>()
+            .is_some()
+    {
+        ApiError::bad_request(message)
+    } else if message.contains("managed through netfact bindings") {
+        ApiError::conflict(message)
     } else {
         ApiError::internal(message)
     }

@@ -4,6 +4,8 @@ import {
   defaultDashboardRoute,
   routeById,
   routeByPath,
+  dashboardNavigationItems,
+  dashboardPageDefinitions,
   refreshProtectedDashboardResources,
 } from "../src/domains/dashboard/index.js";
 import { dashboardApi } from "../src/domains/dashboard/infrastructure/dashboardApi.js";
@@ -23,6 +25,17 @@ function pickerOptions(key: string): string[] {
 
 test("dashboard routes normalize paths and ids through the domain model", () => {
   assert.equal(routeById("schedules")?.path, "/app/schedules");
+  assert.equal(routeById("timers")?.path, "/app/timers");
+  assert.equal(routeById("netfact")?.path, "/app/netfact");
+  assert.equal(routeById("normalizers")?.path, "/app/normalizers");
+  assert.equal(routeByPath("/app/normalizers").tab, "normalizers");
+  assert.ok(
+    dashboardNavigationItems.some(
+      (item) =>
+        item.routeId === "normalizers" && item.activeWhen === "normalizers",
+    ),
+  );
+  assert.ok(dashboardPageDefinitions.some((page) => page.id === "normalizers"));
   assert.equal(routeById("missing"), null);
   assert.equal(routeByPath("/app/templates").id, "templates");
   assert.equal(routeByPath("/missing"), defaultDashboardRoute);

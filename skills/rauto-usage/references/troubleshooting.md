@@ -107,5 +107,5 @@ filters before treating another function's retained results as missing.
 Backend session/configuration histories are separate persisted data.
 
 Queued schedules require the matching runtime's Web scheduler. Agent failures
-need manager endpoint/transport/token and callback reachability checks. Read
+require checking the endpoint, space, credentials and outbound control channel. Read
 [Schedules](schedules.md) or [Agent](agent-runbook.md) for their actual settings.

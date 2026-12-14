@@ -1,14 +1,13 @@
 use super::*;
 
 impl AgentRegistrar {
+    pub fn agent_name(&self) -> &str {
+        &self.config.agent.name
+    }
+
     pub fn new(config: AgentConfig) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
-            client,
-            grpc: ManagerGrpcClient::new(config.manager.url.clone(), config.manager.token.clone()),
+            grpc: NetfactGrpcClient::new(config.clone()),
             config,
             runtime: Arc::new(Mutex::new(RegistrarRuntime::default())),
             syncing_inventory: Arc::new(AtomicBool::new(false)),
@@ -44,8 +43,8 @@ impl AgentRegistrar {
                         warn!("initial device status update failed: {}", err);
                     }
                     info!(
-                        "agent '{}' registered to manager over {}",
-                        self.config.agent.name, self.config.manager.report_mode
+                        "agent '{}' registered to netfact-db over gRPC",
+                        self.config.agent.name
                     );
                     return Ok(());
                 }
@@ -73,7 +72,11 @@ impl AgentRegistrar {
                 }
                 Err(err) => {
                     consecutive_failures += 1;
-                    if consecutive_failures >= 5 {
+                    if consecutive_failures >= 5
+                        || err
+                            .downcast_ref::<tonic::Status>()
+                            .is_some_and(|s| s.code() == tonic::Code::NotFound)
+                    {
                         error!(
                             "agent heartbeat failed {} times, retrying registration: {}",
                             consecutive_failures, err
@@ -131,46 +134,24 @@ impl AgentRegistrar {
     }
 
     async fn try_register_once(&self, bind: &str, port: u16) -> Result<()> {
-        let advertise_host = resolve_advertise_host(bind, &self.config.manager.url)
+        let advertise_host = resolve_advertise_host(bind, &self.config.netfact.endpoint)
             .with_context(|| format!("failed to resolve advertise host from bind '{}'", bind))?;
         let version = env!("CARGO_PKG_VERSION").to_string();
         let capabilities = list_agent_capabilities()?;
         let connections_count = count_connections()?;
         let templates_count = count_templates().map_err(|e| anyhow!(e.message))?;
 
-        match self.config.manager.report_mode {
-            ManagerReportMode::Grpc => {
-                let payload = GrpcRegisterAgentRequest {
-                    name: self.config.agent.name.clone(),
-                    host: advertise_host.clone(),
-                    port: port as u32,
-                    version,
-                    capabilities,
-                    connections_count,
-                    templates_count,
-                };
-                self.grpc.register_agent(payload).await?;
-            }
-            ManagerReportMode::Http => {
-                let payload = HttpRegisterRequest {
-                    name: self.config.agent.name.clone(),
-                    host: advertise_host.clone(),
-                    port,
-                    version,
-                    capabilities,
-                    connections_count,
-                    templates_count,
-                };
-                self.authed_post(self.manager_endpoint("/api/agents/register"))
-                    .json(&payload)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<RegisterEnvelope>()
-                    .await
-                    .ok();
-            }
-        }
+        let payload = GrpcRegisterAgentRequest {
+            name: self.config.agent.name.clone(),
+            host: advertise_host.clone(),
+            port: port as u32,
+            version,
+            capabilities,
+            connections_count,
+            templates_count,
+            heartbeat_interval_seconds: self.config.agent.heartbeat_interval as u32,
+        };
+        self.grpc.register_agent(payload).await?;
 
         info!(
             "agent '{}' registration advertised address {}:{}",
@@ -188,34 +169,15 @@ impl AgentRegistrar {
         let templates_count = count_templates().map_err(|e| anyhow!(e.message))?;
         let uptime_seconds = state.uptime_seconds();
 
-        match self.config.manager.report_mode {
-            ManagerReportMode::Grpc => {
-                let payload = GrpcHeartbeatRequest {
-                    name: self.config.agent.name.clone(),
-                    status,
-                    running_tasks,
-                    connections_count,
-                    templates_count,
-                    uptime_seconds,
-                };
-                self.grpc.send_heartbeat(payload).await?;
-            }
-            ManagerReportMode::Http => {
-                let payload = HttpHeartbeatRequest {
-                    name: self.config.agent.name.clone(),
-                    status,
-                    running_tasks,
-                    connections_count,
-                    templates_count,
-                    uptime_seconds,
-                };
-                self.authed_post(self.manager_endpoint("/api/agents/heartbeat"))
-                    .json(&payload)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-            }
-        }
+        let payload = GrpcHeartbeatRequest {
+            name: self.config.agent.name.clone(),
+            status,
+            running_tasks,
+            connections_count,
+            templates_count,
+            uptime_seconds,
+        };
+        self.grpc.send_heartbeat(payload).await?;
 
         let mut runtime = self.runtime.lock().await;
         runtime.last_heartbeat_at = Some(Utc::now().to_rfc3339());
@@ -223,45 +185,13 @@ impl AgentRegistrar {
     }
 
     pub async fn shutdown_notify(&self) {
-        let request = match self.config.manager.report_mode {
-            ManagerReportMode::Grpc => {
-                let payload = GrpcOfflineRequest {
-                    name: self.config.agent.name.clone(),
-                };
-                ManagerShutdownRequest::Grpc(self.grpc.notify_offline(payload))
-            }
-            ManagerReportMode::Http => {
-                let payload = HttpOfflineRequest {
-                    name: self.config.agent.name.clone(),
-                };
-                ManagerShutdownRequest::Http(
-                    self.authed_post(self.manager_endpoint("/api/agents/offline"))
-                        .json(&payload)
-                        .send(),
-                )
-            }
-        };
-
-        match request {
-            ManagerShutdownRequest::Grpc(request) => {
-                match timeout(Duration::from_secs(3), request).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => warn!("agent shutdown notification failed: {}", err),
-                    Err(err) => warn!("agent shutdown notification timed out: {}", err),
-                }
-            }
-            ManagerShutdownRequest::Http(request) => {
-                match timeout(Duration::from_secs(3), request).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => warn!("agent shutdown notification failed: {}", err),
-                    Err(err) => warn!("agent shutdown notification timed out: {}", err),
-                }
-            }
+        let request = self.grpc.notify_offline(GrpcOfflineRequest {
+            name: self.config.agent.name.clone(),
+        });
+        match timeout(Duration::from_secs(3), request).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!("agent shutdown notification failed: {}", err),
+            Err(err) => warn!("agent shutdown notification timed out: {}", err),
         }
     }
-}
-
-enum ManagerShutdownRequest<FGrpc, FHttp> {
-    Grpc(FGrpc),
-    Http(FHttp),
 }

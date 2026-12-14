@@ -106,11 +106,8 @@ fn option_order(path: &[&str], id: &str) -> (OptionSection, usize) {
             &[
                 "bind",
                 "port",
-                "agent_config",
-                "manager_url",
-                "agent_name",
                 "agent_token",
-                "report_mode",
+                "heartbeat_interval",
                 "probe_report_interval",
             ],
         ),

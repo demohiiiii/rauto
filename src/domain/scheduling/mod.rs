@@ -9,6 +9,9 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+mod timers;
+pub use timers::{StoredTimer, TimerDefinition};
+
 pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";
 pub const DEFAULT_MAX_RUNTIME_SECONDS: u64 = 3_600;
 pub const MAX_RUNTIME_SECONDS: u64 = 86_400;
@@ -74,6 +77,10 @@ impl FromStr for MisfirePolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScheduledAction {
+    NetfactCollect {
+        sink_id: String,
+        target: NetfactCollectionTarget,
+    },
     Orchestrate {
         template_name: String,
         #[serde(default)]
@@ -98,9 +105,22 @@ pub enum ScheduledAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetfactCollectionTarget {
+    Device {
+        connection_name: String,
+        kind: String,
+    },
+    Rule {
+        id: String,
+    },
+}
+
 impl ScheduledAction {
     pub const fn action_type(&self) -> &'static str {
         match self {
+            Self::NetfactCollect { .. } => "netfact_collect",
             Self::Orchestrate { .. } => "orchestrate",
             Self::ConfigFetch { .. } => "config_fetch",
             Self::TxWorkflow { .. } => "tx_workflow",
@@ -109,6 +129,7 @@ impl ScheduledAction {
 
     fn validate(&self) -> Result<(), ScheduleValidationError> {
         match self {
+            Self::NetfactCollect { .. } => Ok(()),
             Self::Orchestrate { template_name, .. } if template_name.trim().is_empty() => {
                 Err(ScheduleValidationError::EmptyTemplateName)
             }
@@ -146,7 +167,10 @@ impl ScheduledAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_id: Option<String>,
     pub name: String,
+    #[serde(default)]
     pub cron_expression: String,
     #[serde(default = "default_timezone")]
     pub timezone: String,
@@ -169,8 +193,14 @@ impl ScheduleDefinition {
         if self.name.chars().count() > 120 {
             return Err(ScheduleValidationError::NameTooLong);
         }
-        parse_cron(&self.cron_expression)?;
-        parse_timezone(&self.timezone)?;
+        if let Some(id) = &self.timer_id {
+            if id.trim().is_empty() || id.len() > 256 || id != id.trim() {
+                return Err(ScheduleValidationError::InvalidTimer);
+            }
+        } else {
+            parse_cron(&self.cron_expression)?;
+            parse_timezone(&self.timezone)?;
+        }
         if self.max_runtime_seconds == 0 || self.max_runtime_seconds > MAX_RUNTIME_SECONDS {
             return Err(ScheduleValidationError::InvalidMaxRuntime);
         }
@@ -182,6 +212,7 @@ impl ScheduleDefinition {
         self.cron_expression = self.cron_expression.trim().to_string();
         self.timezone = self.timezone.trim().to_string();
         match &mut self.action {
+            ScheduledAction::NetfactCollect { .. } => {}
             ScheduledAction::Orchestrate { template_name, .. } => {
                 *template_name = template_name.trim().to_string();
             }
@@ -287,6 +318,7 @@ pub enum ScheduleValidationError {
     EmptyTemplateName,
     InvalidCron(String),
     InvalidTimezone(String),
+    InvalidTimer,
     InvalidMaxRuntime,
     InvalidOverlapPolicy,
     InvalidMisfirePolicy,
@@ -307,6 +339,7 @@ impl fmt::Display for ScheduleValidationError {
             Self::EmptyTemplateName => f.write_str("template name must not be empty"),
             Self::InvalidCron(error) => write!(f, "invalid cron expression: {error}"),
             Self::InvalidTimezone(timezone) => write!(f, "invalid timezone: {timezone}"),
+            Self::InvalidTimer => f.write_str("timer ID must be nonempty and trimmed"),
             Self::InvalidMaxRuntime => write!(
                 f,
                 "max_runtime_seconds must be between 1 and {MAX_RUNTIME_SECONDS}"
@@ -425,6 +458,7 @@ mod tests {
 
     fn definition() -> ScheduleDefinition {
         ScheduleDefinition {
+            timer_id: None,
             name: "nightly deployment".to_string(),
             cron_expression: "0 2 * * *".to_string(),
             timezone: "Asia/Shanghai".to_string(),

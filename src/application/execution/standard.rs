@@ -6,7 +6,8 @@ use tokio::task::JoinSet;
 /// Default number of devices a batch show request executes concurrently when
 /// the request does not specify `max_parallel`. Matches the orchestrator's
 /// default stage concurrency.
-const DEFAULT_BATCH_SHOW_PARALLEL: usize = 4;
+const DEFAULT_BATCH_SHOW_PARALLEL: usize =
+    crate::application::limits::DEFAULT_EXECUTION_CONCURRENCY;
 
 pub(super) fn batch_show_concurrency(max_parallel: Option<usize>, total_targets: usize) -> usize {
     max_parallel
@@ -388,6 +389,14 @@ pub async fn execute_show(
     state: Arc<AppState>,
     req: ShowExecuteRequest,
 ) -> Result<ApiResponse<ShowExecuteResponse>, ApiError> {
+    Box::pin(execute_show_with_plan(state, req, None)).await
+}
+
+pub(crate) async fn execute_show_with_plan(
+    state: Arc<AppState>,
+    req: ShowExecuteRequest,
+    collection: Option<CollectionPlan>,
+) -> Result<ApiResponse<ShowExecuteResponse>, ApiError> {
     let (task_ctx, task_guard) = begin_reported_task(
         &state,
         TaskOperation::Exec,
@@ -419,6 +428,25 @@ pub async fn execute_show(
             command_blacklist::ensure_command_allowed(&show.command, "show execution")
                 .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
+            let lane = crate::application::netfact::collection_lane(
+                conn.connection_name.as_deref().unwrap_or(&conn.host),
+            )
+            .await;
+            let _collection_guard = lane.lock().await;
+            let deliveries = if state.netfact_is_bound() {
+                if let Some(name) = &conn.connection_name {
+                    crate::infrastructure::db::netfact_store::prepare_capture(name, &show.object)
+                        .await
+                        .map_err(crate::application::netfact::request_error)?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(plan) = &collection {
+                plan.verify(&deliveries).map_err(ApiError::from)?;
+            }
             emit_task_event(
                 &state,
                 &task_ctx,
@@ -536,7 +564,30 @@ pub async fn execute_show(
             let source = show_command_source_label(show.source).to_string();
             let textfsm_mapping_command = show.textfsm_mapping_command.clone();
             let textfsm_template_name = show.textfsm_template_name.clone();
+            let netfact_deliveries = if success {
+                crate::application::netfact::collect::finish(
+                    &crate::domain::netfact::CaptureInput {
+                        schedule_run_id: collection
+                            .as_ref()
+                            .and_then(|plan| plan.run_id.as_deref()),
+                        connection_name: conn.connection_name.as_deref().unwrap_or(&conn.host),
+                        host: &conn.host,
+                        profile: &conn.device_profile,
+                        kind: &show.object,
+                        command: &show.command,
+                        content: &output.content,
+                        fetched_at_ms: Utc::now().timestamp_millis(),
+                        task_id: task_ctx.as_ref().map(|ctx| ctx.task_id.as_str()),
+                    },
+                    &deliveries,
+                )
+                .await
+                .map_err(crate::application::netfact::request_error)?
+            } else {
+                Vec::new()
+            };
             Ok(ShowExecuteResponse {
+                netfact_deliveries,
                 object,
                 platform: platform.unwrap_or_default(),
                 command: command.clone(),
@@ -690,8 +741,12 @@ pub async fn execute_show_batch(
             while !pending.is_empty() || !join_set.is_empty() {
                 while join_set.len() < concurrency && !pending.is_empty() {
                     let (idx, target) = pending.pop_front().expect("pending batch show target");
+                    let state = state.clone();
+                    let task_id = task_ctx.as_ref().map(|ctx| ctx.task_id.clone());
                     join_set.spawn(async move {
                         let response = execute_batch_show_target(
+                            &state,
+                            task_id.as_deref(),
                             &target,
                             no_parse,
                             record_level,
@@ -869,15 +924,26 @@ async fn resolve_batch_show_target(
 }
 
 async fn execute_batch_show_target(
+    state: &Arc<AppState>,
+    task_id: Option<&str>,
     target: &ResolvedBatchShowTarget,
     no_parse: bool,
     record_level: Option<RecordLevel>,
     filter_error_rules: bool,
 ) -> ShowBatchTargetResponse {
-    match execute_batch_show_target_inner(target, no_parse, record_level, filter_error_rules).await
+    match execute_batch_show_target_inner(
+        state,
+        task_id,
+        target,
+        no_parse,
+        record_level,
+        filter_error_rules,
+    )
+    .await
     {
         Ok(response) => response,
         Err(err) => ShowBatchTargetResponse {
+            netfact_deliveries: Vec::new(),
             target: target.name.clone(),
             host: target.conn.host.clone(),
             profile: target.conn.device_profile.clone(),
@@ -900,11 +966,22 @@ async fn execute_batch_show_target(
 }
 
 async fn execute_batch_show_target_inner(
+    state: &Arc<AppState>,
+    task_id: Option<&str>,
     target: &ResolvedBatchShowTarget,
     no_parse: bool,
     record_level: Option<RecordLevel>,
     filter_error_rules: bool,
 ) -> Result<ShowBatchTargetResponse, ApiError> {
+    let lane = crate::application::netfact::collection_lane(&target.name).await;
+    let _collection_guard = lane.lock().await;
+    let deliveries = if state.netfact_is_bound() {
+        crate::infrastructure::db::netfact_store::prepare_capture(&target.name, &target.show.object)
+            .await
+            .map_err(crate::application::netfact::request_error)?
+    } else {
+        Vec::new()
+    };
     let handler = template_loader::load_device_profile_for_connection(
         &target.conn.device_profile,
         target.conn.linux_shell_flavor,
@@ -989,7 +1066,28 @@ async fn execute_batch_show_target_inner(
         record_level,
     );
 
+    let netfact_deliveries = if success {
+        crate::application::netfact::collect::finish(
+            &crate::domain::netfact::CaptureInput {
+                schedule_run_id: None,
+                connection_name: &target.name,
+                host: &target.conn.host,
+                profile: &target.conn.device_profile,
+                kind: &target.show.object,
+                command: &target.show.command,
+                content: &output.content,
+                fetched_at_ms: chrono::Utc::now().timestamp_millis(),
+                task_id,
+            },
+            &deliveries,
+        )
+        .await
+        .map_err(crate::application::netfact::request_error)?
+    } else {
+        Vec::new()
+    };
     Ok(ShowBatchTargetResponse {
+        netfact_deliveries,
         target: target.name.clone(),
         host: target.conn.host.clone(),
         profile: target.conn.device_profile.clone(),

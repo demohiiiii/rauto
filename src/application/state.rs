@@ -1,4 +1,3 @@
-use crate::agent::config::AgentConfig;
 use crate::agent::registration::AgentRegistrar;
 use crate::application::error::ApiError;
 use crate::cli::GlobalOpts;
@@ -9,7 +8,6 @@ use crate::config::ssh_security::SshSecurityProfile;
 use crate::config::template_loader::DEFAULT_DEVICE_PROFILE;
 use crate::domain::device::DeviceEncoding;
 use crate::interfaces::api::models::{ConnectionRequest, SessionRetryOptions};
-use crate::web::auth::WebAuth;
 use rneter::session::{DetectRequest, SshAuthMethod};
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,86 +21,93 @@ use tokio::sync::{Mutex, Notify, watch};
 pub struct AppState {
     pub defaults: GlobalOpts,
     pub(crate) connection_overrides: Option<ConnectionRequest>,
-    pub agent_config: Option<AgentConfig>,
     pub api_token: Option<String>,
-    web_auth: Option<Arc<WebAuth>>,
-    pub started_at: Instant,
-    registrar: Arc<OnceLock<Arc<AgentRegistrar>>>,
-    running_tasks: Arc<AtomicU32>,
-    discovery_cancellations: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    schedule_changed: Arc<Notify>,
+    registrar: Option<Arc<AgentRegistrar>>,
+    runtime: Arc<RuntimeState>,
+}
+
+struct RuntimeState {
+    started_at: Instant,
+    netfact: OnceLock<Option<crate::domain::netfact::Sink>>,
+    running_tasks: AtomicU32,
+    discovery_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    schedule_changed: Notify,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
     pub fn new(
         defaults: GlobalOpts,
-        agent_config: Option<AgentConfig>,
+        registrar: Option<Arc<AgentRegistrar>>,
         api_token: Option<String>,
     ) -> Arc<Self> {
-        Self::build(defaults, agent_config, api_token, None)
-    }
-
-    pub fn new_web(defaults: GlobalOpts, password: &str) -> Arc<Self> {
-        Self::build(defaults, None, None, Some(Arc::new(WebAuth::new(password))))
-    }
-
-    fn build(
-        defaults: GlobalOpts,
-        agent_config: Option<AgentConfig>,
-        api_token: Option<String>,
-        web_auth: Option<Arc<WebAuth>>,
-    ) -> Arc<Self> {
-        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             defaults,
             connection_overrides: None,
-            agent_config,
+            registrar,
             api_token,
-            web_auth,
-            started_at: Instant::now(),
-            registrar: Arc::new(OnceLock::new()),
-            running_tasks: Arc::new(AtomicU32::new(0)),
-            discovery_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            schedule_changed: Arc::new(Notify::new()),
-            shutdown_tx,
+            runtime: Arc::new(RuntimeState {
+                started_at: Instant::now(),
+                netfact: OnceLock::new(),
+                running_tasks: AtomicU32::new(0),
+                discovery_cancellations: Mutex::new(HashMap::new()),
+                schedule_changed: Notify::new(),
+                shutdown_tx,
+            }),
         })
     }
 
-    pub fn web_auth(&self) -> Option<&Arc<WebAuth>> {
-        self.web_auth.as_ref()
+    pub(crate) fn bind_netfact(
+        &self,
+        sink: Option<crate::domain::netfact::Sink>,
+    ) -> anyhow::Result<()> {
+        self.runtime
+            .netfact
+            .set(sink)
+            .map_err(|_| anyhow::anyhow!("netfact is already bound for this runtime"))
+    }
+
+    pub fn netfact_is_bound(&self) -> bool {
+        self.netfact_sink().is_some()
+    }
+
+    pub fn netfact_sink(&self) -> Option<&crate::domain::netfact::Sink> {
+        self.runtime.netfact.get().and_then(Option::as_ref)
     }
 
     pub fn agent_name(&self) -> Option<String> {
-        self.agent_config.as_ref().map(|cfg| cfg.agent.name.clone())
+        self.registrar
+            .as_ref()
+            .map(|registrar| registrar.agent_name().to_owned())
     }
 
     pub fn uptime_seconds(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
+        self.runtime.started_at.elapsed().as_secs()
     }
 
     pub fn running_task_count(&self) -> u32 {
-        self.running_tasks.load(Ordering::Relaxed)
+        self.runtime.running_tasks.load(Ordering::Relaxed)
     }
 
     pub fn inc_running_tasks(&self) {
-        self.running_tasks.fetch_add(1, Ordering::Relaxed);
+        self.runtime.running_tasks.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn dec_running_tasks(&self) {
-        self.running_tasks.fetch_sub(1, Ordering::Relaxed);
+        self.runtime.running_tasks.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn is_managed(&self) -> bool {
-        self.agent_config.is_some()
+        self.registrar.is_some()
     }
 
     pub fn begin_shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
+        self.runtime.shutdown_tx.send_replace(true);
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
-        self.shutdown_tx.subscribe()
+        self.runtime.shutdown_tx.subscribe()
     }
 
     pub fn resolve_connection(
@@ -136,22 +141,22 @@ impl AppState {
     }
 
     pub fn notify_schedule_changed(&self) {
-        self.schedule_changed.notify_one();
+        self.runtime.schedule_changed.notify_one();
     }
 
     pub async fn wait_for_schedule_change(&self) {
-        self.schedule_changed.notified().await;
+        self.runtime.schedule_changed.notified().await;
     }
 
     pub async fn run_until_shutdown<T, F>(&self, future: F) -> Result<T, ApiError>
     where
         F: Future<Output = Result<T, ApiError>>,
     {
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut shutdown_rx = self.runtime.shutdown_tx.subscribe();
         tokio::select! {
             biased;
             _ = async {
-                if *self.shutdown_tx.borrow() {
+                if *self.runtime.shutdown_tx.borrow() {
                     return;
                 }
                 let _ = shutdown_rx.changed().await;
@@ -162,12 +167,8 @@ impl AppState {
         }
     }
 
-    pub fn set_registrar(&self, registrar: Arc<AgentRegistrar>) {
-        let _ = self.registrar.set(registrar);
-    }
-
     pub fn registrar(&self) -> Option<Arc<AgentRegistrar>> {
-        self.registrar.get().cloned()
+        self.registrar.clone()
     }
 
     pub fn acquire_task_guard(self: &Arc<Self>, enabled: bool) -> Option<RunningTaskGuard> {
@@ -182,7 +183,8 @@ impl AppState {
 
     pub async fn register_discovery_run(&self, run_id: &str) -> watch::Receiver<bool> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.discovery_cancellations
+        self.runtime
+            .discovery_cancellations
             .lock()
             .await
             .insert(run_id.to_string(), cancel_tx);
@@ -190,7 +192,8 @@ impl AppState {
     }
 
     pub async fn cancel_discovery_run(&self, run_id: &str) -> bool {
-        self.discovery_cancellations
+        self.runtime
+            .discovery_cancellations
             .lock()
             .await
             .get(run_id)
@@ -198,7 +201,11 @@ impl AppState {
     }
 
     pub async fn unregister_discovery_run(&self, run_id: &str) {
-        self.discovery_cancellations.lock().await.remove(run_id);
+        self.runtime
+            .discovery_cancellations
+            .lock()
+            .await
+            .remove(run_id);
     }
 }
 

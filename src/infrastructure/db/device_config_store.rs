@@ -10,6 +10,28 @@ use sqlx::Row;
 pub async fn save_snapshot(
     input: NewDeviceConfigSnapshot<'_>,
 ) -> Result<DeviceConfigSnapshotSummary> {
+    Ok(save_snapshot_with_delivery(input, &[]).await?.0)
+}
+
+pub async fn save_snapshot_with_delivery(
+    input: NewDeviceConfigSnapshot<'_>,
+    prepared: &[super::netfact_store::PreparedDelivery],
+) -> Result<(
+    DeviceConfigSnapshotSummary,
+    Vec<crate::domain::netfact::QueuedDelivery>,
+)> {
+    let mut normalized = Vec::with_capacity(prepared.len());
+    for route in prepared {
+        normalized.push(
+            super::netfact_normalizer_store::convert(
+                route.normalizer.clone(),
+                input.profile.into(),
+                route.binding.format.clone(),
+                input.content.into(),
+            )
+            .await?,
+        );
+    }
     let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     let previous = sqlx::query(
         r#"
@@ -61,23 +83,34 @@ pub async fn save_snapshot(
     .bind(changed_from_previous)
     .execute(&mut *transaction)
     .await?;
+    let queued = super::netfact_store::enqueue_in_transaction(
+        &mut transaction,
+        &input,
+        &id,
+        prepared,
+        &normalized,
+    )
+    .await?;
     transaction.commit().await?;
 
-    Ok(DeviceConfigSnapshotSummary {
-        id,
-        connection_name: input.connection_name.to_string(),
-        host: input.host.to_string(),
-        profile: input.profile.to_string(),
-        kind: input.kind.to_string(),
-        command: input.command.to_string(),
-        source: input.source.to_string(),
-        task_id: input.task_id.map(ToOwned::to_owned),
-        fetched_at: timestamp_ms_to_rfc3339(input.fetched_at_ms),
-        sha256: input.sha256.to_string(),
-        content_size_bytes,
-        previous_snapshot_id,
-        changed_from_previous,
-    })
+    Ok((
+        DeviceConfigSnapshotSummary {
+            id,
+            connection_name: input.connection_name.to_string(),
+            host: input.host.to_string(),
+            profile: input.profile.to_string(),
+            kind: input.kind.to_string(),
+            command: input.command.to_string(),
+            source: input.source.to_string(),
+            task_id: input.task_id.map(ToOwned::to_owned),
+            fetched_at: timestamp_ms_to_rfc3339(input.fetched_at_ms),
+            sha256: input.sha256.to_string(),
+            content_size_bytes,
+            previous_snapshot_id,
+            changed_from_previous,
+        },
+        queued,
+    ))
 }
 
 async fn save_content(
@@ -349,6 +382,7 @@ mod tests {
     async fn save_test_snapshot(fetched_at_ms: i64, content: &str) -> DeviceConfigSnapshotSummary {
         let sha256 = crate::domain::device::sha256_hex(content);
         save_snapshot(NewDeviceConfigSnapshot {
+            schedule_run_id: None,
             connection_name: "edge-1",
             host: "192.0.2.10",
             profile: "cisco_ios",
@@ -464,6 +498,7 @@ mod tests {
             let content = format!("hostname edge\n! {host}\n");
             let sha256 = crate::domain::device::sha256_hex(&content);
             save_snapshot(NewDeviceConfigSnapshot {
+                schedule_run_id: None,
                 connection_name: "deleted-edge",
                 host,
                 profile,

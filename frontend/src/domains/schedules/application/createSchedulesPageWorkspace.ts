@@ -118,6 +118,7 @@ export function createSchedulesPageWorkspace(
         inventoryGroups,
         inventoryLabels,
         configCommands,
+        timers,
       ] = await Promise.all([
         api.listSchedules(),
         api.listTemplateResource("/api/orchestration-templates"),
@@ -126,7 +127,9 @@ export function createSchedulesPageWorkspace(
         api.listInventoryGroups(),
         api.listInventoryLabels(),
         api.listConfigCommands(),
+        api.listTimers(),
       ]);
+      state.timers = timers;
       state.schedules = schedules;
       state.orchestrationTemplates = orchestrationTemplates;
       state.txWorkflowTemplates = txWorkflowTemplates;
@@ -162,6 +165,15 @@ export function createSchedulesPageWorkspace(
   function patchForm(patch: ScheduleFormPatch): void {
     const state = get(stateStore);
     state.form = { ...state.form, ...patch };
+    if (hasFormField(patch, "timerId")) {
+      const timer = state.timers.find(
+        (timer) => timer.id === state.form.timerId,
+      );
+      if (timer) {
+        state.form.cronExpression = timer.cron_expression;
+        state.form.timezone = timer.timezone;
+      }
+    }
     if (
       (["configTargets", "configGroups", "configLabels"] as const).some(
         (field) => hasFormField(patch, field),
@@ -176,6 +188,7 @@ export function createSchedulesPageWorkspace(
     }
     stateStore.set(state);
     if (
+      hasFormField(patch, "timerId") ||
       hasFormField(patch, "cronExpression") ||
       hasFormField(patch, "timezone")
     ) {
@@ -316,7 +329,11 @@ export function createSchedulesPageWorkspace(
   }: {
     active: boolean;
   }): Promise<void> {
-    if (!active || loaded) return;
+    if (!active) {
+      loaded = false;
+      return;
+    }
+    if (loaded) return;
     loaded = true;
     await refresh();
   }

@@ -16,11 +16,10 @@ function safeString(value: string | null | undefined): string {
 export function configFetchContent(
   row: ConfigFetchResultRow,
   view: ConfigFetchContentView = CONFIG_FETCH_CONTENT_VIEW.raw,
-  errorOutput: (
-    row: ConfigFetchResultRow,
-    field: keyof ConfigFetchResultRow,
-  ) => string = (result, field) =>
-    safeString(result.all || result[field] || result.error),
+  errorOutput: (row: ConfigFetchResultRow, field: "content") => string = (
+    result,
+    field,
+  ) => safeString(result.all || result[field] || result.error),
 ): string {
   if (row.error) return errorOutput(row, "content");
   if (

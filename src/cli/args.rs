@@ -1,4 +1,3 @@
-use crate::agent::report_mode::ManagerReportMode;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::SshSecurityProfile;
 use clap::{Args, ValueEnum};
@@ -327,37 +326,169 @@ pub struct WebArgs {
     /// Listen port for web server
     #[arg(short = 'p', long, default_value = "3000")]
     pub port: u16,
+
+    #[command(flatten)]
+    pub netfact: NetfactArgs,
+}
+
+/// Startup-only configuration for the delivery target.
+///
+/// A complete set of options enables delivery. Supplying only part of the
+/// configuration is rejected before the server binds its listener.
+#[derive(Args, Debug, Clone, Default)]
+pub struct NetfactArgs {
+    /// Delivery service gRPC endpoint (for example https://collector.example:50051)
+    #[arg(long, env = "RAUTO_NETFACT_ENDPOINT")]
+    pub netfact_endpoint: Option<String>,
+
+    /// Target space for this agent's reports
+    #[arg(long, env = "RAUTO_NETFACT_SPACE")]
+    pub netfact_space: Option<String>,
+
+    /// Stable sink identifier used for local delivery state
+    #[arg(long, env = "RAUTO_NETFACT_SINK_ID")]
+    pub netfact_sink_id: Option<String>,
+
+    /// Open-mode source ID (defaults to rauto-<hostname>)
+    #[arg(long, env = "RAUTO_NETFACT_AGENT_ID", conflicts_with_all = ["netfact_username", "netfact_password_env"])]
+    pub netfact_agent_id: Option<String>,
+
+    /// Username for password authentication with the delivery service
+    #[arg(
+        long,
+        env = "RAUTO_NETFACT_USERNAME",
+        conflicts_with = "netfact_agent_id",
+        requires = "netfact_password_env"
+    )]
+    pub netfact_username: Option<String>,
+
+    /// Environment variable containing the delivery service password
+    #[arg(
+        long,
+        env = "RAUTO_NETFACT_PASSWORD_ENV",
+        conflicts_with = "netfact_agent_id",
+        requires = "netfact_username"
+    )]
+    pub netfact_password_env: Option<String>,
+
+    /// PEM CA bundle used to verify the delivery endpoint
+    #[arg(long, env = "RAUTO_NETFACT_CA_FILE")]
+    pub netfact_ca_file: Option<PathBuf>,
+
+    /// TLS server name override
+    #[arg(long, env = "RAUTO_NETFACT_SERVER_NAME")]
+    pub netfact_server_name: Option<String>,
+
+    /// Permit plaintext transport (HTTP endpoints enable this automatically)
+    #[arg(long, env = "RAUTO_NETFACT_ALLOW_INSECURE", default_value_t = false)]
+    pub netfact_allow_insecure: bool,
+
+    /// Create the target space when it does not exist (requires management permission)
+    #[arg(long, env = "RAUTO_NETFACT_CREATE_SPACE", default_value_t = false)]
+    pub netfact_create_space: bool,
+
+    /// Maximum number of reports retained in the local delivery outbox
+    #[arg(long, env = "RAUTO_NETFACT_MAX_PENDING_REPORTS")]
+    pub netfact_max_pending_reports: Option<u32>,
+
+    /// Maximum bytes retained in the local delivery outbox
+    #[arg(long, env = "RAUTO_NETFACT_MAX_PENDING_BYTES")]
+    pub netfact_max_pending_bytes: Option<u64>,
+}
+
+impl NetfactArgs {
+    pub fn build_sink(&self) -> anyhow::Result<Option<crate::domain::netfact::Sink>> {
+        let configured = self.netfact_endpoint.is_some()
+            || self.netfact_space.is_some()
+            || self.netfact_sink_id.is_some()
+            || self.netfact_agent_id.is_some()
+            || self.netfact_username.is_some()
+            || self.netfact_password_env.is_some()
+            || self.netfact_ca_file.is_some()
+            || self.netfact_server_name.is_some()
+            || self.netfact_allow_insecure
+            || self.netfact_create_space
+            || self.netfact_max_pending_reports.is_some()
+            || self.netfact_max_pending_bytes.is_some();
+        if !configured {
+            return Ok(None);
+        }
+        let endpoint = self.netfact_endpoint.clone().ok_or_else(|| {
+            anyhow::anyhow!("--netfact-endpoint is required when netfact delivery is configured")
+        })?;
+        let allow_insecure = endpoint.starts_with("http://") || self.netfact_allow_insecure;
+        let space_id = self.netfact_space.clone().ok_or_else(|| {
+            anyhow::anyhow!("--netfact-space is required when netfact delivery is configured")
+        })?;
+        let auth = match (
+            &self.netfact_agent_id,
+            &self.netfact_username,
+            &self.netfact_password_env,
+        ) {
+            (Some(agent_id), None, None) => crate::domain::netfact::Authentication::None {
+                agent_id: agent_id.clone(),
+            },
+            (None, Some(username), Some(password_env)) => {
+                crate::domain::netfact::Authentication::Password {
+                    username: username.clone(),
+                    password_env: password_env.clone(),
+                }
+            }
+            (None, None, None) => {
+                let hostname = hostname::get().map_err(|_| {
+                    anyhow::anyhow!("hostname is unavailable; set --netfact-agent-id explicitly")
+                })?;
+                crate::domain::netfact::Authentication::None {
+                    agent_id: crate::domain::netfact::agent_id_from_hostname(
+                        &hostname.to_string_lossy(),
+                    )?,
+                }
+            }
+            _ => anyhow::bail!(
+                "netfact authentication must be either --netfact-agent-id or --netfact-username with --netfact-password-env"
+            ),
+        };
+        let sink = crate::domain::netfact::Sink {
+            id: self
+                .netfact_sink_id
+                .clone()
+                .unwrap_or_else(|| "primary".to_string()),
+            endpoint,
+            space_id,
+            auth: Some(auth),
+            ca_file: self
+                .netfact_ca_file
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            server_name: self.netfact_server_name.clone(),
+            allow_insecure,
+            create_space: self.netfact_create_space,
+            enabled: true,
+            max_pending_reports: self.netfact_max_pending_reports.unwrap_or(10_000),
+            max_pending_bytes: self.netfact_max_pending_bytes.unwrap_or(64 * 1024 * 1024),
+        };
+        sink.validate()?;
+        Ok(Some(sink))
+    }
 }
 
 #[derive(Args, Debug)]
 pub struct AgentArgs {
     /// Bind address for agent web server
-    #[arg(short = 'b', long, default_value = "0.0.0.0")]
+    #[arg(short = 'b', long, default_value = "127.0.0.1")]
     pub bind: String,
 
     /// Listen port for agent web server
     #[arg(short = 'p', long, default_value = "8123")]
     pub port: u16,
 
-    /// Manager URL for agent registration (e.g. http://manager:3000)
-    #[arg(visible_alias = "manager", long, env = "RAUTO_MANAGER_URL")]
-    pub manager_url: Option<String>,
-
-    /// Agent name for registration (must be unique across all agents)
-    #[arg(visible_alias = "name", long, env = "RAUTO_AGENT_NAME")]
-    pub agent_name: Option<String>,
-
-    /// API token for authentication and manager callbacks
-    #[arg(visible_alias = "token", long, env = "RAUTO_AGENT_TOKEN")]
+    /// Optional token protecting the Agent's local HTTP and gRPC listener
+    #[arg(long, env = "RAUTO_AGENT_TOKEN")]
     pub agent_token: Option<String>,
 
-    /// Manager reporting transport mode
-    #[arg(long, env = "RAUTO_MANAGER_REPORT_MODE", value_enum)]
-    pub report_mode: Option<ManagerReportMode>,
-
-    /// Path to agent config file (default: ~/.rauto/agent.toml)
-    #[arg(short = 'f', visible_alias = "config", long)]
-    pub agent_config: Option<PathBuf>,
+    /// Heartbeat interval in seconds for reporting agent runtime status
+    #[arg(long, env = "RAUTO_AGENT_HEARTBEAT_INTERVAL", default_value_t = 30)]
+    pub heartbeat_interval: u64,
 
     /// Periodic device liveness probe/report interval in seconds (0 disables it)
     #[arg(
@@ -366,6 +497,9 @@ pub struct AgentArgs {
         env = "RAUTO_AGENT_PROBE_REPORT_INTERVAL"
     )]
     pub probe_report_interval: Option<u64>,
+
+    #[command(flatten)]
+    pub netfact: NetfactArgs,
 }
 
 #[derive(Args, Debug, Clone)]

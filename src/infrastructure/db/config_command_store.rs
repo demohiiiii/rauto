@@ -70,22 +70,28 @@ pub fn list(profile: Option<&str>) -> Result<Vec<ConfigCommandOverride>> {
 }
 
 pub fn load(profile: &str, kind: &str) -> Result<Option<ConfigCommandOverride>> {
+    db::run_sync(load_with(db::pool(), profile, kind))
+}
+
+pub(super) async fn load_with<'connection>(
+    executor: impl sqlx::Executor<'connection, Database = sqlx::Sqlite>,
+    profile: &str,
+    kind: &str,
+) -> Result<Option<ConfigCommandOverride>> {
     let profile = normalize_profile(profile)?;
     let kind = normalize_kind(kind)?;
-    db::run_sync(async move {
-        let row = sqlx::query(
-            r#"
+    let row = sqlx::query(
+        r#"
             SELECT device_profile, kind, command, mode
             FROM config_command_overrides
             WHERE device_profile = ? AND kind = ?
             "#,
-        )
-        .bind(profile)
-        .bind(kind)
-        .fetch_optional(db::pool())
-        .await?;
-        Ok(row.as_ref().map(row_to_override))
-    })
+    )
+    .bind(profile)
+    .bind(kind)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.as_ref().map(row_to_override))
 }
 
 pub fn upsert(profile: &str, kind: &str, command: &str, mode: Option<&str>) -> Result<()> {

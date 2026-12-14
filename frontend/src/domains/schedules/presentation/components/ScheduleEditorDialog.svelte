@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { TimerSelect } from "$domains/timers/index.js";
   import CalendarClockIcon from "@lucide/svelte/icons/calendar-clock";
   import SaveIcon from "@lucide/svelte/icons/save";
   import * as Dialog from "$lib/components/ui/dialog";
@@ -241,10 +242,21 @@
         </section>
 
         <div class="grid gap-4 sm:grid-cols-2">
+          <div class="grid gap-2 sm:col-span-2">
+            <Label>{tr("timerSelect")}</Label>
+            <TimerSelect
+              timers={display.timers}
+              value={form.timerId}
+              inline
+              onChange={(timerId) => workspace.patchForm({ timerId })}
+            />
+            <p class="text-xs text-muted-foreground">{tr("timerTaskHelp")}</p>
+          </div>
           <div class="grid gap-2">
             <Label for="schedule-cron">{tr("scheduleCron", "Cron")}</Label>
             <PlainInputField
               id="schedule-cron"
+              disabled={!!form.timerId}
               class="font-mono"
               value={form.cronExpression}
               onValueInput={(cronExpression) =>
@@ -257,6 +269,7 @@
             >
             <PlainInputField
               id="schedule-timezone"
+              disabled={!!form.timerId}
               value={form.timezone}
               onValueInput={(timezone) => workspace.patchForm({ timezone })}
             />

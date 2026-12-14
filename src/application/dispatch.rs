@@ -67,6 +67,23 @@ async fn execute_request(state: Arc<AppState>, request: ExecutionRequest) -> Exe
     scoped.connection_overrides = Some(overrides);
     let state = Arc::new(scoped);
     let result = match request.action {
+        ExecutionAction::NetfactCollect {
+            sink_id,
+            connection_name,
+            kind,
+        } => {
+            return match Box::pin(super::netfact::collect::run(
+                state,
+                &sink_id,
+                &connection_name,
+                &kind,
+            ))
+            .await
+            {
+                Ok(queued) => ExecutionReply::Collected(queued),
+                Err(error) => execution_failure(error),
+            };
+        }
         ExecutionAction::Exec(req) => Box::pin(execution::exec_command(state.clone(), req))
             .await
             .and_then(execution_data)

@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    AgentRegistrar, AsyncErrorReportInput, GrpcReportDevicesRequest, GrpcReportedDeviceStatus,
+    GrpcReportedInventoryDevice, GrpcUpdateDeviceStatusRequest, Ordering, Result,
+    collect_reported_device_statuses, collect_reported_inventory_devices,
+    device_inventory_signature, info, json, warn,
+};
 
 impl AgentRegistrar {
     pub async fn sync_device_inventory(&self) -> Result<u32> {
@@ -8,61 +13,23 @@ impl AgentRegistrar {
 
     pub async fn update_device_statuses(&self, timeout_secs: u64) -> Result<u32> {
         let devices = collect_reported_device_statuses(timeout_secs).await?;
-        let target_url = self.reporting_target(
-            "/api/agents/update-device-status",
-            "/rauto.manager.v1.AgentReportingService/UpdateDeviceStatus",
-        );
-        let response = match self.config.manager.report_mode {
-            ManagerReportMode::Grpc => {
-                let payload = GrpcUpdateDeviceStatusRequest {
-                    name: self.config.agent.name.clone(),
-                    devices: devices
-                        .iter()
-                        .map(|device| GrpcReportedDeviceStatus {
-                            name: device.name.clone(),
-                            host: device.host.clone(),
-                            reachable: device.reachable,
-                        })
-                        .collect(),
-                };
-                match self.grpc.update_device_status(payload).await {
-                    Ok(response) => Ok(response.updated.max(devices.len() as u32)),
-                    Err(err) => Err(err),
-                }
-            }
-            ManagerReportMode::Http => {
-                let payload = HttpUpdateDeviceStatusRequest {
-                    name: self.config.agent.name.clone(),
-                    devices: devices
-                        .iter()
-                        .map(|device| HttpReportedDeviceStatus {
-                            name: device.name.clone(),
-                            host: device.host.clone(),
-                            reachable: device.reachable,
-                        })
-                        .collect(),
-                };
-                let response = self
-                    .authed_post(target_url.clone())
-                    .json(&payload)
-                    .send()
-                    .await
-                    .and_then(|resp| resp.error_for_status())
-                    .map_err(anyhow::Error::from);
-                match response {
-                    Ok(response) => Ok(response
-                        .json::<UpdateDeviceStatusEnvelope>()
-                        .await
-                        .ok()
-                        .and_then(|body| body.data.map(|data| data.updated))
-                        .unwrap_or(devices.len() as u32)),
-                    Err(err) => Err(err),
-                }
-            }
+        let device_count = u32::try_from(devices.len())?;
+        let target_url =
+            self.reporting_target("/netfact.agent.v1.AgentReportingService/UpdateDeviceStatus");
+        let payload = GrpcUpdateDeviceStatusRequest {
+            name: self.config.agent.name.clone(),
+            devices: devices
+                .into_iter()
+                .map(|device| GrpcReportedDeviceStatus {
+                    name: device.name,
+                    host: device.host,
+                    reachable: device.reachable,
+                })
+                .collect(),
         };
 
-        let updated = match response {
-            Ok(updated) => updated,
+        let updated = match self.grpc.update_device_status(payload).await {
+            Ok(response) => response.updated.max(device_count),
             Err(err) => {
                 self.report_async_error_best_effort(
                     AsyncErrorReportInput::new("device_status_update_failed", err.to_string())
@@ -71,7 +38,7 @@ impl AgentRegistrar {
                         .with_target_url(Some(target_url))
                         .with_http_method(Some(self.reporting_http_method().to_string()))
                         .with_details(Some(json!({
-                            "devices_count": devices.len(),
+                            "devices_count": device_count,
                             "probe_timeout_secs": timeout_secs
                         }))),
                 )
@@ -132,63 +99,24 @@ impl AgentRegistrar {
 
     async fn sync_device_inventory_with_signature(&self, signature: String) -> Result<u32> {
         let devices = collect_reported_inventory_devices()?;
-        let target_url = self.reporting_target(
-            "/api/agents/report-devices",
-            "/rauto.manager.v1.AgentReportingService/ReportDevices",
-        );
-        let response = match self.config.manager.report_mode {
-            ManagerReportMode::Grpc => {
-                let payload = GrpcReportDevicesRequest {
-                    name: self.config.agent.name.clone(),
-                    devices: devices
-                        .iter()
-                        .map(|device| GrpcReportedInventoryDevice {
-                            name: device.name.clone(),
-                            host: device.host.clone(),
-                            port: device.port as u32,
-                            device_profile: device.device_profile.clone(),
-                        })
-                        .collect(),
-                };
-                match self.grpc.report_devices(payload).await {
-                    Ok(response) => Ok(response.synced.max(devices.len() as u32)),
-                    Err(err) => Err(err),
-                }
-            }
-            ManagerReportMode::Http => {
-                let payload = HttpReportDevicesRequest {
-                    name: self.config.agent.name.clone(),
-                    devices: devices
-                        .iter()
-                        .map(|device| HttpReportedInventoryDevice {
-                            name: device.name.clone(),
-                            host: device.host.clone(),
-                            port: device.port,
-                            device_profile: device.device_profile.clone(),
-                        })
-                        .collect(),
-                };
-                let response = self
-                    .authed_post(target_url.clone())
-                    .json(&payload)
-                    .send()
-                    .await
-                    .and_then(|resp| resp.error_for_status())
-                    .map_err(anyhow::Error::from);
-                match response {
-                    Ok(response) => Ok(response
-                        .json::<ReportDevicesEnvelope>()
-                        .await
-                        .ok()
-                        .and_then(|body| body.data.map(|data| data.synced))
-                        .unwrap_or(devices.len() as u32)),
-                    Err(err) => Err(err),
-                }
-            }
+        let device_count = u32::try_from(devices.len())?;
+        let target_url =
+            self.reporting_target("/netfact.agent.v1.AgentReportingService/ReportDevices");
+        let payload = GrpcReportDevicesRequest {
+            name: self.config.agent.name.clone(),
+            devices: devices
+                .into_iter()
+                .map(|device| GrpcReportedInventoryDevice {
+                    name: device.name,
+                    host: device.host,
+                    port: u32::from(device.port),
+                    device_profile: device.device_profile,
+                })
+                .collect(),
         };
 
-        let synced = match response {
-            Ok(synced) => synced,
+        let synced = match self.grpc.report_devices(payload).await {
+            Ok(response) => response.synced.max(device_count),
             Err(err) => {
                 self.report_async_error_best_effort(
                     AsyncErrorReportInput::new("device_inventory_sync_failed", err.to_string())
@@ -197,7 +125,7 @@ impl AgentRegistrar {
                         .with_target_url(Some(target_url))
                         .with_http_method(Some(self.reporting_http_method().to_string()))
                         .with_details(Some(json!({
-                            "devices_count": devices.len()
+                            "devices_count": device_count
                         }))),
                 )
                 .await;

@@ -1,19 +1,4 @@
-use crate::agent_task_grpc::rauto::agent::v1::agent_task_service_server::{
-    AgentTaskService, AgentTaskServiceServer,
-};
-use crate::agent_task_grpc::rauto::agent::v1::*;
-use crate::agent_task_grpc::rauto::agent::v1::{
-    CreateTemplateRequest as GrpcCreateTemplateRequest,
-    ExecuteInteractiveRequest as GrpcExecuteInteractiveRequest,
-    ExecuteOrchestrationRequest as GrpcExecuteOrchestrationRequest,
-    ExecuteTemplateRequest as GrpcExecuteTemplateRequest,
-    ExecuteTxWorkflowRequest as GrpcExecuteTxWorkflowRequest,
-    ExecuteUploadRequest as GrpcExecuteUploadRequest,
-    InteractiveTemplateDetail as GrpcInteractiveTemplateDetail,
-    InteractiveTemplateMeta as GrpcInteractiveTemplateMeta,
-    InteractiveTemplateVarField as GrpcInteractiveTemplateVarField,
-    UpsertConnectionRequest as GrpcUpsertConnectionRequest,
-};
+use crate::application::state::AppState;
 use crate::config::device_profile::DeviceProfile;
 use crate::config::inventory_store::InventoryGroup;
 use crate::config::linux_shell::LinuxShellFlavor;
@@ -111,10 +96,25 @@ use crate::web::models::{
     UpsertInventoryGroupRequest as WebUpsertInventoryGroupRequest,
     UpsertInventoryLabelRequest as WebUpsertInventoryLabelRequest,
 };
-use crate::web::state::AppState;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+};
+use netfact_protocol::agent::v1::agent_task_service_server::{
+    AgentTaskService, AgentTaskServiceServer,
+};
+use netfact_protocol::agent::v1::*;
+use netfact_protocol::agent::v1::{
+    CreateTemplateRequest as GrpcCreateTemplateRequest,
+    ExecuteInteractiveRequest as GrpcExecuteInteractiveRequest,
+    ExecuteOrchestrationRequest as GrpcExecuteOrchestrationRequest,
+    ExecuteTemplateRequest as GrpcExecuteTemplateRequest,
+    ExecuteTxWorkflowRequest as GrpcExecuteTxWorkflowRequest,
+    ExecuteUploadRequest as GrpcExecuteUploadRequest,
+    InteractiveTemplateDetail as GrpcInteractiveTemplateDetail,
+    InteractiveTemplateMeta as GrpcInteractiveTemplateMeta,
+    InteractiveTemplateVarField as GrpcInteractiveTemplateVarField,
+    UpsertConnectionRequest as GrpcUpsertConnectionRequest,
 };
 use rneter::session::MultilineMode;
 use serde_json::Value;
@@ -177,4 +177,33 @@ pub fn build_agent_task_grpc_router(state: Arc<AppState>) -> Router<Arc<AppState
     )))
     .into_axum_router()
     .with_state(())
+}
+
+/// Execute a command from the authenticated database control channel.
+pub(crate) async fn dispatch_control(
+    state: Arc<AppState>,
+    method: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, Status> {
+    let mut metadata = MetadataMap::new();
+    if let Some(token) = state
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert(
+            "authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| Status::internal("invalid local Agent authentication metadata"))?,
+        );
+    }
+    netfact_protocol::control::dispatch(
+        &AgentTaskGrpcService::new(state),
+        method,
+        payload,
+        metadata,
+    )
+    .await
 }

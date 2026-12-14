@@ -27,9 +27,13 @@ pub mod device_discovery_store;
 pub mod history_store;
 pub mod inventory_store;
 pub mod keyring_store;
+pub mod netfact_normalizer_store;
+pub mod netfact_rule_store;
+pub mod netfact_store;
 mod profile;
 pub mod schedule_store;
 pub mod task_store;
+pub mod timer_store;
 
 #[cfg(test)]
 mod initial_schema;
@@ -73,6 +77,7 @@ static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const _: &str = include_str!("../../../migrations/202609220001_initial.sql");
 const _: &str = include_str!("../../../migrations/202610160001_remove_template_directory.sql");
+const _: &str = include_str!("../../../migrations/202612140001_netfact_and_timers.sql");
 #[cfg(not(test))]
 static DB_MIGRATED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -91,7 +96,7 @@ fn connect_options(path: &PathBuf) -> SqliteConnectOptions {
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(30))
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
+        .synchronous(SqliteSynchronous::Full)
 }
 
 #[cfg(not(test))]
@@ -232,6 +237,174 @@ fn default_db_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reopening_database_preserves_blocked_reports() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        MIGRATOR.run(&pool).await?;
+        sqlx::query("INSERT INTO netfact_sinks(id,config_json,enabled,registration_id) VALUES('primary','{}',1,'registration')").execute(&pool).await?;
+        sqlx::query("INSERT INTO netfact_outbox(sink_id,device_id,snapshot_id,report_bytes,source_session_id,status,accounted_bytes,created_at_ms,updated_at_ms) VALUES('primary','edge','snapshot',X'0102','session','blocked',2,1,1)").execute(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+        let bytes: Vec<u8> = sqlx::query_scalar(
+            "SELECT report_bytes FROM netfact_outbox WHERE status='blocked' AND accounted_bytes=2",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(bytes, [1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn consolidated_netfact_and_timer_migration_creates_final_schema() -> Result<()> {
+        async fn insert_schedule(pool: &SqlitePool, id: &str, owner_key: &str) -> Result<()> {
+            sqlx::query("INSERT INTO schedules(id,name,cron_expression,timezone,action_type,action_payload_json,created_at_ms,updated_at_ms,timer_id,owner_key) VALUES(?,?,'0 0 * * *','UTC','netfact_collect','{}',1,1,'timer-1',?)")
+                .bind(id)
+                .bind(id)
+                .bind(owner_key)
+                .execute(pool)
+                .await?;
+            sqlx::query("INSERT INTO schedule_runs(id,schedule_id,trigger_type,scheduled_for_ms,status,created_at_ms) VALUES(?,?,'cron',1,'queued',1)")
+                .bind(format!("{id}-run"))
+                .bind(id)
+                .execute(pool)
+                .await?;
+            Ok(())
+        }
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        MIGRATOR.run_to(202610160001, &pool).await?;
+        MIGRATOR.run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+
+        for table in [
+            "netfact_sinks",
+            "netfact_bindings",
+            "netfact_sequences",
+            "netfact_outbox",
+            "netfact_scheduled_deliveries",
+            "netfact_delivery_recoveries",
+            "netfact_binding_rules",
+            "netfact_normalizers",
+            "netfact_normalizer_bindings",
+            "timers",
+        ] {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(count, 1, "missing table {table}");
+        }
+        let schedule_columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('schedules') WHERE name IN ('timer_id','owner_key')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(schedule_columns, 2);
+        let trigger_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('detach_deleted_netfact_binding','detach_deleted_netfact_rule','detach_deleted_collection_device')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(trigger_count, 3);
+
+        sqlx::query("INSERT INTO netfact_sinks(id,config_json,enabled,registration_id) VALUES('primary','{}',1,'registration')")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO timers(id,name,cron_expression,timezone,created_at_ms,updated_at_ms) VALUES('timer-1','daily','0 0 * * *','UTC',1,1)")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO netfact_bindings VALUES('primary','edge-route','route','{\"device_id\":\"device-1\"}',1)")
+            .execute(&pool)
+            .await?;
+        assert!(
+            sqlx::query("INSERT INTO netfact_bindings VALUES('primary','other-route','route','{\"device_id\":\"device-1\"}',1)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO netfact_bindings VALUES('primary','edge-running','running','{\"device_id\":\"device-1\"}',1)")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query("INSERT INTO netfact_bindings VALUES('primary','edge-unbind','route','{\"device_id\":\"device-unbind\",\"timer_id\":\"timer-1\"}',1)")
+            .execute(&pool)
+            .await?;
+        insert_schedule(
+            &pool,
+            "unbind-schedule",
+            r#"["device","primary","edge-unbind","route"]"#,
+        )
+        .await?;
+        sqlx::query("DELETE FROM netfact_bindings WHERE connection_name='edge-unbind'")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query("INSERT INTO netfact_binding_rules VALUES('primary','east','route','{}',1)")
+            .execute(&pool)
+            .await?;
+        insert_schedule(&pool, "rule-schedule", r#"["rule","primary","east"]"#).await?;
+        sqlx::query("DELETE FROM netfact_binding_rules WHERE id='east'")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO connections(name,created_at_ms,updated_at_ms) VALUES('edge-device',1,1)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO netfact_bindings VALUES('primary','edge-device','running','{\"device_id\":\"device-connection\",\"timer_id\":\"timer-1\"}',1)")
+            .execute(&pool)
+            .await?;
+        insert_schedule(
+            &pool,
+            "connection-schedule",
+            r#"["device","primary","edge-device","running"]"#,
+        )
+        .await?;
+        sqlx::query("DELETE FROM connections WHERE name='edge-device'")
+            .execute(&pool)
+            .await?;
+
+        for schedule_id in ["unbind-schedule", "rule-schedule", "connection-schedule"] {
+            let run_status: String =
+                sqlx::query_scalar("SELECT status FROM schedule_runs WHERE schedule_id=?")
+                    .bind(schedule_id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(run_status, "skipped");
+            let (enabled, timer_id): (i64, Option<String>) =
+                sqlx::query_as("SELECT enabled,timer_id FROM schedules WHERE id=?")
+                    .bind(schedule_id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(enabled, 0);
+            assert_eq!(timer_id, None);
+        }
+        let binding_config: String = sqlx::query_scalar(
+            "SELECT config_json FROM netfact_bindings WHERE connection_name='edge-device'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let binding_config: serde_json::Value = serde_json::from_str(&binding_config)?;
+        assert_eq!(binding_config["enabled"], false);
+        assert!(binding_config.get("timer_id").is_none());
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await?
+                .is_empty()
+        );
+        pool.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn remove_template_directory_preserves_connections_and_inventory() -> anyhow::Result<()> {

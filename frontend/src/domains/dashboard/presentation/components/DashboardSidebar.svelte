@@ -17,6 +17,7 @@
   import UploadIcon from "@lucide/svelte/icons/upload";
   import ShieldBanIcon from "@lucide/svelte/icons/shield-ban";
   import DatabaseBackupIcon from "@lucide/svelte/icons/database-backup";
+  import BracesIcon from "@lucide/svelte/icons/braces";
   import KeyRoundIcon from "@lucide/svelte/icons/key-round";
   import PanelLeftCloseIcon from "@lucide/svelte/icons/panel-left-close";
   import PanelLeftOpenIcon from "@lucide/svelte/icons/panel-left-open";
@@ -47,6 +48,8 @@
   ];
   let i18nCurrentLanguage = $derived($currentLanguageState);
   const navIconComponents: Record<string, typeof SearchIcon> = {
+    netfact: NetworkIcon,
+    normalizers: BracesIcon,
     show: SearchIcon,
     "config-fetch": FileDownIcon,
     command: SendIcon,
@@ -64,6 +67,7 @@
     backup: DatabaseBackupIcon,
     tasks: HistoryIcon,
     schedules: CalendarClockIcon,
+    timers: CalendarClockIcon,
     "config-history": FileClockIcon,
   };
   let groupedNavigationItems = $derived.by(() => {

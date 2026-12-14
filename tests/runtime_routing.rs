@@ -74,6 +74,32 @@ impl Fixture {
 }
 
 #[test]
+fn collection_respects_runtime_ownership_and_uses_the_service_sink() {
+    let mut fixture = Fixture::new();
+    let owner = std::fs::File::create(fixture.root.join("runtime.lock")).unwrap();
+    owner.lock().unwrap();
+    let mut collect = fixture
+        .command()
+        .args(["netfact", "collect", "edge", "--kind", "route"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(collect.try_wait().unwrap().is_none());
+    assert!(!fixture.root.join("rauto.db").exists());
+    drop(owner);
+    let local = collect.wait_with_output().unwrap();
+    assert!(!local.status.success());
+    assert!(String::from_utf8_lossy(&local.stdout).contains("not active"));
+
+    fixture.start();
+    let remote = fixture.run(&["netfact", "collect", "edge", "--kind", "route"]);
+    assert!(!remote.status.success());
+    assert!(String::from_utf8_lossy(&remote.stdout).contains("sink selected at startup"));
+}
+
+#[test]
 fn service_waits_for_existing_direct_runtime_ownership() {
     let mut fixture = Fixture::new();
     let owner = std::fs::OpenOptions::new()
@@ -123,6 +149,243 @@ fn assert_ok(output: &Output) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn netfact_normalizer_cli_inspects_and_registers_immutable_versions_without_a_sink() {
+    let mut fixture = Fixture::new();
+    let builtin = fixture.run(&[
+        "netfact",
+        "normalizer",
+        "show",
+        "builtin.huawei-vrp",
+        "--version",
+        "1",
+    ]);
+    assert_ok(&builtin);
+    let builtin: Value = serde_json::from_slice(&builtin.stdout).unwrap();
+    assert!(
+        builtin["script"]
+            .as_str()
+            .unwrap()
+            .contains("fn normalize(input)")
+    );
+    assert!(builtin["textfsm"].as_str().unwrap().contains("Value LINE"));
+    assert!(
+        !fixture
+            .run(&[
+                "netfact",
+                "normalizer",
+                "show",
+                "builtin.huawei-vrp",
+                "--version",
+                "missing"
+            ])
+            .status
+            .success()
+    );
+
+    let path = fixture.root.join("normalizer.json");
+    let definition = serde_json::json!({"id":"vendor.test", "version":"1", "script":"fn normalize(input) { #{data: input.rows} }", "complete":false, "textfsm":null});
+    std::fs::write(&path, definition.to_string()).unwrap();
+    fixture.start();
+    assert_ok(&fixture.run(&["netfact", "normalizer", "register", path.to_str().unwrap()]));
+    let show = [
+        "netfact",
+        "normalizer",
+        "show",
+        "vendor.test",
+        "--version",
+        "1",
+    ];
+    let saved = fixture.run(&show);
+    assert_ok(&saved);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved.stdout).unwrap(),
+        definition
+    );
+    let mut changed = definition.clone();
+    changed["complete"] = Value::Bool(true);
+    std::fs::write(&path, changed.to_string()).unwrap();
+    assert!(
+        !fixture
+            .run(&["netfact", "normalizer", "register", path.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_ok(&fixture.run(&[
+        "netfact",
+        "normalizer",
+        "bind",
+        "--profile",
+        "huawei",
+        "--format",
+        "custom-json",
+        "--normalizer-id",
+        "vendor.test",
+        "--version",
+        "1",
+    ]));
+    let listed = fixture.run(&["netfact", "normalizer", "list"]);
+    assert_ok(&listed);
+    let catalog: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(
+        catalog["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|binding| binding["normalizer_id"] == "vendor.test"
+                && binding["format"] == "custom-json")
+    );
+    fixture.stop();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fixture.run(&show).stdout).unwrap(),
+        definition
+    );
+}
+
+#[test]
+fn netfact_cli_manages_bindings_in_the_running_services_database() {
+    let mut fixture = Fixture::new();
+    assert_ok(&fixture.run(&[
+        "credential",
+        "add",
+        "test",
+        "--login-username",
+        "test",
+        "--auth-type",
+        "agent",
+    ]));
+    assert_ok(&fixture.run(&[
+        "device",
+        "add",
+        "edge",
+        "--host",
+        "192.0.2.1",
+        "--device-profile",
+        "cisco_ios",
+        "--credential",
+        "test",
+    ]));
+    let bind = [
+        "netfact",
+        "bind",
+        "edge",
+        "--format",
+        "cisco-ios-running-config",
+        "--json",
+    ];
+    let missing = fixture.run(&bind);
+    assert!(!missing.status.success());
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing.stdout),
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert!(message.contains("not active"), "{message}");
+
+    // Reserve an isolated endpoint; no real database is contacted by this test.
+    let reserved_endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", reserved_endpoint.local_addr().unwrap());
+    fixture.start_with_args(&["--netfact-endpoint", &endpoint, "--netfact-space", "east"]);
+    let saved = fixture.run(&bind);
+    assert_ok(&saved);
+    let saved: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(saved["device_id"], "edge");
+    assert_eq!(saved["connection_id"], "edge");
+    assert_eq!(saved["command"], "show running-config");
+    assert_eq!(saved["profile"], "cisco_ios");
+    assert_eq!(saved["enabled"], true);
+    assert_ok(&fixture.run(&["netfact", "status", "--json"]));
+
+    let explicit = fixture.run(&[
+        "netfact",
+        "bind",
+        "edge",
+        "--device-id",
+        "custom-edge",
+        "--format",
+        "cisco-ios-running-config",
+        "--json",
+    ]);
+    assert_ok(&explicit);
+    let explicit: Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(explicit["device_id"], "custom-edge");
+    assert_ok(&fixture.run(&bind));
+
+    let wrong_sink = fixture.run(&[
+        "netfact",
+        "bind",
+        "edge",
+        "--sink-id",
+        "other",
+        "--device-id",
+        "device-001",
+        "--format",
+        "cisco-ios-running-config",
+    ]);
+    assert!(!wrong_sink.status.success());
+    assert_ok(&fixture.run(&["netfact", "unbind", "edge"]));
+    let listed = fixture.run(&["netfact", "bindings", "--json"]);
+    assert_ok(&listed);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["enabled"], false);
+    assert_ok(&fixture.run(&bind));
+    fixture.stop();
+    fixture.start_with_args(&["--netfact-endpoint", &endpoint, "--netfact-space", "east"]);
+    let listed = fixture.run(&["netfact", "bindings", "--sink-id", "primary", "--json"]);
+    assert_ok(&listed);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["enabled"], true);
+    assert_eq!(listed[0]["device_id"], "edge");
+    let rule = [
+        "netfact",
+        "rule",
+        "set",
+        "cisco",
+        "--vendor-regex",
+        "(?i)^cisco$",
+        "--format",
+        "cisco-ios-running-config",
+        "--json",
+    ];
+    let preview = fixture.run(&[
+        "netfact",
+        "rule",
+        "set",
+        "cisco",
+        "--vendor-regex",
+        "(?i)^cisco$",
+        "--format",
+        "cisco-ios-running-config",
+        "--preview",
+    ]);
+    assert_ok(&preview);
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["matched_count"], 1);
+    assert_eq!(preview["effective_count"], 0);
+    assert_ok(&fixture.run(&rule));
+    assert_ok(&fixture.run(&["netfact", "inherit", "edge"]));
+    let listed = fixture.run(&["netfact", "rule", "list", "--json"]);
+    assert_ok(&listed);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["effective_count"], 1);
+    let overlap = fixture.run(&[
+        "netfact",
+        "rule",
+        "set",
+        "overlap",
+        "--vendor-regex",
+        "(?i)cisco",
+        "--format",
+        "cisco-ios-running-config",
+    ]);
+    assert!(!overlap.status.success());
+    assert_ok(&fixture.run(&["netfact", "rule", "disable", "cisco"]));
+    let listed = fixture.run(&["netfact", "rule", "list", "--json"]);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["enabled"], false);
 }
 
 #[test]
@@ -563,4 +826,100 @@ fn previews_skip_recording_exports_in_both_runtimes() {
         );
         assert!(!fixture.root.join("absent").exists());
     }
+}
+
+#[tokio::test]
+async fn delivery_cli_reports_storage_categories_without_database_details() {
+    let fixture = Fixture::new();
+    assert_ok(&fixture.run(&["netfact", "status", "--json"]));
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(fixture.root.join("rauto.db"));
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::query("ALTER TABLE netfact_outbox RENAME TO unavailable_outbox")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    for (args, operation, message) in [
+        (
+            vec!["status"],
+            "read_statuses",
+            "failed to read delivery status",
+        ),
+        (
+            vec!["deliveries", "list"],
+            "list_deliveries",
+            "failed to list netfact deliveries",
+        ),
+        (
+            vec!["deliveries", "retry", "1"],
+            "retry_delivery",
+            "failed to update delivery and audit record",
+        ),
+        (
+            vec!["deliveries", "discard", "1", "--reason", "private note"],
+            "discard_delivery",
+            "failed to update delivery and audit record",
+        ),
+    ] {
+        let output = fixture
+            .command()
+            .env("RUST_LOG", "warn")
+            .arg("netfact")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            logs.contains(operation) && logs.contains("database"),
+            "{logs}"
+        );
+        assert!(logs.contains(message), "{logs}");
+        assert!(!logs.contains("netfact_outbox"));
+        assert!(!logs.contains("no such table"));
+        assert!(!logs.contains("private note"));
+    }
+}
+
+#[test]
+fn timer_cli_manages_definitions_while_the_service_runs_and_preserves_references() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let created = fixture.run(&[
+        "timer",
+        "create",
+        "--content",
+        r#"{"name":"route-minute","cron_expression":"* * * * *","timezone":"UTC"}"#,
+    ]);
+    assert_ok(&created);
+    let timer: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = timer["id"].as_str().unwrap();
+    assert_ok(&fixture.run(&["timer", "show", "route-minute"]));
+    assert_ok(&fixture.run(&["timer", "disable", id]));
+    let listed = fixture.run(&["timer", "list"]);
+    assert_ok(&listed);
+    let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows[0]["enabled"], false);
+    assert_ok(&fixture.run(&["timer", "enable", id]));
+    assert_ok(&fixture.run(&[
+        "timer",
+        "update",
+        id,
+        "--content",
+        r#"{"name":"route-hour","cron_expression":"0 * * * *","timezone":"Asia/Shanghai"}"#,
+    ]));
+    assert_ok(&fixture.run(&["timer", "show", "route-hour"]));
+    let removed = fixture.run(&["timer", "delete", id]);
+    assert_ok(&removed);
+    let listed = fixture.run(&["timer", "list"]);
+    assert_ok(&listed);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout).unwrap(),
+        serde_json::json!([])
+    );
 }

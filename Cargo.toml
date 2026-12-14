@@ -17,8 +17,8 @@ include = [
     "Cargo.toml",
     "LICENSE",
     "migrations/**",
-    "proto/**",
     "README.md",
+    "examples/normalizers/huawei-vrp.cfg",
     "src/**",
     "static/**",
     "templates/**",
@@ -32,6 +32,8 @@ codegen-units = 1
 strip = "symbols"
 
 [dependencies]
+netfact-protocol = "0.0.1"
+prost-types = "0.14"
 aes-gcm = "0.11.1"
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["multipart"] }
@@ -74,16 +76,12 @@ textfsm-rust = { version = "0.3.1", features = ["serde"] }
 tokio = { version = "1.53.1", features = ["full"] }
 toml = "1.1.6"
 tonic = { version = "0.14.6", features = ["transport"] }
-tonic-prost = "0.14.6"
+tokio-stream = { version = "0.1", features = ["net"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
 tracing = "0.1.44"
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-
-[build-dependencies]
-protoc-bin-vendored = "3.2.0"
-tonic-build = "0.14.6"
-tonic-prost-build = "0.14.6"
+rhai = { version = "1.27.0", features = ["serde", "sync"] }
 
 [dev-dependencies]
 async-ssh2-tokio = "0.13.0"

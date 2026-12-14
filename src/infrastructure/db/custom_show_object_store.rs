@@ -82,11 +82,18 @@ pub fn list_enabled_for_profile(profile: &str) -> Result<Vec<CustomShowObject>> 
 }
 
 pub fn load_enabled(profile: &str, object: &str) -> Result<Option<CustomShowObject>> {
+    db::run_sync(load_enabled_with(db::pool(), profile, object))
+}
+
+pub(super) async fn load_enabled_with<'connection>(
+    executor: impl sqlx::Executor<'connection, Database = sqlx::Sqlite>,
+    profile: &str,
+    object: &str,
+) -> Result<Option<CustomShowObject>> {
     let profile = normalize_profile(profile)?;
     let object = normalize_object(object)?;
-    db::run_sync(async move {
-        let row = sqlx::query(
-            r#"
+    let row = sqlx::query(
+        r#"
             SELECT
                 device_profile,
                 object,
@@ -100,13 +107,12 @@ pub fn load_enabled(profile: &str, object: &str) -> Result<Option<CustomShowObje
             FROM custom_show_objects
             WHERE device_profile = ? AND object = ? AND enabled = 1
             "#,
-        )
-        .bind(profile)
-        .bind(object)
-        .fetch_optional(db::pool())
-        .await?;
-        Ok(row.map(show_object_from_row))
-    })
+    )
+    .bind(profile)
+    .bind(object)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(show_object_from_row))
 }
 
 pub fn upsert(

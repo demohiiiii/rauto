@@ -1,11 +1,14 @@
 use crate::agent::config::AgentConfig;
-use crate::agent::grpc_client::ManagerGrpcClient;
-use crate::agent::report_mode::ManagerReportMode;
+use crate::agent::grpc_client::NetfactGrpcClient;
 use crate::agent::{
     collect_reported_device_statuses, collect_reported_inventory_devices, count_connections,
     count_templates, default_agent_name, device_inventory_signature, list_agent_capabilities,
 };
-use crate::manager_grpc::rauto::manager::v1::{
+use crate::application::state::AppState;
+use crate::web::models::{TaskCallback, TaskEvent};
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use netfact_protocol::agent::v1::{
     HeartbeatRequest as GrpcHeartbeatRequest, OfflineRequest as GrpcOfflineRequest,
     RegisterAgentRequest as GrpcRegisterAgentRequest,
     ReportDevicesRequest as GrpcReportDevicesRequest, ReportErrorRequest as GrpcReportErrorRequest,
@@ -14,12 +17,6 @@ use crate::manager_grpc::rauto::manager::v1::{
     TaskCallbackRequest as GrpcTaskCallbackRequest, TaskEventRequest as GrpcTaskEventRequest,
     UpdateDeviceStatusRequest as GrpcUpdateDeviceStatusRequest,
 };
-use crate::web::models::{TaskCallback, TaskEvent};
-use crate::web::state::AppState;
-use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
@@ -28,6 +25,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Duration, MissedTickBehavior, interval, sleep, timeout};
 use tracing::{error, info, warn};
 
+mod control;
 mod device_sync;
 mod lifecycle;
 mod task_reporting;
@@ -41,11 +39,10 @@ struct RegistrarRuntime {
     port: Option<u16>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentRegistrar {
-    client: Client,
     config: AgentConfig,
-    grpc: ManagerGrpcClient,
+    grpc: NetfactGrpcClient,
     runtime: Arc<Mutex<RegistrarRuntime>>,
     syncing_inventory: Arc<AtomicBool>,
     updating_status: Arc<AtomicBool>,
@@ -55,128 +52,6 @@ pub struct AgentRegistrar {
 pub struct RegistrarSnapshot {
     pub registered_at: Option<String>,
     pub last_heartbeat_at: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpRegisterRequest {
-    name: String,
-    host: String,
-    port: u16,
-    version: String,
-    capabilities: Vec<String>,
-    connections_count: u32,
-    templates_count: u32,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpHeartbeatRequest {
-    name: String,
-    status: String,
-    running_tasks: u32,
-    connections_count: u32,
-    templates_count: u32,
-    uptime_seconds: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpOfflineRequest {
-    name: String,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpReportDevicesRequest {
-    name: String,
-    devices: Vec<HttpReportedInventoryDevice>,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpUpdateDeviceStatusRequest {
-    name: String,
-    devices: Vec<HttpReportedDeviceStatus>,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpReportErrorRequest {
-    name: String,
-    category: String,
-    kind: String,
-    severity: String,
-    occurred_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    task_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    target_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    http_method: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    http_status: Option<u16>,
-    retryable: bool,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<Value>,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpTaskEventRequest {
-    task_id: String,
-    agent_name: String,
-    event_type: String,
-    message: String,
-    level: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stage: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    progress: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<Value>,
-    occurred_at: String,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpReportedInventoryDevice {
-    name: String,
-    host: String,
-    port: u16,
-    device_profile: String,
-}
-
-#[derive(Debug, Serialize)]
-struct HttpReportedDeviceStatus {
-    name: String,
-    host: String,
-    reachable: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct RegisterEnvelope {
-    #[allow(dead_code)]
-    success: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReportDevicesEnvelope {
-    #[allow(dead_code)]
-    success: bool,
-    data: Option<ReportDevicesData>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReportDevicesData {
-    synced: u32,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateDeviceStatusEnvelope {
-    #[allow(dead_code)]
-    success: bool,
-    data: Option<UpdateDeviceStatusData>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateDeviceStatusData {
-    updated: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -246,22 +121,22 @@ pub fn current_agent_name(state: &AppState) -> String {
     state.agent_name().unwrap_or_else(default_agent_name)
 }
 
-fn resolve_advertise_host(bind: &str, manager_url: &str) -> Result<String> {
+fn resolve_advertise_host(bind: &str, netfact_url: &str) -> Result<String> {
     let normalized = bind.trim();
     if is_explicit_advertise_host(normalized) {
         return Ok(normalized.to_string());
     }
 
-    let url = reqwest::Url::parse(manager_url)
-        .with_context(|| format!("invalid manager url '{}'", manager_url))?;
-    let manager_host = url
+    let url = reqwest::Url::parse(netfact_url)
+        .with_context(|| format!("invalid netfact endpoint '{}'", netfact_url))?;
+    let netfact_host = url
         .host_str()
-        .ok_or_else(|| anyhow!("manager url '{}' missing host", manager_url))?;
-    let manager_port = url.port_or_known_default().unwrap_or(80);
+        .ok_or_else(|| anyhow!("netfact endpoint '{}' missing host", netfact_url))?;
+    let netfact_port = url.port_or_known_default().unwrap_or(80);
 
-    for addr in (manager_host, manager_port)
+    for addr in (netfact_host, netfact_port)
         .to_socket_addrs()
-        .with_context(|| format!("failed to resolve manager host '{}'", manager_host))?
+        .with_context(|| format!("failed to resolve netfact host '{}'", netfact_host))?
     {
         let bind_addr = if addr.is_ipv6() {
             "[::]:0"

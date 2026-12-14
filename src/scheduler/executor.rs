@@ -1,6 +1,7 @@
 use crate::application::execution::{
     execute_scheduled_config_batch, execute_scheduled_orchestration, execute_scheduled_tx_workflow,
 };
+use crate::application::state::AppState;
 use crate::domain::scheduling::ScheduledAction;
 use crate::domain::task::{TaskCallback, TaskOperation, TaskStatus, build_error_result_summary};
 use crate::infrastructure::db::schedule_store::ClaimedScheduleRun;
@@ -10,7 +11,6 @@ use crate::interfaces::api::models::{
     ExecuteOrchestrationRequest, ExecuteTxWorkflowRequest, ExecutionTargetOptions,
     ManagedTaskOptions,
 };
-use crate::web::state::AppState;
 use chrono::Utc;
 use serde_json::Value;
 use std::sync::Arc;
@@ -27,7 +27,9 @@ pub async fn execute_claimed_run(
         .ok_or_else(|| "claimed schedule run is missing task_id".to_string())?;
     let operation = match &claimed.schedule.definition.action {
         ScheduledAction::Orchestrate { .. } => TaskOperation::Orchestrate,
-        ScheduledAction::ConfigFetch { .. } => TaskOperation::Exec,
+        ScheduledAction::ConfigFetch { .. } | ScheduledAction::NetfactCollect { .. } => {
+            TaskOperation::Exec
+        }
         ScheduledAction::TxWorkflow { .. } => TaskOperation::TxWorkflow,
     };
     task_store::save_task_accepted(&task_id, operation).map_err(|error| error.to_string())?;
@@ -38,8 +40,36 @@ pub async fn execute_claimed_run(
     let action = claimed.schedule.definition.action.clone();
     let execution_state = state.clone();
     let execution_task_id = task_id.clone();
+    let timer_id = claimed.schedule.definition.timer_id.clone();
     let execution = async move {
         match action {
+            ScheduledAction::NetfactCollect { sink_id, target } => {
+                let queued = Box::pin(crate::application::netfact::collect::run_scheduled(
+                    execution_state,
+                    &sink_id,
+                    &target,
+                    timer_id.as_deref(),
+                    &claimed.run.id,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+                let callback = TaskCallback {
+                    task_id: execution_task_id,
+                    agent_name: "local".into(),
+                    status: TaskStatus::Success,
+                    started_at: started_at.to_rfc3339(),
+                    completed_at: Utc::now().to_rfc3339(),
+                    execution_time_ms: started_instant.elapsed().as_millis() as u64,
+                    result_summary: None,
+                    result: Some(
+                        serde_json::json!({"timer_id":timer_id,"target":target,"queued_deliveries":queued}),
+                    ),
+                    error: None,
+                };
+                task_store::save_task_callback(&callback, TaskOperation::Exec)
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            }
             ScheduledAction::Orchestrate {
                 template_name,
                 vars,

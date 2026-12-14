@@ -1,0 +1,7 @@
+{
+  "id": "vendor.example.interfaces",
+  "version": "1",
+  "textfsm": "Value Required NAME (\\S+)\nValue Required ADMIN (enable|disable)\nValue ACCESS (\\S+)\n\nStart\n  ^${NAME}\\s+${ADMIN}\\s+${ACCESS}\\s*$$ -> Record\n",
+  "script": "// This synthetic fixture describes a complete configuration containing only interfaces.\nfn normalize(input) {\n    let interfaces = [];\n    let extensions = [];\n    for row in input.rows {\n        interfaces.push(#{name: row.name, type: \"iana-if-type:ethernetCsmacd\", enabled: row.admin == \"enable\"});\n        extensions.push(#{\n            id: #{namespace: \"vendor.example\", entity_path: [\n                #{name: \"ietf-interfaces:interfaces\", keys: #{}},\n                #{name: \"interface\", keys: #{name: row.name}}\n            ]},\n            data: #{access: row.access.split(\",\")}\n        });\n    }\n    #{data: #{\"ietf-interfaces:interfaces\": #{interface: interfaces}},\n      extensions: #{namespaces: [\"vendor.example\"], upserts: extensions, deletes: []}}\n}\n",
+  "complete": true
+}

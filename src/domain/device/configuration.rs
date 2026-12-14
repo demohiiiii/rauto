@@ -1,6 +1,5 @@
 use regex::Regex;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DeviceConfigSnapshotSortOrder {
@@ -18,6 +17,7 @@ pub struct NewDeviceConfigSnapshot<'a> {
     pub command: &'a str,
     pub source: &'a str,
     pub task_id: Option<&'a str>,
+    pub schedule_run_id: Option<&'a str>,
     pub fetched_at_ms: i64,
     pub content: &'a str,
     pub sha256: &'a str,
@@ -74,14 +74,7 @@ pub fn normalize_config(content: &str, patterns: &[String]) -> String {
 }
 
 pub fn sha256_hex(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{:02x}", byte));
-    }
-    hex
+    crate::domain::sha256_hex(text.as_bytes())
 }
 
 #[cfg(test)]

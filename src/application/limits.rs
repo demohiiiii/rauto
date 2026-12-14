@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
+pub(crate) const DEFAULT_EXECUTION_CONCURRENCY: usize = 4;
+
 type DeviceLocks = HashMap<(String, u16), Weak<tokio::sync::Mutex<()>>>;
 
 struct Limits {
@@ -19,7 +21,7 @@ impl ExecutionLease {
     pub async fn acquire(host: &str, port: u16) -> Self {
         static LIMITS: OnceLock<Limits> = OnceLock::new();
         let limits = LIMITS.get_or_init(|| Limits {
-            slots: Arc::new(Semaphore::new(4)),
+            slots: Arc::new(Semaphore::new(DEFAULT_EXECUTION_CONCURRENCY)),
             devices: Mutex::new(HashMap::new()),
         });
         let device = {

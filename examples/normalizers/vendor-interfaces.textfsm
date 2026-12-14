@@ -1,0 +1,6 @@
+Value Required NAME (\S+)
+Value Required ADMIN (enable|disable)
+Value ACCESS (\S+)
+
+Start
+  ^${NAME}\s+${ADMIN}\s+${ACCESS}\s*$$ -> Record

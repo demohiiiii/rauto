@@ -43,6 +43,11 @@ pub struct ExecutionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "request", rename_all = "snake_case")]
 pub enum ExecutionAction {
+    NetfactCollect {
+        sink_id: String,
+        connection_name: String,
+        kind: String,
+    },
     Exec(ExecRequest),
     Show(ShowExecuteRequest),
     ExecBatch(ExecBatchExecuteRequest),
@@ -105,11 +110,16 @@ pub struct ExecutionFailure {
 #[serde(tag = "state", content = "result", rename_all = "snake_case")]
 pub enum ExecutionReply {
     Completed(Box<ExecutionOutput>),
+    Collected(Vec<crate::domain::netfact::QueuedDelivery>),
     Failed(ExecutionFailure),
 }
 
 impl ExecutionReply {
     pub fn success(&self) -> bool {
-        matches!(self, Self::Completed(output) if output.summary().success)
+        match self {
+            Self::Completed(output) => output.summary().success,
+            Self::Collected(_) => true,
+            Self::Failed(_) => false,
+        }
     }
 }

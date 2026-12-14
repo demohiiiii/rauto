@@ -3,59 +3,37 @@
 ## Startup
 
 ```sh
-rauto agent --bind 0.0.0.0 --port 8123 \
-  --manager-url http://manager:50051 --agent-name edge-sh-01 --report-mode grpc
+rauto agent --netfact-endpoint http://127.0.0.1:50051 \
+  --netfact-space east --netfact-create-space --netfact-agent-id rauto-east
 ```
 
-The listener defaults to `0.0.0.0:8123`. Manager registration needs an effective
-manager URL and agent name. Values resolve from flags/environment before the
-TOML configuration (`RAUTO_HOME/agent.toml` by default). Check those sources
-before asking for missing settings. `--agent-config` chooses another file.
+The listener defaults to `127.0.0.1:8123`; remote control uses an outbound gRPC
+channel and does not need inbound listener access. Endpoint and
+space come from startup flags or `RAUTO_NETFACT_*` environment variables and
+cannot be changed by API. Source ID defaults to `rauto-<hostname>`. In password
+mode use `--netfact-username` and `--netfact-password-env` and provision the
+Agent account and space grant first. The username becomes the Agent ID.
 
-| CLI option | Environment |
-| --- | --- |
-| `--manager-url` | `RAUTO_MANAGER_URL` |
-| `--agent-name` | `RAUTO_AGENT_NAME` |
-| `--agent-token` | `RAUTO_AGENT_TOKEN` |
-| `--report-mode` | `RAUTO_MANAGER_REPORT_MODE` |
-| `--probe-report-interval` | `RAUTO_AGENT_PROBE_REPORT_INTERVAL` |
+`--agent-token` / `RAUTO_AGENT_TOKEN` protects the optional local API and is
+required for non-loopback binding. This is separate from database credentials.
+`--heartbeat-interval` / `RAUTO_AGENT_HEARTBEAT_INTERVAL` defaults to 30 seconds,
+accepts 1–3600; `--probe-report-interval` /
+`RAUTO_AGENT_PROBE_REPORT_INTERVAL` defaults to 300, and zero disables periodic
+probes. `--port 0` allocates an ephemeral local port.
 
-Prefer token configuration through the existing environment/config over
-secret command-line values. Agent APIs use token authentication rather than
-the standalone Web password login.
-
-## Configuration
-
-```toml
-[manager]
-url = "http://manager:50051"
-report_mode = "grpc"
-
-[agent]
-name = "edge-sh-01"
-heartbeat_interval = 30
-probe_report_interval = 300
-```
-
-Report mode defaults to `grpc`. Choose `http` for an HTTP-only manager and use
-the manager's actual endpoint/port. `probe_report_interval = 0` disables
-periodic device liveness probes, not registration or heartbeats. CLI/env
-overrides are available for the probe interval; heartbeat is configured in
-TOML and defaults to 30 seconds.
-
-The agent registers, sends heartbeat/status, reports task events, and accepts
-manager tasks over its current HTTP/gRPC adapters. Device changes still execute
-through command/interactive or transaction-workflow/orchestration capabilities;
-there is no standalone transaction-block executor.
+The Agent reports runtime status, inventory and asynchronous task results.
+Device bindings, profiles, TextFSM templates and Rhai scripts stay local.
 
 ## Diagnose
 
-Confirm manager endpoint, chosen transport, unique agent name, authentication,
-and manager-to-agent callback reachability. Keep token values out of logs and
-reports. Verify the agent and manager agree on current task/proto contracts
-before changing persisted data. For device failures use
-[Troubleshooting](troubleshooting.md); for a local workbench use
-[Web](web-runbook.md).
+Check endpoint, space, identity/grants, database authentication and outbound
+control-channel connectivity. Channels allow 16 concurrent tasks and task
+payloads/results below 16 MiB minus 4 KiB. Default timeout is 300 seconds;
+`x-netfact-task-timeout-ms` accepts 1–3600000 milliseconds. Disconnects fail
+pending calls without replay. Timeout/cancellation does not undo device actions
+or stop accepted asynchronous jobs. Never replay device-changing requests based
+only on a transport failure. Keep credentials out of logs and reports.
 
-Source: `src/agent/config.rs`, `src/agent/report_mode.rs`, `src/cli/args.rs`,
-`src/agent/`, and `proto/`.
+Use isolated temporary `RAUTO_HOME` for tests. Source: `src/agent/`,
+`src/cli/args.rs`, and `docs/en/agent-control.md`. For device failures use
+[Troubleshooting](troubleshooting.md); for a workbench use [Web](web-runbook.md).

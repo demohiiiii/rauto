@@ -172,6 +172,30 @@ const navigationDefinitions: NavigationDefinition[] = [
     label: "Configuration History",
     group: "management",
   },
+  {
+    id: "netfact",
+    path: "/app/netfact",
+    tab: "netfact",
+    labelKey: "netfactTitle",
+    label: "Data delivery",
+    group: "management",
+  },
+  {
+    id: "timers",
+    path: "/app/timers",
+    tab: "timers",
+    labelKey: "timersTitle",
+    label: "Timers",
+    group: "management",
+  },
+  {
+    id: "normalizers",
+    path: "/app/normalizers",
+    tab: "normalizers",
+    labelKey: "normalizersTitle",
+    label: "Normalizers",
+    group: "management",
+  },
 ];
 
 export const dashboardRoutes: DashboardRoute[] = navigationDefinitions.map(
@@ -195,6 +219,21 @@ export const dashboardNavigationItems: DashboardNavigationItem[] =
   }));
 
 export const dashboardPageDefinitions: DashboardPageDefinition[] = [
+  {
+    id: "timers",
+    load: () =>
+      import("$domains/timers/presentation/components/TimersWorkspace.svelte"),
+  },
+  {
+    id: "normalizers",
+    load: () =>
+      import("$domains/netfact/presentation/components/NetfactNormalizers.svelte"),
+  },
+  {
+    id: "netfact",
+    load: () =>
+      import("$domains/netfact/presentation/components/NetfactWorkspace.svelte"),
+  },
   {
     id: "show",
     load: () =>

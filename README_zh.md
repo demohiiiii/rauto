@@ -4,6 +4,8 @@
 
 # rauto
 
+[English](README.md) | [简体中文](README_zh.md)
+
 **AI 时代操控网络设备的双手**
 
 [![Crates.io](https://img.shields.io/crates/v/rauto.svg)](https://crates.io/crates/rauto)
@@ -116,11 +118,12 @@ rauto web --bind 127.0.0.1 --port 3000
 - **SFTP 上传**：支持将本地文件直接上传到暴露 `sftp` 子系统的 SSH 主机。
 - **数据备份与恢复**：支持对 `~/.rauto` 运行数据做全量备份与恢复。
 - **异步任务追踪**：可在 Web UI 中查看排队中、运行中、已完成任务的状态、事件、附件与录制。
-- **Agent 模式**：支持通过 `rauto agent` 接入 manager，完成注册、心跳、受保护 API 与任务回调。
+- **[可复用定时器](docs/zh-CN/timers.md)** 让多个定时任务共用一套 Cron 表达式和时区设置。
+- **Agent 模式**支持通过 `rauto agent` 上报设备清单、接收任务并返回执行结果。
 - **多设备编排执行（Web + CLI）**：支持基于计划文件对多台设备分阶段串行/并发执行，并复用现有 `tx` / `tx-workflow` 能力。
 - **命令黑名单**：支持在命令真正下发前做全局拦截，并支持 `*` 通配符。
 - **多目标并行执行**：`show`、`exec`、`interactive` 均支持按已保存连接、inventory 分组和标签扇出执行，受控并发（`--max-parallel`，默认 4），并在执行前完成全量预检。
-- **配置抓取**：按设备 profile 抓取 `running`/`startup` 配置，返回原文与规范化双 SHA-256 哈希用于漂移检测，支持按时间戳落盘归档，并提供供 manager 集成的批量 API。
+- **配置抓取**支持按设备 profile 单独或批量抓取 `running` 和 `startup` 配置，按时间戳归档，并通过原文与规范化文本的 SHA-256 哈希检测配置漂移。
 
 ## 安装
 
@@ -677,7 +680,7 @@ rauto config volatile add cisco_ios '^! Last modified by .*'
 rauto config volatile remove cisco_ios '^! Last modified by .*'
 ```
 
-抓取命令与易变行规则也可以在 Web 控制台的 **模板管理 -> 配置抓取命令** 中管理，同时提供 `/api/config/commands` 与 `/api/config/volatile-patterns` 端点（以及对应的 agent gRPC 方法）供 manager 集成。
+在 Web 控制台的 **模板管理 -> 配置抓取命令** 中可以管理抓取命令与易变行规则，也可以使用 `/api/config/commands`、`/api/config/volatile-patterns` 或对应的 Agent gRPC 方法。
 
 同样的能力也通过 `POST /api/config/batch-fetch` 与 agent gRPC 的 `FetchConfigBatch` 方法暴露给集成方，逐台返回配置内容、双哈希与 `fetched_at` 时间戳；传 `include_normalized: true` 可额外返回规范化全文。
 
@@ -881,40 +884,10 @@ Web 控制台主要能力：
 
 #### Agent 模式
 
-现在 `rauto web` 保持为本地自管的 UI。需要连接 `rauto-manager`、注册心跳和受保护 API 时，改用专门的 `rauto agent` 启动。
-
-```bash
-rauto agent \
-    --bind 0.0.0.0 \
-    --port 8123 \
-    --manager-url http://manager:50051 \
-    --report-mode grpc \
-    --agent-name agent-beijing-01 \
-    --agent-token my-secret-token \
-    --probe-report-interval 300
-```
-
-也可以把默认配置放到 `~/.rauto/agent.toml`：
-
-```toml
-[manager]
-url = "http://manager:50051"
-token = "my-secret-token"
-report_mode = "grpc"
-
-[agent]
-name = "agent-beijing-01"
-heartbeat_interval = 30
-probe_report_interval = 300
-```
-
-Agent 模式提供：
-
-- 通过 `grpc` 或 `http` 完成 manager 注册、心跳、设备清单同步和离线通知
-- 在同一端口上提供给 manager 调用的 HTTP / gRPC 任务接口
-- 通过当前上报通道回传异步任务事件和最终任务回调
-- 提供受保护的状态查看与批量探测接口，方便 manager 做健康检查
-- 配置 token 后，浏览器端和 manager 侧请求都会按同一套 token 机制受保护
+在本地管理设备时，使用 `rauto web` 启动独立工作台。需要接收远程任务时，
+`rauto agent` 会主动建立 gRPC 连接，定期发送心跳并上报设备清单。
+本地 API 默认监听 `127.0.0.1:8123`，绑定非回环地址时必须提供 `--agent-token`。
+启动参数和任务限制详见 [Agent 控制](docs/zh-CN/agent-control.md)。
 
 ### Template 存储管理命令
 
@@ -1269,6 +1242,49 @@ rauto tx-workflow ./workflow.json --dry-run --json
 
 - [templates/examples/fabric-change-workflow.json](templates/examples/fabric-change-workflow.json)
 
+#### 循环与条件分支
+
+工作流的 `blocks` 和事务块的 `steps` 都支持 `loop` 和 `choice`。循环体和各条件分支沿用所在层的 `blocks` 或 `steps` 键。在 `steps` 内展开的命令及其回滚操作仍属于同一个事务块。
+
+将下面的工作流保存为 `inspect.json`。它会为每个标记为需要检查的端口生成一条查询命令。
+
+```json
+{
+  "name": "inspect-ports",
+  "fail_fast": true,
+  "blocks": [{
+    "name": "inspect",
+    "fail_fast": true,
+    "rollback_policy": "none",
+    "steps": [{
+      "kind": "loop",
+      "iterations": "vars.ports",
+      "item_variable": "port",
+      "steps": [{
+        "kind": "choice",
+        "branches": [{
+          "condition": "port.inspect",
+          "steps": [{
+            "run": { "kind": "command", "mode": "Enable", "command": "show interfaces {{ port.name }}" }
+          }]
+        }]
+      }]
+    }]
+  }]
+}
+```
+
+```sh
+rauto tx-workflow inspect.json --vars-json '{"ports":[{"name":"Gi0/1","inspect":true},{"name":"Gi0/2","inspect":false}]}' --dry-run --json
+```
+
+预演结果中只有 `show interfaces Gi0/1`。`iterations` 和 `condition` 使用不带 `{{ }}` 的 MiniJinja 表达式。rauto 在设备执行前根据变量和连接上下文求值，表达式无法读取命令输出。
+
+- `iterations` 的求值结果可以是列表或非负整数。`"3"` 会依次产生 0、1、2。`item_variable` 默认为 `item`，示例中的 `port` 和 `vars.port` 指向同一项。`loop.index` 从 1 开始，`loop.index0` 从 0 开始。嵌套循环结束后恢复外层变量。
+- `choice` 按顺序检查布尔条件，只渲染第一个命中的分支。全部未命中时，渲染可选的 `else` 数组。
+- 两个层级合计最多嵌套 16 层。访问节点、循环迭代和条件判断合计最多 1,000 次。展开后至少保留一个事务块，每个事务块至少包含一条命令。
+- 使用 `whole_resource` 回滚时，`trigger_step_index` 从 0 开始，指向原始 `steps` 数组中的一项。如果该项是循环或分支，其展开后的最后一条命令成功后，整组资源才具备回滚条件。触发项展开为空时，校验失败。
+
 ### 多设备编排
 
 ```bash
@@ -1505,7 +1521,6 @@ Group JSON 结构：
 
 Rust 后端是单一 Cargo package。`src/domain/` 负责领域模型和规则，
 `src/infrastructure/` 与 `src/interfaces/` 分别负责持久化和传输适配。
-模块归属和依赖规则见 [后端架构](docs/architecture.md)。
 
 默认情况下，`rauto` 将运行时数据存储在 `~/.rauto/` 下。
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { TimerSummary } from "$domains/timers/index.js";
   import CalendarClockIcon from "@lucide/svelte/icons/calendar-clock";
   import PauseIcon from "@lucide/svelte/icons/pause";
   import PencilIcon from "@lucide/svelte/icons/pencil";
@@ -149,6 +150,10 @@
               <code class="text-xs text-muted-foreground">
                 {schedule.cron_expression} · {schedule.timezone}
               </code>
+              {#if schedule.timer_id}<TimerSummary
+                  timers={display.timers}
+                  value={schedule.timer_id}
+                />{/if}
               <span class="text-xs text-muted-foreground">
                 {tr("scheduleNextRun", "Next")}: {schedule.nextRunText}
               </span>

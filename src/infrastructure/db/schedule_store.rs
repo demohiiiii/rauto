@@ -3,7 +3,7 @@ use crate::domain::scheduling::{
     ScheduledAction, StoredSchedule, next_run_after_ms, timestamp_ms_to_rfc3339,
 };
 use crate::infrastructure::db;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use sqlx::{Row, Sqlite, Transaction};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,41 +17,11 @@ pub struct ClaimedScheduleRun {
 }
 
 pub async fn create_schedule(definition: ScheduleDefinition) -> Result<StoredSchedule> {
-    definition.validate()?;
-    let definition = definition.normalized();
-    let now = now_ms();
+    ensure_user_action(&definition)?;
+    let mut tx = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     let id = new_id("schedule");
-    let next_run_at = definition
-        .enabled
-        .then(|| next_run_after_ms(&definition.cron_expression, &definition.timezone, now))
-        .transpose()?;
-    let action_json = serde_json::to_string(&definition.action)?;
-
-    sqlx::query(
-        r#"
-        INSERT INTO schedules (
-            id, name, cron_expression, timezone, action_type, action_payload_json,
-            payload_version, enabled, overlap_policy, misfire_policy,
-            max_runtime_seconds, next_run_at_ms, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(&id)
-    .bind(&definition.name)
-    .bind(&definition.cron_expression)
-    .bind(&definition.timezone)
-    .bind(definition.action.action_type())
-    .bind(action_json)
-    .bind(definition.enabled)
-    .bind(definition.overlap_policy.as_str())
-    .bind(definition.misfire_policy.as_str())
-    .bind(definition.max_runtime_seconds as i64)
-    .bind(next_run_at)
-    .bind(now)
-    .bind(now)
-    .execute(db::pool())
-    .await?;
-
+    write_definition(&mut tx, &id, definition, None).await?;
+    tx.commit().await?;
     get_schedule(&id)
         .await?
         .ok_or_else(|| anyhow!("created schedule was not found"))
@@ -61,81 +31,164 @@ pub async fn update_schedule(
     id: &str,
     definition: ScheduleDefinition,
 ) -> Result<Option<StoredSchedule>> {
-    definition.validate()?;
-    let definition = definition.normalized();
-    let now = now_ms();
-    let next_run_at = definition
-        .enabled
-        .then(|| next_run_after_ms(&definition.cron_expression, &definition.timezone, now))
-        .transpose()?;
-    let action_json = serde_json::to_string(&definition.action)?;
-    let result = sqlx::query(
-        r#"
-        UPDATE schedules
-        SET name = ?, cron_expression = ?, timezone = ?, action_type = ?,
-            action_payload_json = ?, payload_version = 1, enabled = ?,
-            overlap_policy = ?, misfire_policy = ?, max_runtime_seconds = ?,
-            next_run_at_ms = ?, updated_at_ms = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(&definition.name)
-    .bind(&definition.cron_expression)
-    .bind(&definition.timezone)
-    .bind(definition.action.action_type())
-    .bind(action_json)
-    .bind(definition.enabled)
-    .bind(definition.overlap_policy.as_str())
-    .bind(definition.misfire_policy.as_str())
-    .bind(definition.max_runtime_seconds as i64)
-    .bind(next_run_at)
-    .bind(now)
-    .bind(id.trim())
-    .execute(db::pool())
-    .await?;
-    if result.rows_affected() == 0 {
+    ensure_user_action(&definition)?;
+    let mut tx = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = sqlx::query("SELECT * FROM schedules WHERE id=?")
+        .bind(id.trim())
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
         return Ok(None);
-    }
+    };
+    ensure_unmanaged(&row)?;
+    write_definition(&mut tx, id.trim(), definition, None).await?;
+    tx.commit().await?;
     get_schedule(id).await
 }
 
 pub async fn set_schedule_enabled(id: &str, enabled: bool) -> Result<Option<StoredSchedule>> {
-    let Some(schedule) = get_schedule(id).await? else {
+    let mut tx = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = sqlx::query("SELECT * FROM schedules WHERE id=?")
+        .bind(id.trim())
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
         return Ok(None);
     };
-    let now = now_ms();
-    let next_run_at = enabled
-        .then(|| {
-            next_run_after_ms(
-                &schedule.definition.cron_expression,
-                &schedule.definition.timezone,
-                now,
-            )
-        })
-        .transpose()?;
-    sqlx::query(
-        "UPDATE schedules SET enabled = ?, next_run_at_ms = ?, updated_at_ms = ? WHERE id = ?",
-    )
-    .bind(enabled)
-    .bind(next_run_at)
-    .bind(now)
-    .bind(id.trim())
-    .execute(db::pool())
-    .await?;
+    ensure_unmanaged(&row)?;
+    let mut definition = row_to_schedule(row)?.definition;
+    definition.enabled = enabled;
+    write_definition(&mut tx, id.trim(), definition, None).await?;
+    tx.commit().await?;
     get_schedule(id).await
 }
 
 pub async fn delete_schedule(id: &str) -> Result<bool> {
-    let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-    if active_run_exists(&mut transaction, id.trim()).await? {
-        return Err(anyhow!("schedule has an active run"));
-    }
-    let result = sqlx::query("DELETE FROM schedules WHERE id = ?")
+    let mut tx = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = sqlx::query("SELECT * FROM schedules WHERE id=?")
         .bind(id.trim())
-        .execute(&mut *transaction)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        return Ok(false);
+    };
+    ensure_unmanaged(&row)?;
+    if active_run_exists(&mut tx, id.trim()).await? {
+        bail!("schedule has an active run");
+    }
+    sqlx::query("DELETE FROM schedules WHERE id=?")
+        .bind(id.trim())
+        .execute(&mut *tx)
         .await?;
-    transaction.commit().await?;
-    Ok(result.rows_affected() == 1)
+    tx.commit().await?;
+    Ok(true)
+}
+
+fn ensure_user_action(definition: &ScheduleDefinition) -> Result<()> {
+    definition.validate()?;
+    if matches!(definition.action, ScheduledAction::NetfactCollect { .. }) {
+        bail!("collection schedules are managed through netfact bindings");
+    }
+    Ok(())
+}
+
+fn ensure_unmanaged(row: &sqlx::sqlite::SqliteRow) -> Result<()> {
+    if row.get::<Option<String>, _>("owner_key").is_some() {
+        bail!("collection schedules are managed through netfact bindings");
+    }
+    Ok(())
+}
+
+pub(crate) async fn cancel_queued(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<()> {
+    sqlx::query("UPDATE schedule_runs SET status='skipped',skip_reason='timing or binding changed',completed_at_ms=? WHERE schedule_id=? AND status='queued' AND trigger_type='cron'")
+        .bind(now_ms()).bind(id).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn write_definition(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    definition: ScheduleDefinition,
+    owner: Option<&str>,
+) -> Result<()> {
+    definition.validate()?;
+    let mut definition = definition.normalized();
+    let mut effective_enabled = definition.enabled;
+    if let Some(timer_id) = &definition.timer_id {
+        let timer = super::timer_store::get_in_transaction(tx, timer_id)
+            .await?
+            .ok_or_else(|| anyhow!("timer not found"))?;
+        definition.cron_expression = timer.definition.cron_expression;
+        definition.timezone = timer.definition.timezone;
+        effective_enabled &= timer.definition.enabled;
+    }
+    let now = now_ms();
+    let next = effective_enabled
+        .then(|| next_run_after_ms(&definition.cron_expression, &definition.timezone, now))
+        .transpose()?;
+    sqlx::query("INSERT INTO schedules(id,name,cron_expression,timezone,action_type,action_payload_json,payload_version,enabled,overlap_policy,misfire_policy,max_runtime_seconds,next_run_at_ms,created_at_ms,updated_at_ms,timer_id,owner_key) VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,cron_expression=excluded.cron_expression,timezone=excluded.timezone,action_type=excluded.action_type,action_payload_json=excluded.action_payload_json,enabled=excluded.enabled,overlap_policy=excluded.overlap_policy,misfire_policy=excluded.misfire_policy,max_runtime_seconds=excluded.max_runtime_seconds,next_run_at_ms=excluded.next_run_at_ms,updated_at_ms=excluded.updated_at_ms,timer_id=excluded.timer_id")
+        .bind(id).bind(&definition.name).bind(&definition.cron_expression).bind(&definition.timezone)
+        .bind(definition.action.action_type()).bind(serde_json::to_string(&definition.action)?)
+        .bind(definition.enabled).bind(definition.overlap_policy.as_str()).bind(definition.misfire_policy.as_str())
+        .bind(definition.max_runtime_seconds as i64).bind(next).bind(now).bind(now).bind(&definition.timer_id).bind(owner)
+        .execute(&mut **tx).await?;
+    cancel_queued(tx, id).await?;
+    Ok(())
+}
+
+pub(crate) fn binding_owner(sink: &str, connection: &str, kind: &str) -> String {
+    serde_json::json!(["device", sink, connection, kind]).to_string()
+}
+pub(crate) fn rule_owner(sink: &str, rule: &str) -> String {
+    serde_json::json!(["rule", sink, rule]).to_string()
+}
+
+/// Keep a binding and its collection schedule in one SQLite transaction.
+pub(crate) async fn sync_collection_plan(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner: &str,
+    timer_id: Option<&str>,
+    enabled: bool,
+    action: ScheduledAction,
+) -> Result<()> {
+    let existing = sqlx::query("SELECT * FROM schedules WHERE owner_key=?")
+        .bind(owner)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if timer_id.is_none() && existing.is_none() {
+        return Ok(());
+    }
+    let id = existing
+        .as_ref()
+        .map(|row| row.get::<String, _>("id"))
+        .unwrap_or_else(|| new_id("collection"));
+    let definition = ScheduleDefinition {
+        timer_id: timer_id.map(str::to_owned),
+        name: format!("netfact:{id}"),
+        cron_expression: "0 0 * * *".into(),
+        timezone: "UTC".into(),
+        action,
+        enabled: enabled && timer_id.is_some(),
+        overlap_policy: OverlapPolicy::Skip,
+        misfire_policy: MisfirePolicy::FireOnce,
+        max_runtime_seconds: 3600,
+    };
+    write_definition(tx, &id, definition, Some(owner)).await
+}
+
+pub(crate) async fn detach_collection_plan(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner: &str,
+) -> Result<()> {
+    let id = sqlx::query_scalar::<_, String>("SELECT id FROM schedules WHERE owner_key=?")
+        .bind(owner)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some(id) = id {
+        sqlx::query("UPDATE schedules SET enabled=0,timer_id=NULL,next_run_at_ms=NULL,updated_at_ms=? WHERE id=?").bind(now_ms()).bind(&id).execute(&mut **tx).await?;
+        cancel_queued(tx, &id).await?;
+    }
+    Ok(())
 }
 
 pub async fn get_schedule(id: &str) -> Result<Option<StoredSchedule>> {
@@ -147,9 +200,11 @@ pub async fn get_schedule(id: &str) -> Result<Option<StoredSchedule>> {
 }
 
 pub async fn list_schedules() -> Result<Vec<StoredSchedule>> {
-    let rows = sqlx::query("SELECT * FROM schedules ORDER BY name COLLATE NOCASE ASC")
-        .fetch_all(db::pool())
-        .await?;
+    let rows = sqlx::query(
+        "SELECT * FROM schedules WHERE owner_key IS NULL ORDER BY name COLLATE NOCASE ASC",
+    )
+    .fetch_all(db::pool())
+    .await?;
     rows.into_iter().map(row_to_schedule).collect()
 }
 
@@ -207,6 +262,7 @@ pub async fn enqueue_due_runs(now: i64, limit: usize) -> Result<usize> {
         r#"
         SELECT * FROM schedules
         WHERE enabled = 1 AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?
+          AND (owner_key IS NULL OR EXISTS(SELECT 1 FROM netfact_sinks WHERE id=json_extract(schedules.action_payload_json,'$.sink_id') AND enabled=1))
         ORDER BY next_run_at_ms ASC
         LIMIT ?
         "#,
@@ -268,8 +324,13 @@ pub async fn claim_pending_runs(
         r#"
         SELECT r.id
         FROM schedule_runs r
-        WHERE r.status = 'queued'
-           OR (r.status = 'running' AND COALESCE(r.lease_until_ms, 0) <= ?)
+        JOIN schedules s ON s.id = r.schedule_id
+        WHERE (r.status = 'queued'
+           OR (r.status = 'running' AND COALESCE(r.lease_until_ms, 0) <= ?))
+          AND (s.owner_key IS NULL OR EXISTS (
+              SELECT 1 FROM netfact_sinks
+              WHERE id = json_extract(s.action_payload_json, '$.sink_id') AND enabled = 1
+          ))
         ORDER BY r.created_at_ms ASC
         LIMIT ?
         "#,
@@ -294,6 +355,23 @@ pub async fn claim_pending_runs(
         .fetch_one(&mut *transaction)
         .await?;
         let schedule = row_to_schedule(schedule_row)?;
+        let timer_enabled = if let Some(timer_id) = &schedule.definition.timer_id {
+            super::timer_store::get_in_transaction(&mut transaction, timer_id)
+                .await?
+                .is_some_and(|timer| timer.definition.enabled)
+        } else {
+            true
+        };
+        let automatic: bool =
+            sqlx::query_scalar("SELECT trigger_type='cron' FROM schedule_runs WHERE id=?")
+                .bind(&run_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if automatic && (!schedule.definition.enabled || !timer_enabled) {
+            sqlx::query("UPDATE schedule_runs SET status='skipped',skip_reason='schedule or timer disabled',completed_at_ms=?,lease_owner=NULL,lease_until_ms=NULL WHERE id=?")
+                .bind(now).bind(&run_id).execute(&mut *transaction).await?;
+            continue;
+        }
         let lease_until = now.saturating_add(
             (schedule.definition.max_runtime_seconds as i64)
                 .saturating_add(60)
@@ -391,7 +469,7 @@ pub async fn finish_run(
 
 pub async fn next_due_at_ms() -> Result<Option<i64>> {
     Ok(sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MIN(next_run_at_ms) FROM schedules WHERE enabled = 1",
+        "SELECT MIN(next_run_at_ms) FROM schedules WHERE enabled=1 AND (owner_key IS NULL OR EXISTS(SELECT 1 FROM netfact_sinks WHERE id=json_extract(schedules.action_payload_json,'$.sink_id') AND enabled=1))",
     )
     .fetch_one(db::pool())
     .await?)
@@ -478,6 +556,7 @@ fn row_to_schedule(row: sqlx::sqlite::SqliteRow) -> Result<StoredSchedule> {
     Ok(StoredSchedule {
         id: row.get("id"),
         definition: ScheduleDefinition {
+            timer_id: row.get("timer_id"),
             name: row.get("name"),
             cron_expression: row.get("cron_expression"),
             timezone: row.get("timezone"),
@@ -547,6 +626,7 @@ mod tests {
 
     fn definition(name: &str, enabled: bool) -> ScheduleDefinition {
         ScheduleDefinition {
+            timer_id: None,
             name: name.to_string(),
             cron_expression: "*/5 * * * *".to_string(),
             timezone: "Asia/Shanghai".to_string(),

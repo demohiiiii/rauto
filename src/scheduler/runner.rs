@@ -1,14 +1,13 @@
 use super::executor::execute_claimed_run;
+use crate::application::state::AppState;
 use crate::domain::scheduling::ScheduleRunStatus;
 use crate::infrastructure::db::schedule_store;
-use crate::web::state::AppState;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn};
 
-const MAX_CONCURRENCY: usize = 4;
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 
 pub fn spawn_scheduler(state: Arc<AppState>) -> JoinHandle<()> {
@@ -17,12 +16,14 @@ pub fn spawn_scheduler(state: Arc<AppState>) -> JoinHandle<()> {
 
 async fn run_scheduler(state: Arc<AppState>) {
     let owner = format!("scheduler-{:016x}", rand::random::<u64>());
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENCY));
+    let semaphore = Arc::new(Semaphore::new(
+        crate::application::limits::DEFAULT_EXECUTION_CONCURRENCY,
+    ));
     let mut executions = JoinSet::new();
     let mut shutdown = state.subscribe_shutdown();
     info!(owner = %owner, "cron scheduler started");
 
-    loop {
+    while !*shutdown.borrow() {
         reap_finished(&mut executions);
         let now = now_ms();
         if let Err(error) = schedule_store::enqueue_due_runs(now, 100).await {

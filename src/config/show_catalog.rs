@@ -59,11 +59,19 @@ pub fn resolve_show_command(
     platform: Option<&str>,
     device_profile: &str,
 ) -> Result<ShowCommand> {
+    let custom = custom_show_object_store::load_enabled(device_profile, object)?;
+    resolve_with_override(object, platform, device_profile, custom)
+}
+
+pub(crate) fn resolve_with_override(
+    object: &str,
+    platform: Option<&str>,
+    device_profile: &str,
+    custom: Option<custom_show_object_store::CustomShowObject>,
+) -> Result<ShowCommand> {
     let normalized_object =
         normalize_show_object(object).ok_or_else(|| anyhow!("unknown show object '{}'", object))?;
-    if let Some(custom) =
-        custom_show_object_store::load_enabled(device_profile, &normalized_object)?
-    {
+    if let Some(custom) = custom {
         return Ok(ShowCommand {
             object: custom.object,
             platform: platform.unwrap_or_default().to_string(),

@@ -1,5 +1,22 @@
 import { storageGet, storageRemove, storageSet } from "../lib/browser.js";
 import type {
+  NetfactNormalizer,
+  NetfactNormalizerBinding,
+  NetfactNormalizerCatalog,
+} from "$domains/netfact/model/normalizers.js";
+import type {
+  NetfactSink,
+  NetfactBinding,
+  NetfactBindingRequest,
+  NetfactBindingKey,
+  NetfactQueuedDelivery,
+  NetfactSinkStatus,
+  NetfactDelivery,
+  NetfactRule,
+  NetfactRuleRequest,
+  NetfactRulePreview,
+} from "$domains/netfact/model/types.js";
+import type {
   WebAuthLoginPayload,
   WebAuthStatusPayload,
 } from "$domains/auth/model/types.js";
@@ -539,6 +556,102 @@ export function downloadBackupBlob(name: string) {
 
 export function listConnections(): Promise<SavedConnectionListItem[]> {
   return apiRequest("GET", "/api/connections");
+}
+
+export function listNetfactSinks(): Promise<NetfactSink[]> {
+  return apiRequest("GET", "/api/netfact/sinks");
+}
+
+export function listNetfactNormalizers(): Promise<NetfactNormalizerCatalog> {
+  return apiRequest("GET", "/api/netfact/normalizers");
+}
+
+export function registerNetfactNormalizer(
+  definition: NetfactNormalizer,
+): Promise<NetfactNormalizer> {
+  return apiRequest("POST", "/api/netfact/normalizers", definition);
+}
+
+export function bindNetfactNormalizer(
+  binding: NetfactNormalizerBinding,
+): Promise<NetfactNormalizerBinding> {
+  return apiRequest("PUT", "/api/netfact/normalizers/bindings", binding);
+}
+
+export function listNetfactBindings(): Promise<NetfactBinding[]> {
+  return apiRequest("GET", "/api/netfact/bindings");
+}
+
+export function listNetfactStatus(): Promise<NetfactSinkStatus[]> {
+  return apiRequest("GET", "/api/netfact/status");
+}
+
+export function listNetfactDeliveries(
+  sinkId: string | null,
+): Promise<NetfactDelivery[]> {
+  const params = new URLSearchParams({ limit: "30", blocked_only: "true" });
+  if (sinkId) params.set("sink_id", sinkId);
+  return apiRequest("GET", `/api/netfact/deliveries?${params.toString()}`);
+}
+
+export function retryNetfactDelivery(id: number): Promise<NetfactDelivery> {
+  return apiRequest("POST", `/api/netfact/deliveries/${id}/retry`);
+}
+
+export function discardNetfactDelivery(
+  id: number,
+  reason: string,
+): Promise<NetfactDelivery> {
+  return apiRequest("POST", `/api/netfact/deliveries/${id}/discard`, {
+    reason,
+  });
+}
+
+export function upsertNetfactBinding(
+  request: NetfactBindingRequest,
+): Promise<NetfactBinding> {
+  return apiRequest("POST", "/api/netfact/bindings", request);
+}
+
+export function collectNetfactBinding(
+  request: NetfactBindingKey,
+): Promise<NetfactQueuedDelivery[]> {
+  return apiRequest("POST", "/api/netfact/collect", request);
+}
+
+export function disableNetfactBinding(
+  request: NetfactBindingKey,
+): Promise<{ ok: boolean }> {
+  return apiRequest("DELETE", "/api/netfact/bindings", request);
+}
+
+export function listNetfactRules(): Promise<NetfactRule[]> {
+  return apiRequest("GET", "/api/netfact/binding-rules");
+}
+
+export function inheritNetfactBinding(
+  request: NetfactBindingKey,
+): Promise<{ ok: boolean }> {
+  return apiRequest("POST", "/api/netfact/bindings/inherit", request);
+}
+
+export function upsertNetfactRule(
+  request: NetfactRuleRequest,
+): Promise<NetfactRule> {
+  return apiRequest("POST", "/api/netfact/binding-rules", request);
+}
+
+export function disableNetfactRule(request: {
+  sink_id: string;
+  id: string;
+}): Promise<{ ok: boolean }> {
+  return apiRequest("DELETE", "/api/netfact/binding-rules", request);
+}
+
+export function previewNetfactRule(
+  request: NetfactRuleRequest,
+): Promise<NetfactRulePreview> {
+  return apiRequest("POST", "/api/netfact/binding-rules/preview", request);
 }
 
 export function listCredentials(): Promise<CredentialApiRow[]> {
@@ -1401,4 +1514,35 @@ export function deleteTextfsmMapping({
     device_profile,
     command,
   });
+}
+
+export function listTimers(): Promise<
+  import("$domains/timers/index.js").StoredTimer[]
+> {
+  return apiRequest("GET", "/api/timers");
+}
+export function createTimer(
+  payload: import("$domains/timers/index.js").TimerDefinition,
+): Promise<import("$domains/timers/index.js").StoredTimer> {
+  return apiRequest("POST", "/api/timers", payload);
+}
+export function updateTimer(
+  id: string,
+  payload: import("$domains/timers/index.js").TimerDefinition,
+): Promise<import("$domains/timers/index.js").StoredTimer> {
+  return apiRequest("PUT", `/api/timers/${encodeURIComponent(id)}`, payload);
+}
+export function deleteTimer(
+  id: string,
+): Promise<{ id: string; changed: boolean }> {
+  return apiRequest("DELETE", `/api/timers/${encodeURIComponent(id)}`);
+}
+export function setTimerEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<import("$domains/timers/index.js").StoredTimer> {
+  return apiRequest(
+    "POST",
+    `/api/timers/${encodeURIComponent(id)}/${enabled ? "enable" : "disable"}`,
+  );
 }

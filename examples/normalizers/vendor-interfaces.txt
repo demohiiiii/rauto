@@ -1,0 +1,2 @@
+port1 enable ping,https
+port2 disable ping

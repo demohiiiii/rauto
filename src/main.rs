@@ -1,5 +1,4 @@
 mod agent;
-mod agent_task_grpc;
 mod application;
 mod cli;
 mod config;
@@ -7,7 +6,6 @@ mod device;
 pub mod domain;
 pub mod infrastructure;
 pub mod interfaces;
-mod manager_grpc;
 mod orchestrator;
 mod scheduler;
 mod template;
@@ -79,6 +77,13 @@ async fn launch(cli: Cli) -> Result<()> {
                 ensure_default_layout()?;
                 db::init_sync()?;
                 let state = application::state::AppState::new(cli.global_opts, None, None);
+                if let interfaces::api::models::ExecutionAction::NetfactCollect {
+                    sink_id, ..
+                } = &prepared.request.action
+                {
+                    let sink = application::netfact::bindings::configured_sink(sink_id).await?;
+                    state.bind_netfact(Some(sink))?;
+                }
                 let reply = application::dispatch::execute(state, prepared.request).await;
                 return cli::execution::present(reply, &prepared.presentation);
             }
@@ -192,6 +197,9 @@ async fn run(cli: Cli, runtime_lock: Option<&infrastructure::runtime::RuntimeLoc
                 unreachable!("orchestration uses the shared execution service");
             }
         },
+        Commands::Timer(command) => {
+            cli::timer::run(command).await?;
+        }
         Commands::Schedule(command) => {
             cli::schedule::run_schedule_command(command).await?;
         }
@@ -259,6 +267,9 @@ async fn run(cli: Cli, runtime_lock: Option<&infrastructure::runtime::RuntimeLoc
         }
         Commands::Inventory(cmd) => {
             cli::ops::run_inventory_command(cmd)?;
+        }
+        Commands::Netfact(cmd) => {
+            cli::netfact::run(cmd).await?;
         }
         Commands::Session(args) => {
             cli::session::run_session_command(args, &cli.global_opts)?;

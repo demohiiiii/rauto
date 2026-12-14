@@ -30,6 +30,8 @@ const NON_EDITOR_LAZY_ENTRIES = [
   "DeviceDiscoveryPage",
   "EntryDrawer",
   "InventoryWorkspace",
+  "NetfactWorkspace",
+  "NetfactNormalizers",
   "ProfilesWorkspace",
   "RecordDrawer",
   "ReplayWorkspace",

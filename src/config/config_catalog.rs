@@ -99,9 +99,18 @@ fn normalize_kind(kind: &str) -> Result<String> {
 /// profile. Custom overrides stored in the database win over the builtin
 /// catalog.
 pub fn resolve_config_command(profile: &str, kind: &str) -> Result<ConfigFetchCommand> {
+    let custom = config_command_store::load(profile, kind)?;
+    resolve_with_override(profile, kind, custom)
+}
+
+pub(crate) fn resolve_with_override(
+    profile: &str,
+    kind: &str,
+    custom: Option<config_command_store::ConfigCommandOverride>,
+) -> Result<ConfigFetchCommand> {
     let profile = canonical_profile(profile);
     let kind = normalize_kind(kind)?;
-    if let Some(custom) = config_command_store::load(&profile, &kind)? {
+    if let Some(custom) = custom {
         return Ok(ConfigFetchCommand {
             profile,
             kind,

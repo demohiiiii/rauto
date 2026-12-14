@@ -65,6 +65,7 @@ export interface ShowExecutePayload extends ShowExecuteBasePayload {
 }
 
 export interface ShowExecuteResponse {
+  netfact_deliveries: import("$domains/netfact/index.js").NetfactQueuedDelivery[];
   all: string;
   command: string;
   execution_response: ShowExecutionResponseMetadata;
@@ -98,6 +99,7 @@ export interface ShowBatchExecutePayload {
 }
 
 export interface ShowBatchTargetResponse {
+  netfact_deliveries: import("$domains/netfact/index.js").NetfactQueuedDelivery[];
   all: string | null;
   command: string;
   error: string | null;

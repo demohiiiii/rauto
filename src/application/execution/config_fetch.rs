@@ -18,6 +18,8 @@ struct ResolvedConfigFetchTarget {
 /// concurrently executing fetch target.
 #[derive(Clone)]
 struct ConfigFetchTaskOptions {
+    collection: Option<CollectionPlan>,
+    netfact_bound: bool,
     include_normalized: bool,
     record_level: Option<RecordLevel>,
     source: &'static str,
@@ -28,13 +30,13 @@ pub async fn fetch_config(
     state: Arc<AppState>,
     req: ConfigFetchRequest,
 ) -> Result<ApiResponse<ConfigFetchResponse>, ApiError> {
-    Box::pin(execute_config_fetch_request(state, req, false)).await
+    Box::pin(execute_config_fetch_request(state, req, None)).await
 }
 
-async fn execute_config_fetch_request(
+pub(crate) async fn execute_config_fetch_request(
     state: Arc<AppState>,
     req: ConfigFetchRequest,
-    force_tracking: bool,
+    collection: Option<CollectionPlan>,
 ) -> Result<ApiResponse<ConfigFetchResponse>, ApiError> {
     let (task_ctx, task_guard) = begin_reported_task_with_tracking(
         &state,
@@ -44,13 +46,17 @@ async fn execute_config_fetch_request(
             .with_stage("precheck")
             .with_progress(Some(0))
             .with_details(Some(json!({ "kind": &req.kind }))),
-        force_tracking || state.is_managed(),
+        state.is_managed(),
     );
 
     let options = ConfigFetchTaskOptions {
+        netfact_bound: state.netfact_is_bound(),
         include_normalized: req.include_normalized,
         record_level: req.target.record_level,
-        source: if force_tracking {
+        source: if collection
+            .as_ref()
+            .is_some_and(|plan| plan.run_id.is_some())
+        {
             "cron"
         } else if state.is_managed() {
             "agent_task"
@@ -58,6 +64,7 @@ async fn execute_config_fetch_request(
             "manual"
         },
         task_id: req.task.task_id.clone(),
+        collection,
     };
     let result: Result<ConfigFetchResponse, ApiError> = state
         .run_until_shutdown(async {
@@ -79,7 +86,11 @@ async fn execute_config_fetch_request(
                         "target": &target.name
                     }))),
             );
-            let target = fetch_config_target(&target, &options).await;
+            let target = if options.collection.is_some() {
+                fetch_config_target_inner(&target, &options).await?
+            } else {
+                fetch_config_target(&target, &options).await
+            };
             let succeeded = target.error.is_none();
             Ok(ConfigFetchResponse {
                 result_summary: task_result_with_counts(
@@ -215,6 +226,8 @@ async fn execute_config_batch_request(
             );
 
             let options = ConfigFetchTaskOptions {
+                collection: None,
+                netfact_bound: state.netfact_is_bound(),
                 include_normalized: req.include_normalized,
                 record_level: req.record_level,
                 source: if force_tracking {
@@ -387,6 +400,7 @@ async fn fetch_config_target(
             sha256: None,
             normalized_sha256: None,
             snapshot_id: None,
+            netfact_deliveries: vec![],
             error: Some(err.message),
         },
     }
@@ -396,6 +410,21 @@ async fn fetch_config_target_inner(
     target: &ResolvedConfigFetchTarget,
     options: &ConfigFetchTaskOptions,
 ) -> Result<ConfigFetchTargetResponse, ApiError> {
+    let lane = crate::application::netfact::collection_lane(&target.name).await;
+    let _guard = lane.lock().await;
+    let deliveries = if options.netfact_bound {
+        crate::infrastructure::db::netfact_store::prepare_capture(
+            &target.name,
+            &target.fetch_command.kind,
+        )
+        .await
+        .map_err(crate::application::netfact::request_error)?
+    } else {
+        Vec::new()
+    };
+    if let Some(plan) = &options.collection {
+        plan.verify(&deliveries).map_err(ApiError::from)?;
+    }
     let handler = template_loader::load_device_profile_for_connection(
         &target.conn.device_profile,
         target.conn.linux_shell_flavor,
@@ -478,6 +507,7 @@ async fn fetch_config_target_inner(
             sha256: None,
             normalized_sha256: None,
             snapshot_id: None,
+            netfact_deliveries: vec![],
             error: Some(error),
         });
     }
@@ -489,27 +519,42 @@ async fn fetch_config_target_inner(
     let fetched_at = Utc::now();
     let sha256 = config_catalog::sha256_hex(&content);
     let normalized_sha256 = config_catalog::sha256_hex(&normalized);
-    let snapshot = device_config_store::save_snapshot(NewDeviceConfigSnapshot {
-        connection_name: &target.name,
-        host: &target.conn.host,
-        profile: &target.conn.device_profile,
-        kind: &target.fetch_command.kind,
-        command: &target.fetch_command.command,
-        source: options.source,
-        task_id: options.task_id.as_deref(),
-        fetched_at_ms: fetched_at.timestamp_millis(),
-        content: &content,
-        sha256: &sha256,
-    })
+    let snapshot = device_config_store::save_snapshot_with_delivery(
+        NewDeviceConfigSnapshot {
+            schedule_run_id: options
+                .collection
+                .as_ref()
+                .and_then(|plan| plan.run_id.as_deref()),
+            connection_name: &target.name,
+            host: &target.conn.host,
+            profile: &target.conn.device_profile,
+            kind: &target.fetch_command.kind,
+            command: &target.fetch_command.command,
+            source: options.source,
+            task_id: options.task_id.as_deref(),
+            fetched_at_ms: fetched_at.timestamp_millis(),
+            content: &content,
+            sha256: &sha256,
+        },
+        &deliveries,
+    )
     .await;
-    let (snapshot_id, error) = match snapshot {
-        Ok(snapshot) => (Some(snapshot.id), None),
-        Err(error) => (
-            None,
-            Some(format!(
-                "configuration fetched but history snapshot could not be saved: {error}"
-            )),
-        ),
+    let (snapshot_id, queued, error) = match snapshot {
+        Ok((snapshot, queued)) => (Some(snapshot.id), queued, None),
+        Err(error) => {
+            let mapped = crate::application::netfact::request_error(error);
+            if options.collection.is_some() {
+                return Err(mapped);
+            }
+            (
+                None,
+                vec![],
+                Some(format!(
+                    "configuration fetched but history/delivery transaction failed: {}",
+                    mapped.message
+                )),
+            )
+        }
     };
     Ok(ConfigFetchTargetResponse {
         target: target.name.clone(),
@@ -524,6 +569,7 @@ async fn fetch_config_target_inner(
         content: Some(content),
         all: Some(all),
         snapshot_id,
+        netfact_deliveries: queued,
         error,
     })
 }

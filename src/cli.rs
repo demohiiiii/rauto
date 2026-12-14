@@ -9,10 +9,12 @@ pub(crate) mod discovery_tui;
 pub(crate) mod exec;
 pub(crate) mod interactive;
 pub(crate) mod json_templates;
+pub(crate) mod netfact;
 pub(crate) mod ops;
 pub(crate) mod runtime;
 pub(crate) mod schedule;
 pub(crate) mod session;
+pub(crate) mod timer;
 pub(crate) mod tx_workflow;
 
 pub use args::*;

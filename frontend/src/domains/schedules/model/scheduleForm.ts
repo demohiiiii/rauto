@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 
 const DEFAULT_FORM: Readonly<ScheduleForm> = Object.freeze({
+  timerId: "",
   actionType: "orchestrate",
   configGroups: [],
   configKind: "running",
@@ -40,6 +41,7 @@ export function defaultScheduleForm(): ScheduleForm {
 
 export function newSchedulesState(): SchedulesState {
   return {
+    timers: [],
     busyAction: "",
     configCommands: [],
     configKinds: [],
@@ -77,6 +79,7 @@ export function configTargetsFromAction(
 export function scheduleToForm(schedule: StoredSchedule): ScheduleForm {
   const action = schedule.action;
   return {
+    timerId: schedule.timer_id ?? "",
     actionType: action.type,
     configGroups: action.type === "config_fetch" ? action.groups : [],
     configKind: action.type === "config_fetch" ? action.kind : "running",
@@ -125,6 +128,7 @@ export function definitionFromForm(form: ScheduleForm): ScheduleDefinition {
     );
   }
   const common = {
+    ...(form.timerId ? { timer_id: form.timerId } : {}),
     name: form.name.trim(),
     cron_expression: form.cronExpression.trim(),
     timezone: form.timezone.trim(),

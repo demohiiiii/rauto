@@ -1,3 +1,4 @@
+import type { StoredTimer } from "$domains/timers/index.js";
 import type { Readable } from "svelte/store";
 
 export type JsonPrimitive = boolean | number | string | null;
@@ -39,6 +40,7 @@ export type ScheduleAction =
   | TxWorkflowScheduleAction;
 
 export interface ScheduleDefinition {
+  timer_id?: string | null;
   name: string;
   cron_expression: string;
   timezone: string;
@@ -73,6 +75,7 @@ export interface ScheduleRun {
 }
 
 export interface ScheduleForm {
+  timerId: string;
   actionType: ScheduleActionType;
   configGroups: string[];
   configKind: string;
@@ -129,6 +132,7 @@ export interface MultiSelectOption {
 }
 
 export interface SchedulesState {
+  timers: StoredTimer[];
   busyAction: string;
   configCommands: ConfigCommand[];
   configKinds: string[];
@@ -187,6 +191,7 @@ export interface ScheduleMutationResponse {
 }
 
 export interface ScheduleApi {
+  listTimers(): Promise<StoredTimer[]>;
   createSchedule(definition: ScheduleDefinition): Promise<StoredSchedule>;
   deleteSchedule(id: string): Promise<ScheduleMutationResponse>;
   listConfigCommands(): Promise<ConfigCommand[]>;

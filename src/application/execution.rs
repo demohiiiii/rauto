@@ -79,11 +79,13 @@ pub(crate) use orchestration::execute_orchestration_with_input_mode;
 pub(crate) use standard::execute_template_with_error_policy;
 pub(crate) use tx_workflow::execute_tx_workflow_with_input_mode;
 
-pub(crate) use config_fetch::execute_scheduled_config_batch;
+use crate::application::netfact::collect::CollectionPlan;
+pub(crate) use config_fetch::{execute_config_fetch_request, execute_scheduled_config_batch};
 pub use config_fetch::{fetch_config, fetch_config_batch};
 pub use interactive_upload::{execute_interactive, execute_interactive_batch, execute_upload};
 pub use orchestration::execute_orchestration;
 pub(crate) use orchestration::execute_scheduled_orchestration;
+pub(crate) use standard::execute_show_with_plan;
 pub use standard::{
     ShowObjectsQuery, exec_command, execute_exec_batch, execute_show, execute_show_batch,
     execute_template, list_show_objects, render_template,

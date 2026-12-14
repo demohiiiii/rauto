@@ -1,6 +1,275 @@
 import type { I18nDictionary } from "./types.js";
 
 export const i18nEn = {
+  netfactCollectionKind: "Collection item",
+  netfactRunningConfig: "Full running configuration",
+  netfactCollectionKindHint:
+    "Commands resolve from the saved connection profile and existing show catalog.",
+  netfactDataset: "Operational dataset ID",
+  netfactDatasetHint:
+    "Declared by the selected normalizer. A complete report replaces this device's entire dataset. VRF and address family belong in record fields.",
+  normalizerDataset: "Dataset ID (optional)",
+  normalizerDatasetHint:
+    "Leave empty for IETF configuration. Set an ID for operational records; include VRF and address family in fields and stable record IDs. A complete report replaces the entire device dataset.",
+  normalizerDatasetInvalid:
+    "Dataset ID must be nonempty, at most 64 UTF-8 bytes, and contain no control characters.",
+  netfactCollectNow: "Collect and queue",
+  netfactCollectionQueued:
+    "Collection saved to the local queue. Check delivery status for the publication time.",
+  netfactNormalizer: "Normalizer",
+  netfactSelectNormalizer: "Choose a normalizer",
+  netfactNoNormalizers: "No normalizers are bound for this profile.",
+  netfactNormalizerHint:
+    "Choose an installed version with an active profile / format binding. To add more options, open",
+  netfactManageNormalizers: "Manage normalizers",
+  netfactNormalizerUnavailable:
+    "The selected format has no compatible normalizer. Choose an available option or configure its profile / format binding.",
+  netfactRuleNormalizerHint:
+    "Rules and autodetected connections resolve the version by the device's actual profile at collection time. Each matching profile needs a binding for the selected format.",
+  normalizersTitle: "Normalizers",
+  normalizersDescription:
+    "Inspect collection logic, create custom TextFSM/Rhai versions, and choose which profile and format use them. Available even without a delivery destination.",
+  normalizerCreate: "Add normalizer",
+  normalizerImmutableHint:
+    "Each ID and version is immutable. To change a saved definition, register a new version.",
+  normalizerImportHint: "Import a JSON package or write the sources below.",
+  normalizerImport: "Import JSON",
+  normalizerId: "Normalizer ID",
+  normalizerVersion: "Version",
+  normalizerComplete: "Complete baseline",
+  normalizerPartial: "Partial report",
+  normalizerCompleteHint:
+    "Select only when the entire configuration or dataset is covered, including private evidence. A partial report cannot initialize a baseline.",
+  normalizerScript: "Rhai script",
+  normalizerTemplate: "TextFSM template",
+  normalizerScriptHint:
+    "Export normalize(input). Read input.rows, input.profile and input.format; return a map containing data and optional extensions.",
+  normalizerUseTextfsm: "Extract CLI text with TextFSM",
+  normalizerTextfsmHint:
+    "Enable for text output. Leave off when the device already returns JSON. Each source is limited to 256 KiB.",
+  normalizerCancel: "Cancel",
+  normalizerRegister: "Register version",
+  normalizerSearch: "Search ID, version, profile or format…",
+  normalizerLoading: "Loading normalizers…",
+  normalizerBuiltin: "Built-in",
+  normalizerCustom: "Custom",
+  normalizerBindingsCount: "bindings",
+  normalizerNoMatches:
+    "No matching normalizers. Clear the search or add a custom version.",
+  normalizerExport: "Export JSON",
+  normalizerDerive: "Create from this",
+  normalizerReadOnlyHint:
+    "Saved source is read-only. Create from this definition to customize it, or export the package for CLI registration.",
+  normalizerSource: "Normalizer source",
+  normalizerNativeJson:
+    "No TextFSM template. This version expects the device to return JSON directly.",
+  normalizerBindings: "Effective profile / format bindings",
+  normalizerUnbound:
+    "This version has no active bindings. Registering a version does not activate it.",
+  normalizerProfile: "Device profile",
+  normalizerFormat: "Delivery format",
+  normalizerBind: "Apply binding",
+  normalizerBindingHint:
+    "Replaces the current selection for this profile and format, including built-in defaults. Applies to future captures; queued reports retain their original version. Match the format in device bindings or binding rules.",
+  normalizerRegistered:
+    "Version registered. Apply a profile / format binding to use it in future captures.",
+  normalizerBindingSaved: "Normalizer binding saved for future captures.",
+  normalizerIdentityInvalid:
+    "ID and version are required, limited to 256 UTF-8 bytes each, and cannot contain control characters.",
+  normalizerBuiltinReserved:
+    "The builtin. prefix is reserved. Use a custom ID.",
+  normalizerSourceInvalid:
+    "Provide a nonempty Rhai script and, when enabled, a nonempty TextFSM template. Each source must be at most 256 KiB.",
+  normalizerPackageTooLarge: "Normalizer JSON packages must be at most 1 MiB.",
+  normalizerPackageInvalid:
+    "Invalid JSON package. Expected id, version, script, optional textfsm and complete; unknown fields are rejected.",
+  normalizerBindingRequired:
+    "Enter a concrete device profile and delivery format. The autodetect profile cannot be bound.",
+  netfactInherit: "Remove device mapping and use rules",
+  netfactInheritHint:
+    "Device mappings override dynamic rules, including disabled mappings. Removing this mapping resumes rule matching; with no matching rule, future delivery stops. History and queued reports are retained.",
+  netfactInherited:
+    "Device mapping removed. Future captures will use matching dynamic rules.",
+  netfactRules: "Dynamic binding rules",
+  netfactRulesDescription:
+    "Match groups, labels and device facts as your inventory changes.",
+  netfactAddRule: "Add rule",
+  netfactEditRule: "Edit rule",
+  netfactDisableRule: "Disable rule",
+  netfactRulesEmpty:
+    "Bind a fleet with one rule, or use a device mapping below for individual overrides.",
+  netfactRuleEditorDescription:
+    "Combine device conditions and apply a shared configuration delivery format to matching devices.",
+  netfactRuleId: "Rule name / ID",
+  netfactRuleConditions: "Device conditions",
+  netfactRuleLogic:
+    "Different categories must all match. Within groups or labels, any selected value matches. Empty conditions are unrestricted; specify at least one.",
+  netfactRuleGroup: "Group",
+  netfactRuleLabel: "Label",
+  netfactRuleGroups: "Device groups",
+  netfactRuleLabels: "Labels",
+  netfactRuleAnyGroup: "Any group",
+  netfactRuleAnyLabel: "Any label",
+  netfactVendorRegex: "Vendor regex",
+  netfactModelRegex: "Model regex",
+  netfactVersionRegex: "Version regex",
+  netfactRuleVendorHint:
+    "Vendor uses the device's vendor variable, then built-in profile metadata. Model and version use saved device facts.",
+  netfactRuleRegexHint:
+    "Use Rust regex syntax. Matching is case sensitive; use (?i) to ignore case and ^ / $ for a full match. Missing facts do not match a condition for that field.",
+  netfactRuleIdentityHint:
+    "Rules use the saved connection name as both target device ID and source ID. Device mappings take precedence, including disabled mappings that opt out of inheritance. Binding does not start collection.",
+  netfactRuleMatched: "Matched",
+  netfactRuleEffective: "Effective",
+  netfactRuleConflicts: "Conflicts",
+  netfactRuleConflict: "Rule conflict",
+  netfactRuleInherited: "Rule applies",
+  netfactRuleOverridden: "Device mapping takes precedence",
+  netfactRuleConflictHint:
+    "Remove overlapping rules or device ID collisions. Future captures of conflicting devices fail to prevent duplicate delivery.",
+  netfactRulePreviewTitle: "Device match preview",
+  netfactRulePreview: "Preview matches",
+  netfactRulePreviewHint:
+    "Shows up to 100 devices; counts cover all results. This is a snapshot; matching runs again for every capture.",
+  netfactRulePreviewEmpty:
+    "Preview matching devices, device overrides and conflicts for the current conditions.",
+  netfactRuleSave: "Save and enable rule",
+  netfactRuleRequired:
+    "Enter a rule name, choose a normalizer and specify at least one matching condition.",
+  netfactRuleSaved: "Dynamic binding rule saved and enabled.",
+  netfactRuleDisabled:
+    "Rule disabled. Queued reports and history are retained.",
+  netfactTitle: "Data delivery",
+  netfactPageDescription:
+    "Bind saved connections to a target space and track delivery of configurations and operational datasets.",
+  netfactRefresh: "Refresh",
+  netfactAddBinding: "Bind device",
+  netfactPlatform: "Delivery destination",
+  netfactEndpoint: "gRPC endpoint",
+  netfactSpace: "Space",
+  netfactSink: "Sink ID",
+  netfactSource: "Collection source",
+  netfactLocalAgent: "Local rauto instance",
+  netfactStartupBound: "Selected at startup",
+  netfactActiveBindings: "Active bindings",
+  netfactPendingReportsShort: "Queued reports",
+  netfactQueueSize: "Queue size",
+  netfactLastPublished: "Last published",
+  netfactStatusLoading: "Loading status",
+  netfactStatusUnconfigured: "Not configured",
+  netfactStatusAttention: "Delivery paused",
+  netfactStatusRegistered: "Source registered",
+  netfactPendingSession: "Awaiting registration",
+  netfactRegisteredHint:
+    "The source session is established. New captures are queued for delivery.",
+  netfactWaitingHint:
+    "Waiting for the source session to start. Refresh to check progress.",
+  netfactConfigureTitle: "Connect to a target space",
+  netfactNotConfigured:
+    "Start rauto with --netfact-endpoint and --netfact-space to enable delivery.",
+  netfactStartupExample: "Example startup command",
+  netfactLoading: "Loading delivery settings…",
+  netfactBindings: "Device bindings",
+  netfactBindingsDescription:
+    "Map saved connections to devices in the target space.",
+  netfactManageDevices: "Manage devices",
+  netfactSearch: "Search device, profile or format…",
+  netfactFilterLabel: "Filter bindings by state",
+  netfactFilterAll: "All",
+  netfactEnabledState: "Enabled",
+  netfactDisabledState: "Disabled",
+  netfactDeviceMapping: "Connection / Target device ID",
+  netfactCollection: "Collection",
+  netfactActions: "Actions",
+  netfactHistoricalSink: "Previous destination",
+  netfactAutomatic: "Resolved at collection time",
+  netfactAutoProfile: "Autodetect",
+  netfactEdit: "Edit",
+  netfactEnable: "Edit / enable",
+  netfactUnbind: "Unbind",
+  netfactShowing: "Showing",
+  netfactFutureCaptures: "Applies to future captures",
+  netfactNoBindings: "Your first device starts here",
+  netfactEmptyHint:
+    "Choose a saved connection and map it to a target device ID. Future captures will be delivered to this space.",
+  netfactAddFirst: "Bind your first device",
+  netfactNoMatches: "No matching devices",
+  netfactNoMatchesHint: "Try another search or clear the status filter.",
+  netfactClearFilters: "Clear filters",
+  netfactConfigureFirst:
+    "Select a gRPC endpoint and space when starting rauto to enable delivery.",
+  netfactSaveDeviceFirst:
+    "Add and enable a saved device connection before creating a binding.",
+  netfactDeliveryStatus: "Delivery monitor",
+  netfactSnapshot: "Snapshot",
+  netfactQueueCapacity: "Queue capacity",
+  netfactLocalQueue: "Local outbox",
+  netfactNoStatus: "No delivery state yet.",
+  netfactSessionDetails: "Session details",
+  netfactAgentId: "Agent ID",
+  netfactSession: "Source session",
+  netfactLastRefreshed: "Last refreshed",
+  netfactDeliveryRecords: "Delivery checkpoints",
+  netfactRecentDeliveries: "Blocked reports (latest 30)",
+  netfactNoDeliveries: "No blocked reports for the active sink.",
+  netfactNoDeliveryReason: "No reason provided",
+  netfactDiscardReason: "Reason for permanent discard",
+  netfactRetryDelivery: "Retry report",
+  netfactDiscardDelivery: "Discard forever",
+  netfactDeliveryRetried: "Blocked report returned to the delivery queue.",
+  netfactDeliveryDiscarded: "Blocked report discarded with an audit reason.",
+  netfactLastAck: "Last acknowledged",
+  netfactOldestPending: "Oldest queued report",
+  netfactNoRecord: "No record yet",
+  netfactGoCollect: "Go to Config Fetch",
+  netfactReasonUnavailable:
+    "The destination is unreachable. Check the service and network connection.",
+  netfactReasonAuthentication:
+    "Authentication failed. Check the credentials supplied at startup.",
+  netfactReasonPermission: "The source does not have the required permissions.",
+  netfactReasonNotFound:
+    "A target space or required platform record was not found. Check the destination settings.",
+  netfactReasonBaseline:
+    "Collect a fresh, complete running configuration to establish a new baseline.",
+  netfactReasonSession:
+    "The source session conflicts with another writer. Check the Agent and device identities.",
+  netfactReasonCapacity:
+    "Delivery capacity has been reached. Check platform and queue limits.",
+  netfactReasonFallback:
+    "Delivery is paused. Use the reported reason to check the source and destination settings.",
+  netfactNewBinding: "Bind a saved device",
+  netfactEditBinding: "Edit device binding",
+  netfactEditorDescription:
+    "Choose a device source and bind a configuration or operational collection item.",
+  netfactSourceSection: "Device source",
+  netfactFormatSection: "Collection and normalization",
+  netfactConnection: "Saved connection",
+  netfactSelectConnection: "Choose a saved connection",
+  netfactProfile: "Device profile",
+  netfactDeviceId: "Target device ID",
+  netfactDeviceIdOptional: "Target device ID (optional)",
+  netfactDeviceIdPlaceholder: "Defaults to the device name",
+  netfactDeviceIdHint:
+    "Leave blank to use the device name (saved connection name) as its stable ID in the target space.",
+  netfactFormat: "Raw configuration format",
+  netfactFormatHint: "Use a format bound to a local TextFSM/Rhai normalizer.",
+  netfactAdvanced: "Advanced options",
+  netfactConnectionId: "Source connection ID (optional)",
+  netfactConnectionIdHint: "Uses the saved connection name when left blank.",
+  netfactCaptureHint:
+    "The saved profile supplies commands. Binding does not start collection; use Collect and queue, Config Fetch, Show, or an existing schedule.",
+  netfactConnectionDisabled:
+    "This saved connection is disabled. Enable it in device management first.",
+  netfactSave: "Save and enable binding",
+  netfactSaving: "Saving…",
+  netfactCancel: "Cancel",
+  netfactCloseEditor: "Close binding editor",
+  netfactRequired: "Choose a saved connection and a normalizer.",
+  netfactSaved: "Binding saved and enabled.",
+  netfactDisabled: "Binding disabled. Queued reports and history are retained.",
+  netfactLoadFailed: "Could not complete the request",
+  netfactRetry: "Retry",
+  netfactDismiss: "Dismiss notification",
   connectionSessionIdle: "Not connected",
   connectionSessionConnecting: "Connecting",
   connectionSessionConnected: "Connected",
@@ -2198,4 +2467,29 @@ export const i18nEn = {
   txBlockTemplateNameRequired: "tx block template name is required",
   txWorkflowTemplateNameRequired: "tx workflow template name is required",
   orchestrationTemplateNameRequired: "orchestration template name is required",
+  timersTitle: "Timers",
+  timersDescription:
+    "Define reusable time rules for collection bindings and scheduled tasks. A shared timer keeps their cadence in sync.",
+  timerSave: "Save timer",
+  timerCreate: "Create timer",
+  timerEdit: "Edit timer",
+  timerSelect: "Timer",
+  timerManual: "Manual collection only",
+  timerInline: "Use task cron expression",
+  timerUnavailable: "Unavailable timer",
+  timerPause: "Pause timer",
+  timerResume: "Resume timer",
+  timerReferences: "References",
+  timerDeleteBlocked: "Remove all references before deleting this timer",
+  timerEmpty: "No timers yet",
+  timerEmptyHint:
+    "Create one timer, then select it in a device binding, a selector rule, or a scheduled task.",
+  timerEditorHelp:
+    "Use a five-field cron expression and an IANA timezone. Changes apply to every reference.",
+  timerBindingHelp:
+    "At each trigger, collect this binding, normalize its output and queue delivery to the startup destination. No timer keeps manual collection available.",
+  timerTaskHelp:
+    "A selected timer owns the cron expression and timezone. Execution policies remain on this task.",
+  timerLifecycleHelp:
+    "Pausing a timer cancels queued automatic runs and pauses future triggers. Resuming starts from the next occurrence. Running work and queued delivery reports continue. The rauto Web, Serve or Agent service must be running.",
 } satisfies I18nDictionary;

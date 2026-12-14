@@ -100,6 +100,7 @@ export interface ConfigFetchResultRow {
   kind: string;
   normalized_content?: string | null;
   normalized_sha256: string | null;
+  netfact_deliveries?: { id: number; sink_id: string }[];
   profile: string;
   sha256: string | null;
   snapshot_id?: string;

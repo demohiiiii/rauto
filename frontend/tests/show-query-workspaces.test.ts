@@ -52,6 +52,7 @@ function showResponse(
   const success = overrides.success ?? true;
   const summary = resultSummary(success);
   return {
+    netfact_deliveries: [],
     all: "show version\nclean output\nRouter#",
     command: "show version",
     execution_response: { error: null, result_summary: summary, success },
@@ -77,6 +78,7 @@ function batchTarget(
 ): ShowBatchTargetResponse {
   const success = overrides.success ?? true;
   return {
+    netfact_deliveries: [],
     all: "show version\nclean output\nRouter#",
     command: "show version",
     error: null,

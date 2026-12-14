@@ -106,6 +106,8 @@ pub struct ShowExecuteRequest {
 
 #[derive(Debug, Serialize, Clone, Deserialize)]
 pub struct ShowExecuteResponse {
+    #[serde(default)]
+    pub netfact_deliveries: Vec<crate::domain::netfact::QueuedDelivery>,
     pub object: String,
     pub platform: String,
     pub command: String,
@@ -150,6 +152,8 @@ pub struct ShowBatchExecuteRequest {
 
 #[derive(Debug, Serialize, Clone, Deserialize)]
 pub struct ShowBatchTargetResponse {
+    #[serde(default)]
+    pub netfact_deliveries: Vec<crate::domain::netfact::QueuedDelivery>,
     pub target: String,
     pub host: String,
     pub profile: String,
@@ -287,6 +291,8 @@ pub struct ConfigFetchTargetResponse {
     pub normalized_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub netfact_deliveries: Vec<crate::domain::netfact::QueuedDelivery>,
     pub error: Option<String>,
 }
 

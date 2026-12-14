@@ -1,4 +1,5 @@
 import {
+  listTimers,
   createSchedule,
   deleteSchedule,
   listConfigCommands,
@@ -16,6 +17,7 @@ import {
 import type { ScheduleApi } from "../model/types.js";
 
 export const scheduleApi: ScheduleApi = {
+  listTimers,
   createSchedule,
   deleteSchedule,
   listConfigCommands,

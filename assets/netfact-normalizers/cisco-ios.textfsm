@@ -1,0 +1,21 @@
+Value INTERFACE (\S+)
+Value DESCRIPTION (.*\S)
+Value ADMIN (shutdown|no shutdown)
+Value IP (\S+)
+Value MASK (\S+)
+Value SUFFIX (.*)
+Value INDENT (\s+)
+Value STATEMENT (\S.*)
+
+Start
+  ^interface ${INTERFACE}\s*$$ -> Record Interface
+  ^${INDENT}${STATEMENT}$$ -> Record
+  ^${STATEMENT}$$ -> Record
+
+Interface
+  ^interface ${INTERFACE}\s*$$ -> Record
+  ^\s+description ${DESCRIPTION}\s*$$ -> Record
+  ^\s+${ADMIN}\s*$$ -> Record
+  ^\s+ip address ${IP}\s+${MASK}${SUFFIX}$$ -> Record
+  ^${INDENT}${STATEMENT}$$ -> Record
+  ^${STATEMENT}$$ -> Record Start

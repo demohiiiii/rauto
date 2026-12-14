@@ -2,7 +2,7 @@ use crate::web::error::ApiError;
 use crate::web::state::AppState;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Request, State},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -85,28 +85,26 @@ pub struct WebAuthStatusResponse {
 }
 
 pub async fn web_auth_status(
-    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<Arc<WebAuth>>,
     headers: HeaderMap,
 ) -> Json<WebAuthStatusResponse> {
-    if state.is_managed() {
-        return Json(WebAuthStatusResponse {
-            mode: "agent",
-            authenticated: true,
-        });
-    }
     Json(WebAuthStatusResponse {
         mode: "web",
-        authenticated: state
-            .web_auth()
-            .is_none_or(|auth| auth.is_authenticated(&headers)),
+        authenticated: auth.is_authenticated(&headers),
+    })
+}
+
+pub async fn agent_auth_status() -> Json<WebAuthStatusResponse> {
+    Json(WebAuthStatusResponse {
+        mode: "agent",
+        authenticated: true,
     })
 }
 
 pub async fn web_login(
-    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<Arc<WebAuth>>,
     Json(request): Json<WebLoginRequest>,
 ) -> Result<Response, ApiError> {
-    let auth = state.web_auth().ok_or_else(web_auth_not_available)?;
     if request.password.is_empty() || !auth.verify_password(&request.password) {
         tokio::time::sleep(Duration::from_millis(200)).await;
         return Err(unauthorized("Invalid Web password"));
@@ -129,10 +127,9 @@ pub async fn web_login(
 }
 
 pub async fn web_logout(
-    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<Arc<WebAuth>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let auth = state.web_auth().ok_or_else(web_auth_not_available)?;
     auth.revoke_session(&headers);
 
     let mut response = Json(WebAuthStatusResponse {
@@ -150,14 +147,11 @@ pub async fn web_logout(
 }
 
 pub async fn web_auth_middleware(
-    State(state): State<Arc<AppState>>,
+    State(auth): State<Arc<WebAuth>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if state
-        .web_auth()
-        .is_none_or(|auth| auth.is_authenticated(request.headers()))
-    {
+    if auth.is_authenticated(request.headers()) {
         return next.run(request).await;
     }
     unauthorized("Unauthorized: Web login required").into_response()
@@ -222,13 +216,6 @@ fn unauthorized(message: &str) -> ApiError {
     ApiError {
         status: StatusCode::UNAUTHORIZED,
         message: message.to_string(),
-    }
-}
-
-fn web_auth_not_available() -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_FOUND,
-        message: "Web authentication is not available in this mode".to_string(),
     }
 }
 

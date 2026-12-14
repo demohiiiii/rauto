@@ -179,6 +179,7 @@ test("schedule run responses cannot overwrite a newer selection", async () => {
   const schedules = [schedule("schedule-a"), schedule("schedule-b")];
   const workspace = createSchedulesPageWorkspace({
     api: {
+      listTimers: async () => [],
       listConfigCommands: async () => [],
       listConnections: async () => [],
       listInventoryGroups: async () => [],

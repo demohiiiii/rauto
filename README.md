@@ -4,6 +4,8 @@
 
 # rauto
 
+[English](README.md) | [简体中文](README_zh.md)
+
 **The hands for controlling network devices in the AI era.**
 
 [![Crates.io](https://img.shields.io/crates/v/rauto.svg)](https://crates.io/crates/rauto)
@@ -117,11 +119,12 @@ rauto web --bind 127.0.0.1 --port 3000
 - **SFTP Upload**: Upload local files directly to SSH hosts that expose an `sftp` subsystem.
 - **Data Backup & Restore**: Backup full `~/.rauto` runtime data and restore when needed.
 - **Async Task Tracking**: Inspect queued/running/completed async jobs, events, artifacts, and recordings in Web UI.
-- **Agent Mode**: Run `rauto agent` for manager registration, heartbeat, protected APIs, and task callbacks.
+- **[Reusable timers](docs/en/timers.md)** let scheduled tasks share a cron expression and time zone.
+- **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
 - **Multi-device Orchestration (Web + CLI)**: Run staged serial/parallel plans across multiple devices, reusing saved connections and current `tx` / `tx-workflow` capabilities.
 - **Command Blacklist**: Block dangerous commands globally before they are sent, with `*` wildcard support.
 - **Parallel Multi-target Execution**: Fan out `show`, `exec`, and `interactive` across saved connections, inventory groups, and labels with bounded concurrency (`--max-parallel`, default 4) and precheck-before-execute safety.
-- **Configuration Fetch**: Pull `running`/`startup` configs with per-profile commands, raw + normalized SHA-256 hashes for drift detection, timestamped file archiving, and batch APIs for manager integration.
+- **Configuration Fetch** supports per-profile commands, raw and normalized SHA-256 hashes for drift detection, timestamped file archiving and batch APIs for `running` and `startup` configurations.
 
 ## Installation
 
@@ -687,7 +690,7 @@ rauto config volatile add cisco_ios '^! Last modified by .*'
 rauto config volatile remove cisco_ios '^! Last modified by .*'
 ```
 
-Both fetch commands and volatile rules can also be managed in the web console under **Templates -> Config Fetch Commands**, and through the `/api/config/commands` and `/api/config/volatile-patterns` endpoints (plus matching agent gRPC methods) for manager integration.
+Manage fetch commands and volatile rules in the web console under **Templates -> Config Fetch Commands**, through `/api/config/commands` and `/api/config/volatile-patterns`, or with the corresponding agent gRPC methods.
 
 The same capability is exposed to integrations as `POST /api/config/batch-fetch` (and the agent gRPC `FetchConfigBatch` method), returning per-target content, both hashes, and a `fetched_at` timestamp; pass `include_normalized: true` to also receive the normalized text.
 
@@ -892,40 +895,11 @@ Web console key capabilities:
 
 #### Agent Mode
 
-`rauto web` remains the local self-management UI. Managed mode now starts from `rauto agent`, which is dedicated to `rauto-manager` registration, heartbeat, protected APIs, and task callbacks.
-
-```bash
-rauto agent \
-    --bind 0.0.0.0 \
-    --port 8123 \
-    --manager-url http://manager:50051 \
-    --report-mode grpc \
-    --agent-name agent-beijing-01 \
-    --agent-token my-secret-token \
-    --probe-report-interval 300
-```
-
-You can also keep defaults in `~/.rauto/agent.toml`:
-
-```toml
-[manager]
-url = "http://manager:50051"
-token = "my-secret-token"
-report_mode = "grpc"
-
-[agent]
-name = "agent-beijing-01"
-heartbeat_interval = 30
-probe_report_interval = 300
-```
-
-Agent mode provides:
-
-- manager registration, heartbeat, inventory sync, and offline reporting over either `grpc` or `http`
-- same-port HTTP and gRPC task APIs for manager-side callers
-- async task events and final task callbacks through the selected reporting transport
-- protected status and probe endpoints for manager-side health checks
-- token-protected browser/API access when the agent is started with a token
+Use `rauto web` for a standalone local workbench. For remote task execution,
+`rauto agent` opens an outbound gRPC channel, sends heartbeats and reports device
+inventory. The local API listens on `127.0.0.1:8123` by default. Binding outside
+loopback requires `--agent-token`. See [Agent control](docs/en/agent-control.md)
+for startup options and task limits.
 
 ### Template Storage Commands
 
@@ -1216,8 +1190,6 @@ rauto tx-workflow ./workflow.json --dry-run
 rauto tx-workflow ./workflow.json --dry-run --json
 ```
 
-Workflow canvases also support nested loops and conditional choices, expanded from variables before execution. See [workflow control structures](docs/workflow-control.md) for the JSON format and limits.
-
 **Transaction workflow JSON example**
 
 ```json
@@ -1282,6 +1254,54 @@ Ready-to-edit sample files:
 Advanced sample files:
 
 - [templates/examples/fabric-change-workflow.json](templates/examples/fabric-change-workflow.json)
+
+#### Loops and conditional branches
+
+Use `loop` and `choice` in a workflow's `blocks` or inside a block's `steps`.
+Use the same key for the loop body and each branch. Controls in `steps` keep
+the commands and their rollbacks in one transaction block.
+
+Save this workflow as `inspect.json`. It generates one command for each port
+marked for inspection.
+
+```json
+{
+  "name": "inspect-ports",
+  "fail_fast": true,
+  "blocks": [{
+    "name": "inspect",
+    "fail_fast": true,
+    "rollback_policy": "none",
+    "steps": [{
+      "kind": "loop",
+      "iterations": "vars.ports",
+      "item_variable": "port",
+      "steps": [{
+        "kind": "choice",
+        "branches": [{
+          "condition": "port.inspect",
+          "steps": [{
+            "run": { "kind": "command", "mode": "Enable", "command": "show interfaces {{ port.name }}" }
+          }]
+        }]
+      }]
+    }]
+  }]
+}
+```
+
+```sh
+rauto tx-workflow inspect.json --vars-json '{"ports":[{"name":"Gi0/1","inspect":true},{"name":"Gi0/2","inspect":false}]}' --dry-run --json
+```
+
+The preview contains only `show interfaces Gi0/1`. rauto evaluates `iterations`
+and `condition` as MiniJinja expressions without `{{ }}` before device execution.
+Expressions can use variables and connection context, but cannot read command output.
+
+- `iterations` accepts a list or a nonnegative integer. A count of `"3"` yields 0, 1, 2. `item_variable` defaults to `item`. In this example, `port` and `vars.port` refer to the same item. `loop.index` starts at 1 and `loop.index0` at 0. Nested loops restore the outer scope on exit.
+- `choice` evaluates boolean conditions in order and renders only the first matching branch. If none match, it renders the optional `else` array.
+- Both levels share a nesting limit of 16 and a budget of 1,000 visited nodes, iterations and condition checks combined. Expansion must leave at least one block and at least one command in each block.
+- For `whole_resource` rollback, `trigger_step_index` is a zero-based index into the original `steps` array. A control triggers rollback eligibility when its last expanded command succeeds. A trigger that expands to no commands is invalid.
 
 ### Multi-device Orchestration
 
@@ -1522,8 +1542,7 @@ The positional group name is authoritative; `upsert` does not require a duplicat
 
 The Rust backend is a single Cargo package. Code under `src/domain/` owns domain
 models and rules, while `src/infrastructure/` and `src/interfaces/` contain
-persistence and transport adapters. See [Backend architecture](docs/architecture.md)
-for ownership and dependency rules.
+persistence and transport adapters.
 
 By default, `rauto` stores runtime data under `~/.rauto/`.
 
