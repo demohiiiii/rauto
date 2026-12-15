@@ -1,6 +1,7 @@
 use super::*;
 pub use crate::application::execution::ShowObjectsQuery;
 
+#[cfg(feature = "agent")]
 pub async fn execute_orchestration_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecuteOrchestrationRequest>,
@@ -18,6 +19,7 @@ pub async fn execute_orchestration(
         .map(Json)
 }
 
+#[cfg(feature = "agent")]
 pub async fn exec_command_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecRequest>,
@@ -26,6 +28,7 @@ pub async fn exec_command_async(
     Ok((StatusCode::ACCEPTED, Json(ApiResponse::accepted(response))))
 }
 
+#[cfg(feature = "agent")]
 pub async fn execute_template_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecuteTemplateRequest>,
@@ -88,6 +91,7 @@ pub async fn execute_template(
         .map(Json)
 }
 
+#[cfg(feature = "agent")]
 pub async fn execute_tx_workflow_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecuteTxWorkflowRequest>,

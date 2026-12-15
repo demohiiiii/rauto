@@ -1,6 +1,8 @@
+#[cfg(feature = "agent")]
 use super::types::{RecordingEventPlan, TaskEventInput};
 use super::*;
 
+#[cfg(feature = "agent")]
 fn task_event_progress_in_range(current: usize, total: usize, start: u8, end: u8) -> Option<u8> {
     if total == 0 {
         return None;
@@ -10,6 +12,7 @@ fn task_event_progress_in_range(current: usize, total: usize, start: u8, end: u8
     Some((pct.round() as i64).clamp(0, 100) as u8)
 }
 
+#[cfg(feature = "agent")]
 pub(crate) fn recording_entry_occurred_at(ts_ms: u128) -> String {
     chrono::DateTime::<Utc>::from_timestamp_millis(ts_ms as i64)
         .unwrap_or_else(Utc::now)
@@ -24,6 +27,7 @@ pub(crate) fn parse_task_event_level(raw: &str) -> TaskEventLevel {
     TaskEventLevel::parse(raw).unwrap_or(TaskEventLevel::Info)
 }
 
+#[cfg(feature = "agent")]
 fn tx_workflow_step_progress(
     step_offsets: &HashMap<String, usize>,
     block_name: &str,
@@ -34,6 +38,7 @@ fn tx_workflow_step_progress(
     task_event_progress_in_range(offset + step_index + 1, total_steps.max(1), 60, 95)
 }
 
+#[cfg(feature = "agent")]
 pub(crate) fn map_recording_entry_to_task_event(
     entry: &SessionRecordEntry,
     plan: &RecordingEventPlan,
@@ -359,6 +364,7 @@ pub(crate) fn map_recording_entry_to_task_event(
     }
 }
 
+#[cfg(feature = "agent")]
 pub(crate) fn build_tx_workflow_recording_plan(
     workflow: &rneter::session::TxWorkflow,
 ) -> RecordingEventPlan {

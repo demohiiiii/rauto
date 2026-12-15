@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "server")]
 pub async fn execute_orchestration(
     state: Arc<AppState>,
     req: ExecuteOrchestrationRequest,
@@ -15,6 +16,7 @@ pub(crate) async fn execute_orchestration_with_input_mode(
     Box::pin(execute_orchestration_request(state, req, false, input_mode)).await
 }
 
+#[cfg(feature = "server")]
 pub(crate) async fn execute_scheduled_orchestration(
     state: Arc<AppState>,
     req: ExecuteOrchestrationRequest,
@@ -179,7 +181,9 @@ async fn execute_orchestration_request(
                 &plan,
                 &plan_root,
                 &state.defaults,
-                to_cli_record_level(req.target.record_level),
+                req.target
+                    .record_level
+                    .unwrap_or(RecordLevel::KeyEventsOnly),
                 Some(event_hook),
             )
             .await

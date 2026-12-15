@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::ConnectError;
 use rneter::device::{
     DeviceCommandExecutionConfig, DeviceHandler, DeviceHandlerConfig, DeviceInputRule,
     DevicePromptRule, DevicePromptWithSysRule, DeviceShellFlavor, DeviceTransitionRule,
@@ -8,36 +8,17 @@ use rneter::templates::TemplateDetectProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub fn canonical_builtin_profile_name(name: &str) -> Option<&'static str> {
-    match name.to_lowercase().as_str() {
-        "cisco" | "ios" | "cisco_ios" => Some("cisco_ios"),
-        "cisco_xe" | "iosxe" | "cisco_iosxe" => Some("cisco_xe"),
-        "huawei" | "vrp" | "huawei_vrp" => Some("huawei"),
-        "h3c" | "comware" | "h3c_comware" => Some("h3c_comware"),
-        "hp_comware" => Some("hp_comware"),
-        "hillstone" | "hillstone_stoneos" => Some("hillstone_stoneos"),
-        "juniper" | "junos" | "juniper_junos" => Some("juniper_junos"),
-        "leadsec" | "leadsec_power" | "leadsec_powerv" => Some("leadsec_powerv"),
-        "array" => Some("array"),
-        "linux" => Some("linux"),
-        "arista" | "eos" | "arista_eos" => Some("arista_eos"),
-        "fortinet" | "fortigate" | "fortios" => Some("fortinet"),
-        "paloalto" | "palo-alto" | "panos" | "paloalto_panos" => Some("paloalto_panos"),
-        "topsec" => Some("topsec"),
-        "venustech" => Some("venustech"),
-        "dptech" => Some("dptech"),
-        "chaitin" | "safeline" => Some("chaitin"),
-        "qianxin" | "qax" | "qian-xin" => Some("qianxin"),
-        "maipu" => Some("maipu"),
-        "checkpoint" | "check-point" | "check_point" | "checkpoint_gaia" => Some("checkpoint_gaia"),
-        "ruijie" | "ruijie_os" => Some("ruijie_os"),
-        "zte" | "zxros" | "zte_zxros" => Some("zte_zxros"),
-        "dell" | "os10" | "dell_os10" => Some("dell_os10"),
-        "aruba" | "aoscx" | "aruba_aoscx" => Some("aruba_aoscx"),
-        "cisco_asa" => Some("cisco_asa"),
-        "cisco_nxos" | "nxos" => Some("cisco_nxos"),
-        _ => None,
-    }
+pub use rneter::templates::canonical_template_name as canonical_builtin_profile_name;
+
+/// A requested mode could not be resolved against the profile's prompt states.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[error("invalid mode '{requested}' for profile '{profile}'; default_mode='{default_mode}'; available_modes=[{}]", available_modes.join(", "))]
+pub struct ProfileError {
+    pub requested: String,
+    pub profile: String,
+    pub default_mode: String,
+    pub available_modes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -103,32 +84,51 @@ pub struct TransitionConfig {
 }
 
 impl DeviceProfile {
+    fn modes(&self) -> Vec<&str> {
+        rneter::device::available_modes(
+            self.prompts
+                .iter()
+                .map(|prompt| prompt.state.as_str())
+                .chain(self.sys_prompts.iter().map(|prompt| prompt.state.as_str())),
+        )
+    }
+
     pub fn available_modes(&self) -> Vec<String> {
-        let mut modes = Vec::new();
-        for prompt in &self.prompts {
-            if !prompt.state.trim().is_empty() && !modes.iter().any(|m| m == &prompt.state) {
-                modes.push(prompt.state.clone());
-            }
-        }
-        for prompt in &self.sys_prompts {
-            if !prompt.state.trim().is_empty() && !modes.iter().any(|m| m == &prompt.state) {
-                modes.push(prompt.state.clone());
-            }
-        }
-        modes
+        self.modes().into_iter().map(str::to_owned).collect()
     }
 
     pub fn default_mode(&self) -> String {
-        self.available_modes()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "Enable".to_string())
+        self.modes().first().copied().unwrap_or("Enable").to_owned()
     }
 
-    pub fn to_device_handler(&self) -> Result<DeviceHandler> {
-        Ok(DeviceHandler::from_config(
-            &self.to_device_handler_config(),
-        )?)
+    /// Resolve mode candidates in order, using the default for blank input.
+    ///
+    /// # Errors
+    /// Returns [`ProfileError`] for an unknown mode or an empty candidate list.
+    pub fn resolve_mode(
+        &self,
+        name: &str,
+        requested: Option<&str>,
+    ) -> Result<String, ProfileError> {
+        let modes = self.modes();
+        let default = modes.first().copied().unwrap_or("Enable");
+        let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(default.to_owned());
+        };
+        rneter::device::resolve_modes(&modes, requested).ok_or_else(|| ProfileError {
+            requested: requested.to_owned(),
+            profile: name.to_owned(),
+            default_mode: default.to_owned(),
+            available_modes: modes.into_iter().map(str::to_owned).collect(),
+        })
+    }
+
+    /// Build the rneter handler for this profile.
+    ///
+    /// # Errors
+    /// Returns the underlying configuration error if handler construction fails.
+    pub fn to_device_handler(&self) -> Result<DeviceHandler, Box<ConnectError>> {
+        DeviceHandler::from_config(&self.to_device_handler_config()).map_err(Box::new)
     }
 
     pub fn to_device_handler_config(&self) -> DeviceHandlerConfig {
@@ -278,6 +278,18 @@ mod tests {
             command_execution: DeviceCommandExecutionConfig::PromptDriven,
             detect_profile: None,
         }
+    }
+
+    #[test]
+    fn invalid_mode_reports_the_profile_and_available_choices() {
+        let profile = sample_profile_with_hook();
+        let error = profile
+            .resolve_mode("sample", Some(" Invalid "))
+            .unwrap_err();
+        assert_eq!(error.requested, "Invalid");
+        assert_eq!(error.profile, "sample");
+        assert_eq!(error.default_mode, "Root");
+        assert_eq!(error.available_modes, ["Root"]);
     }
 
     #[test]

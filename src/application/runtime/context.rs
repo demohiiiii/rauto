@@ -168,8 +168,9 @@ fn resolve_template_runtime_vars_with_connection(
 
 pub(crate) use crate::domain::template::redaction::sanitize_rendered_output as sanitize_rendered_output_for_response;
 
+#[cfg(feature = "server")]
 pub(crate) fn resolve_render_connection_context_fallback(
-    defaults: &crate::cli::GlobalOpts,
+    defaults: &crate::application::options::ConnectionDefaults,
     incoming: Option<ConnectionRequest>,
 ) -> Option<ResolvedConnection> {
     merge_connection_options(defaults, incoming).ok()
@@ -259,7 +260,7 @@ pub(crate) fn parse_textfsm_output_optional(
         .filter(|value| !value.is_empty())
     {
         Some(name) => {
-            let safe_name = match crate::web::storage::safe_template_name(name) {
+            let safe_name = match crate::application::storage::safe_template_name(name) {
                 Ok(value) => value,
                 Err(_) => {
                     return (

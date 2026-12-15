@@ -72,40 +72,13 @@ pub async fn execute_interactive(
         .map(|step| step.command.clone())
         .collect::<Vec<_>>();
 
-    let client = if let Some(level) = to_record_level(record_level) {
-        DeviceClient::connect_with_recording_and_retry(
-            conn.host.clone(),
-            conn.port,
-            conn.username.clone(),
-            conn.auth.clone(),
-            conn.enable_password.clone(),
-            handler,
-            conn.output_encoding,
-            profile_default_mode.clone(),
-            level,
-            conn.ssh_security,
-            conn.connect_timeout_secs,
-            conn.retry_policy,
-            conn.keep_alive,
-        )
-        .await?
-    } else {
-        DeviceClient::connect_with_retry(
-            conn.host.clone(),
-            conn.port,
-            conn.username.clone(),
-            conn.auth.clone(),
-            conn.enable_password.clone(),
-            handler,
-            conn.output_encoding,
-            profile_default_mode.clone(),
-            conn.ssh_security,
-            conn.connect_timeout_secs,
-            conn.retry_policy,
-            conn.keep_alive,
-        )
-        .await?
-    };
+    let client = DeviceClient::connect(
+        &conn,
+        handler,
+        profile_default_mode,
+        to_record_level(record_level),
+    )
+    .await?;
 
     remember_connection(&state, &conn)?;
     let result = client.execute_sequence(interactive).await?;
@@ -492,40 +465,13 @@ async fn execute_batch_interactive_target_inner(
         &target.conn.device_profile,
         target.conn.linux_shell_flavor,
     )?;
-    let client = if let Some(level) = to_record_level(options.record_level) {
-        DeviceClient::connect_with_recording_and_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            target.profile_default_mode.clone(),
-            level,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    } else {
-        DeviceClient::connect_with_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            target.profile_default_mode.clone(),
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    };
+    let client = DeviceClient::connect(
+        &target.conn,
+        handler,
+        target.profile_default_mode.clone(),
+        to_record_level(options.record_level),
+    )
+    .await?;
 
     let result = client.execute_sequence(target.interactive.clone()).await?;
     persist_history_if_recorded(
@@ -587,8 +533,8 @@ pub async fn execute_upload(
     req: ExecuteUploadRequest,
 ) -> Result<ApiResponse<ExecuteUploadResponse>, ApiError> {
     let record_level = req.target.record_level;
-    let local_path = crate::web::path_policy::resolve_upload_file(&req.local_path)?;
-    let local_path_display = crate::web::path_policy::upload_file_label(&local_path);
+    let local_path = crate::infrastructure::path_policy::resolve_upload_file(&req.local_path)?;
+    let local_path_display = crate::infrastructure::path_policy::upload_file_label(&local_path);
     let conn =
         resolve_autodetect_connection(state.resolve_connection(req.target.connection)?).await?;
     let handler = template_loader::load_device_profile_for_connection(
@@ -619,7 +565,7 @@ pub async fn execute_upload(
         handler,
         conn.output_encoding,
     );
-    let _lease = crate::application::limits::ExecutionLease::acquire(&conn.host, conn.port).await;
+    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
     let context = conn.execution_context();
 
     let recording_jsonl = if let Some(level) = to_record_level(record_level) {
@@ -628,7 +574,8 @@ pub async fn execute_upload(
             &conn.auth,
             conn.enable_password.as_deref(),
         );
-        MANAGER
+        conn.engine
+            .manager
             .upload_file_with_recorder_and_context(
                 request,
                 upload,
@@ -648,7 +595,8 @@ pub async fn execute_upload(
         );
         Some(jsonl)
     } else {
-        MANAGER
+        conn.engine
+            .manager
             .upload_file_with_context(request, upload, context)
             .await?;
         None

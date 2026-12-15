@@ -327,7 +327,9 @@ mod tests {
 
     fn connection(host: &str, role: &str) -> EffectiveConnection {
         EffectiveConnection {
+            engine: crate::Engine::default(),
             connection_name: None,
+            #[cfg(feature = "cli")]
             credential_id: None,
             host: host.into(),
             username: "admin".into(),
@@ -342,6 +344,7 @@ mod tests {
             device_profile: "linux".into(),
             vars: json!({"role":role}),
             force_autodetect: false,
+            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         }
     }

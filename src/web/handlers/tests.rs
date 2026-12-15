@@ -1,11 +1,11 @@
-use super::connections::{
-    connection_facts_response, upsert_connection_target_name, validate_persisted_connect_timeout,
-};
-use super::{
-    build_json_template_context, sanitize_rendered_output_for_response,
-    saved_connection_detail_response,
-};
+use super::connections::{upsert_connection_target_name, validate_persisted_connect_timeout};
+use super::saved_connection_detail_response;
+use crate::application::device_facts::connection_facts_response;
+#[cfg(feature = "agent")]
 use crate::application::execution::require_managed_async_task;
+use crate::application::runtime::{
+    build_json_template_context, sanitize_rendered_output_for_response,
+};
 use crate::application::runtime::{
     builtin_interactive_template_by_name, parse_builtin_interactive_template_token,
 };
@@ -170,6 +170,7 @@ fn managed_mode_allows_task_callback_with_task_id_only() {
 }
 
 #[test]
+#[cfg(feature = "agent")]
 fn managed_async_task_requires_agent_mode_and_task_id() {
     assert!(
         require_managed_async_task(TaskOperation::TxBlock, Some("task-1".to_string()), true)
@@ -188,6 +189,7 @@ fn managed_async_task_requires_agent_mode_and_task_id() {
 #[test]
 fn json_template_context_supports_flat_lookup_with_runtime_precedence() {
     let conn = ResolvedConnection {
+        engine: crate::Engine::default(),
         credential_id: None,
         keep_alive: None,
         connection_name: None,

@@ -1,6 +1,7 @@
 use crate::web::error::ApiError;
+#[cfg(feature = "agent")]
 use crate::web::state::AppState;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::{
     Extension, Json,
     extract::{Request, State},
@@ -94,6 +95,7 @@ pub async fn web_auth_status(
     })
 }
 
+#[cfg(feature = "agent")]
 pub async fn agent_auth_status() -> Json<WebAuthStatusResponse> {
     Json(WebAuthStatusResponse {
         mode: "agent",
@@ -157,6 +159,7 @@ pub async fn web_auth_middleware(
     unauthorized("Unauthorized: Web login required").into_response()
 }
 
+#[cfg(feature = "agent")]
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -208,13 +211,14 @@ fn remove_expired_sessions(sessions: &mut HashMap<String, Instant>) {
     sessions.retain(|_, expires_at| *expires_at > now);
 }
 
+#[cfg(any(feature = "agent", test))]
 fn secure_token_eq(candidate: &str, expected: &str) -> bool {
     candidate.len() == expected.len() && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 fn unauthorized(message: &str) -> ApiError {
     ApiError {
-        status: StatusCode::UNAUTHORIZED,
+        kind: crate::application::error::ErrorKind::Unauthorized,
         message: message.to_string(),
     }
 }

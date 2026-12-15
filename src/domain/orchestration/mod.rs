@@ -70,7 +70,7 @@ pub struct TxWorkflowAction {
     #[serde(default)]
     pub workflow_vars: Value,
     #[serde(skip)]
-    pub(crate) inline_template_context: Option<template::InlineWorkflowTemplateContext>,
+    pub inline_template_context: Option<template::InlineWorkflowTemplateContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

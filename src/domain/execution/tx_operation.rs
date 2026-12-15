@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use crate::ConnectError;
 use rneter::session::{
     Command, CommandDynamicParams, CommandInteraction, MultilineMode, RollbackPolicy,
     SessionOperation, TxBlock, TxStep,
@@ -49,6 +49,28 @@ pub fn whole_resource_rollback_policy(
     }
 }
 
+/// Invalid rollback settings or a block rejected by rneter.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TransactionError {
+    #[error("use either per-step rollback commands or resource_rollback_command")]
+    ConflictingRollbacks,
+    #[error("rollback_trigger_step_index requires resource_rollback_command")]
+    MissingResourceRollback,
+    #[error("rollback_mode 'none' cannot be used with resource_rollback_command")]
+    ResourceRollbackDisabled,
+    #[error("rollback_commands length must not exceed commands length")]
+    TooManyRollbacks,
+    #[error("rollback_mode 'none' cannot be used with rollback_commands")]
+    StepRollbackDisabled,
+    #[error("{0}")]
+    InvalidBlock(#[source] Box<ConnectError>),
+}
+
+/// Build a fail-fast transaction with per-step or whole-resource rollback.
+///
+/// # Errors
+/// Returns [`TransactionError`] for inconsistent rollback settings or an invalid block.
 #[allow(clippy::too_many_arguments)]
 pub fn build_command_tx_block(
     name: impl Into<String>,
@@ -60,7 +82,7 @@ pub fn build_command_tx_block(
     resource_rollback_command: Option<String>,
     rollback_trigger_step_index: Option<usize>,
     force_no_rollback: bool,
-) -> Result<TxBlock> {
+) -> Result<TxBlock, TransactionError> {
     let name = name.into();
     let whole_resource_rollback = resource_rollback_command
         .map(|value| value.trim().to_string())
@@ -70,57 +92,30 @@ pub fn build_command_tx_block(
         .any(|value| !value.trim().is_empty());
 
     if has_per_step_rollbacks && whole_resource_rollback.is_some() {
-        return Err(anyhow!(
-            "use either per-step rollback commands or resource_rollback_command"
-        ));
+        return Err(TransactionError::ConflictingRollbacks);
     }
     if rollback_trigger_step_index.is_some() && whole_resource_rollback.is_none() {
-        return Err(anyhow!(
-            "rollback_trigger_step_index requires resource_rollback_command"
-        ));
+        return Err(TransactionError::MissingResourceRollback);
     }
     if force_no_rollback && whole_resource_rollback.is_some() {
-        return Err(anyhow!(
-            "rollback_mode 'none' cannot be used with resource_rollback_command"
-        ));
+        return Err(TransactionError::ResourceRollbackDisabled);
     }
     if rollback_commands.len() > commands.len() {
-        return Err(anyhow!(
-            "rollback_commands length must not exceed commands length"
-        ));
+        return Err(TransactionError::TooManyRollbacks);
     }
-    if force_no_rollback
-        && rollback_commands
-            .iter()
-            .any(|value| !value.trim().is_empty())
-    {
-        return Err(anyhow!(
-            "rollback_mode 'none' cannot be used with rollback_commands"
-        ));
+    if force_no_rollback && has_per_step_rollbacks {
+        return Err(TransactionError::StepRollbackDisabled);
     }
 
-    let mut padded_rollbacks = rollback_commands.to_vec();
-    while padded_rollbacks.len() < commands.len() {
-        padded_rollbacks.push(String::new());
-    }
-
-    let steps = commands
-        .iter()
-        .enumerate()
-        .map(|(idx, command_text)| {
-            command_tx_step(
-                mode,
-                command_text.clone(),
-                timeout_secs,
-                if padded_rollbacks[idx].trim().is_empty() {
-                    None
-                } else {
-                    Some(padded_rollbacks[idx].clone())
-                },
-                rollback_on_failure,
-            )
-        })
-        .collect::<Vec<_>>();
+    let steps = commands.iter().enumerate().map(|(idx, command_text)| {
+        command_tx_step(
+            mode,
+            command_text.clone(),
+            timeout_secs,
+            rollback_commands.get(idx).cloned(),
+            rollback_on_failure,
+        )
+    });
 
     let rollback_policy = if let Some(rollback) = whole_resource_rollback {
         whole_resource_rollback_policy(
@@ -138,17 +133,15 @@ pub fn build_command_tx_block(
         RollbackPolicy::PerStep
     };
 
-    let tx_block = TxBlock {
-        name,
-        rollback_policy,
-        steps,
-        fail_fast: true,
-    };
-    tx_block.validate()?;
-    Ok(tx_block)
+    TxBlock::from_steps(name, steps, rollback_policy)
+        .map_err(|error| TransactionError::InvalidBlock(Box::new(error)))
 }
 
-pub fn operation_commands(operation: &SessionOperation) -> Result<Vec<String>> {
+/// Expand a session operation into its concrete commands.
+///
+/// # Errors
+/// Returns the underlying error when command expansion fails.
+pub fn operation_commands(operation: &SessionOperation) -> Result<Vec<String>, Box<ConnectError>> {
     Ok(operation
         .to_command_flow()?
         .steps
@@ -174,6 +167,34 @@ mod tests {
         let command = command("Config", "interface Gi0/1\nno shutdown", Some(30));
 
         assert_eq!(command.multiline_mode, MultilineMode::SplitLines);
+    }
+
+    #[test]
+    fn rollback_conflicts_are_distinct_from_invalid_blocks() {
+        let build = |rollbacks: &[String], trigger| {
+            build_command_tx_block(
+                "demo",
+                "Config",
+                &["apply".into()],
+                rollbacks,
+                None,
+                false,
+                Some("undo".into()),
+                Some(trigger),
+                false,
+            )
+        };
+        assert!(matches!(
+            build(&["undo step".into()], 0),
+            Err(TransactionError::ConflictingRollbacks)
+        ));
+        let error = build(&[], 1).unwrap_err();
+        assert!(matches!(error, TransactionError::InvalidBlock(_)));
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<Box<ConnectError>>()
+        );
     }
 
     #[test]

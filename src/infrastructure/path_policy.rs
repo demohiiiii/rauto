@@ -1,5 +1,5 @@
+use crate::application::error::ApiError;
 use crate::config::paths::rauto_home_dir;
-use crate::web::error::ApiError;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,6 +17,7 @@ pub(crate) fn upload_file_label(path: &Path) -> String {
         .to_string()
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn resolve_private_key_file(raw: &str) -> Result<PathBuf, ApiError> {
     resolve_existing_regular_file(&rauto_home_dir().join("keys"), raw, "private key file")
 }

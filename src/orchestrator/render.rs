@@ -1,8 +1,8 @@
 use super::targets as orchestrator_targets;
-use super::{
-    OrchestrationExecutionResult, OrchestrationPlan, StageStatus, StageStrategy, action_kind_name,
-    action_summary, job_name, target_label,
-};
+#[cfg(feature = "cli")]
+use super::{OrchestrationExecutionResult, StageStatus};
+use super::{OrchestrationPlan, StageStrategy, action_kind_name, job_name, target_label};
+use crate::domain::orchestration::action_summary;
 use anyhow::Result;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ fn strategy_name(strategy: StageStrategy) -> &'static str {
     }
 }
 
+#[cfg(feature = "cli")]
 fn stage_status_name(status: StageStatus) -> &'static str {
     match status {
         StageStatus::Success => "SUCCESS",
@@ -93,6 +94,7 @@ pub(crate) fn render_plan(plan: &OrchestrationPlan, source: Option<&PathBuf>) ->
     Ok(out)
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn render_execution_result(result: &OrchestrationExecutionResult) -> String {
     let mut out = String::new();
     let _ = writeln!(&mut out, "# orchestration: {}", result.plan_name);

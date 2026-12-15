@@ -1,15 +1,20 @@
+#[cfg(feature = "agent")]
 use crate::agent::config::AgentConfig;
+#[cfg(feature = "agent")]
 use crate::agent::registration::AgentRegistrar;
+#[cfg(feature = "agent")]
 use crate::agent::task_grpc_server::build_agent_task_grpc_router;
-use crate::cli::{AgentArgs, GlobalOpts, WebArgs};
-use crate::config::app_config;
+use crate::application::options::ConnectionDefaults;
+use crate::domain::netfact::Sink;
+use crate::infrastructure::runtime::RuntimeLock;
 use crate::scheduler::spawn_scheduler;
+#[cfg(feature = "agent")]
 use crate::web::agent_handlers::{agent_info, agent_status, probe_devices};
+#[cfg(feature = "web")]
 use crate::web::assets::{static_response, svelte_index_response};
-use crate::web::auth::{
-    WebAuth, agent_auth_status, auth_middleware, web_auth_middleware, web_auth_status, web_login,
-    web_logout,
-};
+use crate::web::auth::{WebAuth, web_auth_middleware, web_auth_status, web_login, web_logout};
+#[cfg(feature = "agent")]
+use crate::web::auth::{agent_auth_status, auth_middleware};
 use crate::web::handlers::{
     add_blacklist_pattern, add_config_volatile_pattern, cancel_device_discovery_run,
     check_blacklist_command, connect_connection, create_backup, create_credential,
@@ -23,10 +28,9 @@ use crate::web::handlers::{
     delete_template, delete_textfsm_mapping, delete_textfsm_template, delete_tx_block_template,
     delete_tx_workflow_template, detect_connection_facts, diagnose_profile, disable_schedule,
     discard_delivery, disconnect_connection, download_backup, download_connection_import_template,
-    download_credential_import_template, enable_schedule, exec_command, exec_command_async,
-    execute_exec_batch, execute_interactive, execute_interactive_batch, execute_orchestration,
-    execute_orchestration_async, execute_show, execute_show_batch, execute_template,
-    execute_template_async, execute_tx_workflow, execute_tx_workflow_async, execute_upload,
+    download_credential_import_template, enable_schedule, exec_command, execute_exec_batch,
+    execute_interactive, execute_interactive_batch, execute_orchestration, execute_show,
+    execute_show_batch, execute_template, execute_tx_workflow, execute_upload,
     export_textfsm_excel, fetch_config, fetch_config_batch, get_builtin_interactive_template,
     get_builtin_profile_detail, get_builtin_profile_form, get_connection, get_connection_history,
     get_connection_history_detail, get_credential, get_custom_profile, get_custom_profile_form,
@@ -55,39 +59,43 @@ use crate::web::handlers::{
 use crate::web::handlers::{
     bind_normalizer, get_normalizer, list_normalizers, register_normalizer,
 };
+#[cfg(feature = "agent")]
+use crate::web::handlers::{
+    exec_command_async, execute_orchestration_async, execute_template_async,
+    execute_tx_workflow_async,
+};
 use crate::web::state::AppState;
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+#[cfg(feature = "agent")]
+use anyhow::anyhow;
+#[cfg(feature = "web")]
+use axum::extract::Path;
 use axum::{
     Json, Router,
-    extract::{Path, Request},
+    extract::Request,
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
+use std::future::Future;
+#[cfg(any(feature = "agent", test))]
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::signal;
 use tracing::info;
 
-pub async fn run_web_server(
-    web_args: WebArgs,
-    defaults: GlobalOpts,
-    runtime_lock: &crate::infrastructure::runtime::RuntimeLock,
+pub(crate) async fn run_web_server(
+    listener: TcpListener,
+    password: String,
+    defaults: ConnectionDefaults,
+    netfact_sink: Option<Sink>,
+    runtime_lock: &RuntimeLock,
+    shutdown: impl Future + Send + 'static,
 ) -> Result<()> {
-    let web_password = app_config::load_or_create_web_password()?;
-    if web_password.generated {
-        println!("Generated Web login password: {}", web_password.password);
-        println!(
-            "Saved Web configuration to: {}",
-            web_password.path.display()
-        );
-    }
-    let netfact_sink = web_args.netfact.build_sink()?;
-    let (addr, listener) = bind_listener(&web_args.bind, web_args.port).await?;
-    let state = AppState::new(defaults, None, None);
+    let addr = listener.local_addr()?;
+    let state = AppState::new(defaults);
     let delivery =
         crate::application::netfact::start_with_sink(state.clone(), netfact_sink).await?;
     let control =
@@ -99,50 +107,52 @@ pub async fn run_web_server(
                 return Err(error);
             }
         };
-    let app = build_web_app(state.clone(), &web_password.password);
+    let app = build_web_app(state.clone(), &password);
     let scheduler = spawn_scheduler(state.clone());
-    let result = serve_app(listener, addr, app, state.clone()).await;
+    let result = serve_app(listener, addr, app, state.clone(), shutdown).await;
     state.begin_shutdown();
     if let Err(error) = scheduler.await {
         tracing::warn!("cron scheduler failed to join: {error}");
     }
     let _ = delivery.await;
     control.finish().await;
-    result
+    state.finish_discovery_runs().await;
+    let closed = state.defaults.engine.close_all().await;
+    result?;
+    closed?;
+    Ok(())
 }
 
-pub async fn run_agent_server(
-    agent_args: AgentArgs,
-    defaults: GlobalOpts,
-    runtime_lock: &crate::infrastructure::runtime::RuntimeLock,
+#[cfg(feature = "agent")]
+pub(crate) async fn run_agent_server(
+    bind: String,
+    port: u16,
+    api_token: Option<String>,
+    agent_config: AgentConfig,
+    defaults: ConnectionDefaults,
+    runtime_lock: &RuntimeLock,
+    shutdown: impl Future + Send + 'static,
 ) -> Result<()> {
-    let netfact_sink = agent_args
-        .netfact
-        .build_sink()?
-        .ok_or_else(|| anyhow!("agent mode requires --netfact-endpoint and --netfact-space"))?;
-    let agent_config = AgentConfig::new(
-        netfact_sink.clone(),
-        agent_args.heartbeat_interval,
-        agent_args.probe_report_interval.unwrap_or(300),
-    )?;
-    let api_token = agent_args.agent_token.clone();
     if api_token
         .as_deref()
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .is_none()
-        && !bind_is_loopback_only(&agent_args.bind)
+        && !bind_is_loopback_only(&bind)
     {
         return Err(anyhow!(
             "agent mode listening on non-loopback address '{}' requires --agent-token (or RAUTO_AGENT_TOKEN)",
-            agent_args.bind
+            bind
         ));
     }
-    let (addr, listener) = bind_listener(&agent_args.bind, agent_args.port).await?;
+    let (addr, listener) = bind_listener(&bind, port).await?;
     let registrar = Arc::new(AgentRegistrar::new(agent_config.clone()));
-    let state = AppState::new(defaults, Some(registrar.clone()), api_token);
-    let delivery =
-        crate::application::netfact::start_with_sink(state.clone(), Some(netfact_sink)).await?;
+    let state = AppState::managed(defaults, registrar.clone(), api_token);
+    let delivery = crate::application::netfact::start_with_sink(
+        state.clone(),
+        Some(agent_config.netfact.clone()),
+    )
+    .await?;
     let control =
         match crate::interfaces::runtime::RuntimeServer::start(state.clone(), runtime_lock).await {
             Ok(control) => control,
@@ -155,7 +165,7 @@ pub async fn run_agent_server(
     let app = build_managed_app(state.clone());
 
     let registration_state = state.clone();
-    let registration_bind = agent_args.bind.clone();
+    let registration_bind = bind;
     let registration_port = addr.port();
     let registration = tokio::spawn(async move {
         let mut shutdown = registration_state.subscribe_shutdown();
@@ -189,13 +199,17 @@ pub async fn run_agent_server(
     info!("Agent mode enabled as '{}'", agent_config.agent.name);
 
     let scheduler = spawn_scheduler(state.clone());
-    let result = serve_app(listener, addr, app, state.clone()).await;
+    let result = serve_app(listener, addr, app, state.clone(), shutdown).await;
     state.begin_shutdown();
     let _ = scheduler.await;
     let _ = registration.await;
     let _ = delivery.await;
     control.finish().await;
-    result
+    state.finish_discovery_runs().await;
+    let closed = state.defaults.engine.close_all().await;
+    result?;
+    closed?;
+    Ok(())
 }
 
 fn build_web_app(state: Arc<AppState>, password: &str) -> Router {
@@ -256,6 +270,7 @@ fn schedule_api_routes() -> Router<Arc<AppState>> {
         .route("/api/schedules/{id}/runs", get(list_schedule_runs))
 }
 
+#[cfg(feature = "agent")]
 fn build_managed_app(state: Arc<AppState>) -> Router {
     let grpc_routes = build_agent_task_grpc_router(state.clone());
     let protected_routes = Router::new()
@@ -282,28 +297,31 @@ fn build_managed_app(state: Arc<AppState>) -> Router {
 }
 
 fn public_web_routes() -> Router<Arc<AppState>> {
-    Router::new()
+    ui_routes()
         .route("/health", get(health))
         .route("/api/auth/status", get(web_auth_status))
         .route("/api/auth/login", post(web_login))
         .route("/api/auth/logout", post(web_logout))
-        .route("/", get(svelte_index))
-        .route("/app", get(svelte_index))
-        .route("/app/{*path}", get(svelte_index))
-        .route("/favicon.ico", get(favicon))
-        .route("/static/{*path}", get(static_file))
 }
 
+#[cfg(feature = "agent")]
 fn public_agent_routes() -> Router<Arc<AppState>> {
-    Router::new()
+    ui_routes()
         .route("/health", get(health))
         .route("/api/auth/status", get(agent_auth_status))
         .route("/api/agent/info", get(agent_info))
+}
+
+fn ui_routes() -> Router<Arc<AppState>> {
+    let routes = Router::new();
+    #[cfg(feature = "web")]
+    let routes = routes
         .route("/", get(svelte_index))
         .route("/app", get(svelte_index))
         .route("/app/{*path}", get(svelte_index))
         .route("/favicon.ico", get(favicon))
-        .route("/static/{*path}", get(static_file))
+        .route("/static/{*path}", get(static_file));
+    routes
 }
 
 fn local_api_routes() -> Router<Arc<AppState>> {
@@ -600,6 +618,7 @@ fn local_api_routes() -> Router<Arc<AppState>> {
         )
 }
 
+#[cfg(any(feature = "agent", test))]
 fn bind_is_loopback_only(bind: &str) -> bool {
     let normalized = bind.trim();
     if normalized.eq_ignore_ascii_case("localhost") {
@@ -611,6 +630,7 @@ fn bind_is_loopback_only(bind: &str) -> bool {
     }
 }
 
+#[cfg(any(test, feature = "agent"))]
 async fn bind_listener(bind: &str, port: u16) -> Result<(SocketAddr, TcpListener)> {
     let listener = TcpListener::bind((bind, port)).await?;
     let addr = listener.local_addr()?;
@@ -622,15 +642,17 @@ async fn serve_app(
     addr: SocketAddr,
     app: Router,
     shutdown_state: Arc<AppState>,
+    stop: impl Future + Send + 'static,
 ) -> Result<()> {
-    info!("Web UI started at http://{}", addr);
+    info!("HTTP service started at http://{}", addr);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let mut shutdown = shutdown_state.subscribe_shutdown();
             if !*shutdown.borrow() {
-                tokio::select! { _ = signal::ctrl_c() => {}, _ = shutdown.changed() => {} }
+                tokio::select! { _ = stop => {}, _ = shutdown.changed() => {} }
             }
             shutdown_state.begin_shutdown();
+            #[cfg(feature = "agent")]
             if let Some(registrar) = shutdown_state.registrar() {
                 registrar.shutdown_notify().await;
             }
@@ -639,14 +661,17 @@ async fn serve_app(
     Ok(())
 }
 
+#[cfg(feature = "web")]
 async fn svelte_index() -> Response {
     svelte_index_response()
 }
 
+#[cfg(feature = "web")]
 async fn static_file(Path(path): Path<String>) -> Response {
     static_response(&path)
 }
 
+#[cfg(feature = "web")]
 async fn favicon() -> Response {
     static_response("favicon.svg")
 }
@@ -689,7 +714,7 @@ mod rneter_integration_tests;
 mod tests {
     use super::disable_cache;
     use super::{bind_is_loopback_only, bind_listener, build_local_app};
-    use crate::cli::GlobalOpts;
+    use crate::application::options::ConnectionDefaults;
     use crate::web::state::AppState;
     use axum::{
         Router,
@@ -700,8 +725,9 @@ mod tests {
     };
     use tower::util::ServiceExt;
 
-    fn web_test_defaults() -> GlobalOpts {
-        GlobalOpts {
+    fn web_test_defaults() -> ConnectionDefaults {
+        ConnectionDefaults {
+            engine: crate::Engine::default(),
             host: None,
             port: None,
             ssh_security: None,
@@ -725,6 +751,22 @@ mod tests {
         assert!(bind_is_loopback_only("::1"));
     }
 
+    #[cfg(not(feature = "web"))]
+    #[tokio::test]
+    async fn headless_service_keeps_health_but_has_no_ui_routes() {
+        let app = super::build_web_app(AppState::new(web_test_defaults()), "test-password");
+        for (path, expected) in [
+            ("/health", StatusCode::OK),
+            ("/", StatusCode::NOT_FOUND),
+            ("/static/index.html", StatusCode::NOT_FOUND),
+            ("/api/templates", StatusCode::UNAUTHORIZED),
+        ] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
+
     #[test]
     fn bind_is_loopback_only_rejects_non_loopback_or_unspecified_hosts() {
         assert!(!bind_is_loopback_only("0.0.0.0"));
@@ -745,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn netfact_destination_api_rejects_write_methods() {
-        let app = build_local_app(AppState::new(web_test_defaults(), None, None));
+        let app = build_local_app(AppState::new(web_test_defaults()));
         for method in ["POST", "PUT", "PATCH", "DELETE"] {
             let response = app
                 .clone()
@@ -801,7 +843,7 @@ mod tests {
         ));
         let guard = db::override_test_db_path(path.clone());
         db::init().await.unwrap();
-        let app = build_local_app(AppState::new(web_test_defaults(), None, None));
+        let app = build_local_app(AppState::new(web_test_defaults()));
         let (status, catalog) = call(
             &app,
             "GET",
@@ -894,6 +936,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[tokio::test(flavor = "multi_thread")]
     async fn netfact_binding_api_preserves_profiles_and_reports_disable_and_reenable() {
         use crate::cli::{Cli, Commands};
@@ -931,19 +974,19 @@ mod tests {
         db::init().await.unwrap();
         let cli = Cli::try_parse_from([
             "rauto",
-            "web",
+            "serve",
             "--netfact-endpoint",
             "http://127.0.0.1:1",
             "--netfact-space",
             "east",
         ])
         .unwrap();
-        let Commands::Web(args) = cli.command else {
+        let Commands::Serve(args) = cli.command else {
             unreachable!()
         };
         let sink = args.netfact.build_sink().unwrap().unwrap();
         netfact_store::initialize_sink(&sink).await.unwrap();
-        let state = AppState::new(web_test_defaults(), None, None);
+        let state = AppState::new(web_test_defaults());
         state.bind_netfact(Some(sink)).unwrap();
         let app = build_local_app(state);
         for name in ["edge", "other"] {
@@ -1043,7 +1086,7 @@ mod tests {
             );
         }
 
-        let unconfigured = build_local_app(AppState::new(web_test_defaults(), None, None));
+        let unconfigured = build_local_app(AppState::new(web_test_defaults()));
         assert_eq!(
             call(&unconfigured, "POST", input).await.0,
             StatusCode::BAD_REQUEST
@@ -1085,7 +1128,7 @@ mod tests {
         let sink = serde_json::from_value(json!({"id":"primary","endpoint":"http://127.0.0.1:1","space_id":"east","auth":{"mode":"none","agent_id":"test"}})).unwrap();
         netfact_store::initialize_sink(&sink).await.unwrap();
         sqlx::query("INSERT INTO connections(name,host,device_profile,device_model,software_version,created_at_ms,updated_at_ms) VALUES('edge','192.0.2.1','cisco_ios','C9300','17.9.5',1,1)").execute(db::pool()).await.unwrap();
-        let state = AppState::new(web_test_defaults(), None, None);
+        let state = AppState::new(web_test_defaults());
         state.bind_netfact(Some(sink)).unwrap();
         let app = build_local_app(state);
         let input = json!({"id":"cisco","sink_id":"primary","selector":{"vendor_regex":"(?i)^cisco$","model_regex":"^C9300","version_regex":"^17\\.9\\."},"format":"vendor-running-config"});
@@ -1146,7 +1189,7 @@ mod tests {
         let listed = call(&app, "GET", route, Value::Null).await.1;
         assert_eq!(listed[0]["enabled"], false);
         assert_eq!(listed[0]["effective_count"], 0);
-        let unconfigured = build_local_app(AppState::new(web_test_defaults(), None, None));
+        let unconfigured = build_local_app(AppState::new(web_test_defaults()));
         assert_eq!(
             call(&unconfigured, "POST", route, input).await.0,
             StatusCode::BAD_REQUEST
@@ -1159,10 +1202,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_api_requires_a_valid_web_session() {
-        let app = super::build_web_app(
-            AppState::new(web_test_defaults(), None, None),
-            "test-password",
-        );
+        let app = super::build_web_app(AppState::new(web_test_defaults()), "test-password");
 
         let unauthorized_response = app
             .clone()

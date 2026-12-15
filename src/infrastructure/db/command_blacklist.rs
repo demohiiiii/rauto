@@ -11,6 +11,7 @@ use crate::domain::execution::command_policy::{
     find_blocked_command as match_blocked_command, normalize_match_text, normalize_pattern,
 };
 
+#[cfg(feature = "cli")]
 pub fn storage_path() -> PathBuf {
     db::db_path()
 }
@@ -138,15 +139,10 @@ fn now_epoch_ms() -> u128 {
 mod tests {
     use super::*;
     use crate::infrastructure::db;
-    use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     #[test]
     fn tx_block_validation_checks_commands_and_rollbacks() {
-        let _env_guard = TestEnvGuard::new().expect("temp env");
+        let _env_guard = db::isolated_test_db();
         db::init_sync().expect("db");
         add_pattern("reload").expect("insert reload");
 
@@ -167,47 +163,5 @@ mod tests {
 
         let err = ensure_tx_block_allowed(&tx_block, "test").expect_err("should block");
         assert!(err.to_string().contains("reload") || err.to_string().contains("write erase"));
-    }
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> Result<Self> {
-            let guard = TEST_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("test env lock poisoned");
-            let root = std::env::temp_dir().join(format!(
-                "rauto-blacklist-test-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-                _guard: guard,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
     }
 }

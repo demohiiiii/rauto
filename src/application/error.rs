@@ -1,43 +1,52 @@
-use axum::http::StatusCode;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    InvalidRequest,
+    #[cfg(feature = "server")]
+    Unauthorized,
+    NotFound,
+    Conflict,
+    Unavailable,
+    Internal,
+}
 
 #[derive(Debug)]
 pub struct ApiError {
-    pub status: StatusCode,
+    pub kind: ErrorKind,
     pub message: String,
 }
 
 impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            kind: ErrorKind::InvalidRequest,
             message: message.into(),
         }
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: ErrorKind::Internal,
             message: message.into(),
         }
     }
 
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::CONFLICT,
+            kind: ErrorKind::Conflict,
             message: message.into(),
         }
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::NOT_FOUND,
+            kind: ErrorKind::NotFound,
             message: message.into(),
         }
     }
 
     pub fn service_unavailable(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
+            kind: ErrorKind::Unavailable,
             message: message.into(),
         }
     }

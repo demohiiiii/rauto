@@ -6,8 +6,7 @@ use tokio::task::JoinSet;
 /// Default number of devices a batch show request executes concurrently when
 /// the request does not specify `max_parallel`. Matches the orchestrator's
 /// default stage concurrency.
-const DEFAULT_BATCH_SHOW_PARALLEL: usize =
-    crate::application::limits::DEFAULT_EXECUTION_CONCURRENCY;
+const DEFAULT_BATCH_SHOW_PARALLEL: usize = crate::DEFAULT_EXECUTION_CONCURRENCY;
 
 pub(super) fn batch_show_concurrency(max_parallel: Option<usize>, total_targets: usize) -> usize {
     max_parallel
@@ -64,6 +63,7 @@ fn rendered_template_command(
     }
 }
 
+#[cfg(feature = "server")]
 pub async fn render_template(
     state: Arc<AppState>,
     req: RenderRequest,
@@ -150,46 +150,16 @@ pub async fn exec_command(
                 "direct execution",
             )
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
-            let client = if let Some(level) = to_record_level(record_level) {
-                DeviceClient::connect_with_recording_and_retry(
-                    conn.host.clone(),
-                    conn.port,
-                    conn.username.clone(),
-                    conn.auth.clone(),
-                    conn.enable_password.clone(),
-                    handler,
-                    conn.output_encoding,
-                    template_loader::default_profile_mode_for_connection(
-                        &conn.device_profile,
-                        &conn.username,
-                    )?,
-                    level,
-                    conn.ssh_security,
-                    conn.connect_timeout_secs,
-                    conn.retry_policy,
-                    conn.keep_alive,
-                )
-                .await?
-            } else {
-                DeviceClient::connect_with_retry(
-                    conn.host.clone(),
-                    conn.port,
-                    conn.username.clone(),
-                    conn.auth.clone(),
-                    conn.enable_password.clone(),
-                    handler,
-                    conn.output_encoding,
-                    template_loader::default_profile_mode_for_connection(
-                        &conn.device_profile,
-                        &conn.username,
-                    )?,
-                    conn.ssh_security,
-                    conn.connect_timeout_secs,
-                    conn.retry_policy,
-                    conn.keep_alive,
-                )
-                .await?
-            };
+            let client = DeviceClient::connect(
+                &conn,
+                handler,
+                template_loader::default_profile_mode_for_connection(
+                    &conn.device_profile,
+                    &conn.username,
+                )?,
+                to_record_level(record_level),
+            )
+            .await?;
 
             remember_connection(&state, &conn)?;
             emit_task_event(
@@ -325,12 +295,14 @@ pub async fn exec_command(
     )
 }
 
+#[cfg(any(test, feature = "server"))]
 #[derive(Debug, serde::Deserialize)]
 pub struct ShowObjectsQuery {
     #[serde(default)]
     pub device_profile: Option<String>,
 }
 
+#[cfg(any(test, feature = "server"))]
 pub async fn list_show_objects(query: ShowObjectsQuery) -> Result<ShowObjectsResponse, ApiError> {
     let platform =
         show_catalog::platform_for_show(query.device_profile.as_deref().unwrap_or_default());
@@ -467,46 +439,16 @@ pub(crate) async fn execute_show_with_plan(
             let requested_mode = req.mode.as_deref().or(show.mode.as_deref());
             let effective_mode =
                 resolve_effective_mode(requested_mode, &conn.device_profile, &conn.username)?;
-            let client = if let Some(level) = to_record_level(record_level) {
-                DeviceClient::connect_with_recording_and_retry(
-                    conn.host.clone(),
-                    conn.port,
-                    conn.username.clone(),
-                    conn.auth.clone(),
-                    conn.enable_password.clone(),
-                    handler,
-                    conn.output_encoding,
-                    template_loader::default_profile_mode_for_connection(
-                        &conn.device_profile,
-                        &conn.username,
-                    )?,
-                    level,
-                    conn.ssh_security,
-                    conn.connect_timeout_secs,
-                    conn.retry_policy,
-                    conn.keep_alive,
-                )
-                .await?
-            } else {
-                DeviceClient::connect_with_retry(
-                    conn.host.clone(),
-                    conn.port,
-                    conn.username.clone(),
-                    conn.auth.clone(),
-                    conn.enable_password.clone(),
-                    handler,
-                    conn.output_encoding,
-                    template_loader::default_profile_mode_for_connection(
-                        &conn.device_profile,
-                        &conn.username,
-                    )?,
-                    conn.ssh_security,
-                    conn.connect_timeout_secs,
-                    conn.retry_policy,
-                    conn.keep_alive,
-                )
-                .await?
-            };
+            let client = DeviceClient::connect(
+                &conn,
+                handler,
+                template_loader::default_profile_mode_for_connection(
+                    &conn.device_profile,
+                    &conn.username,
+                )?,
+                to_record_level(record_level),
+            )
+            .await?;
 
             remember_connection(&state, &conn)?;
             emit_task_event(
@@ -986,46 +928,16 @@ async fn execute_batch_show_target_inner(
         &target.conn.device_profile,
         target.conn.linux_shell_flavor,
     )?;
-    let client = if let Some(level) = to_record_level(record_level) {
-        DeviceClient::connect_with_recording_and_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            template_loader::default_profile_mode_for_connection(
-                &target.conn.device_profile,
-                &target.conn.username,
-            )?,
-            level,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    } else {
-        DeviceClient::connect_with_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            template_loader::default_profile_mode_for_connection(
-                &target.conn.device_profile,
-                &target.conn.username,
-            )?,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    };
+    let client = DeviceClient::connect(
+        &target.conn,
+        handler,
+        template_loader::default_profile_mode_for_connection(
+            &target.conn.device_profile,
+            &target.conn.username,
+        )?,
+        to_record_level(record_level),
+    )
+    .await?;
 
     let output = client
         .execute_output(&target.show.command, Some(target.effective_mode.as_str()))
@@ -1399,46 +1311,16 @@ async fn execute_batch_exec_target_inner(
         .clone()
         .into_flow()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let client = if let Some(level) = to_record_level(options.record_level) {
-        DeviceClient::connect_with_recording_and_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            template_loader::default_profile_mode_for_connection(
-                &target.conn.device_profile,
-                &target.conn.username,
-            )?,
-            level,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    } else {
-        DeviceClient::connect_with_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            template_loader::default_profile_mode_for_connection(
-                &target.conn.device_profile,
-                &target.conn.username,
-            )?,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    };
+    let client = DeviceClient::connect(
+        &target.conn,
+        handler,
+        template_loader::default_profile_mode_for_connection(
+            &target.conn.device_profile,
+            &target.conn.username,
+        )?,
+        to_record_level(options.record_level),
+    )
+    .await?;
 
     let concrete_commands = concrete_flow.steps.clone();
     let interactive_output = client.execute_multiline_command_structured(command).await?;
@@ -1525,6 +1407,7 @@ fn show_command_source_label(source: show_catalog::ShowCommandSource) -> &'stati
     }
 }
 
+#[cfg(feature = "server")]
 pub async fn execute_template(
     state: Arc<AppState>,
     req: ExecuteTemplateRequest,
@@ -1648,46 +1531,16 @@ pub(crate) async fn execute_template_with_error_policy(
             )?;
             let effective_mode =
                 resolve_effective_mode(req.mode.as_deref(), &conn.device_profile, &conn.username)?;
-            let client = if let Some(level) = to_record_level(record_level) {
-                DeviceClient::connect_with_recording_and_retry(
-                    conn.host.clone(),
-                    conn.port,
-                    conn.username.clone(),
-                    conn.auth.clone(),
-                    conn.enable_password.clone(),
-                    handler,
-                    conn.output_encoding,
-                    template_loader::default_profile_mode_for_connection(
-                        &conn.device_profile,
-                        &conn.username,
-                    )?,
-                    level,
-                    conn.ssh_security,
-                    conn.connect_timeout_secs,
-                    conn.retry_policy,
-                    conn.keep_alive,
-                )
-                .await?
-            } else {
-                DeviceClient::connect_with_retry(
-                    conn.host.clone(),
-                    conn.port,
-                    conn.username.clone(),
-                    conn.auth.clone(),
-                    conn.enable_password.clone(),
-                    handler,
-                    conn.output_encoding,
-                    template_loader::default_profile_mode_for_connection(
-                        &conn.device_profile,
-                        &conn.username,
-                    )?,
-                    conn.ssh_security,
-                    conn.connect_timeout_secs,
-                    conn.retry_policy,
-                    conn.keep_alive,
-                )
-                .await?
-            };
+            let client = DeviceClient::connect(
+                &conn,
+                handler,
+                template_loader::default_profile_mode_for_connection(
+                    &conn.device_profile,
+                    &conn.username,
+                )?,
+                to_record_level(record_level),
+            )
+            .await?;
 
             let command = rendered_template_command(
                 effective_mode.clone(),

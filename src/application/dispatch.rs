@@ -34,8 +34,10 @@ async fn execute_request(state: Arc<AppState>, request: ExecutionRequest) -> Exe
     let overrides = connection.clone();
     // A CLI request carries its own defaults; service startup flags belong only
     // to the service's other adapters, regardless of where this request executes.
-    let defaults = crate::cli::GlobalOpts::default();
-    let defaults = crate::cli::GlobalOpts {
+    let defaults =
+        crate::application::options::ConnectionDefaults::with_engine(state.defaults.engine.clone());
+    let defaults = crate::application::options::ConnectionDefaults {
+        engine: defaults.engine,
         connection: connection.connection_name,
         host: connection.host,
         credential: connection.credential_id,
@@ -173,13 +175,12 @@ async fn execute_request(state: Arc<AppState>, request: ExecutionRequest) -> Exe
 }
 
 fn execution_failure(error: super::error::ApiError) -> ExecutionReply {
+    use super::error::ErrorKind;
     ExecutionReply::Failed(ExecutionFailure {
-        code: if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
-            "service_unavailable"
-        } else if error.status.is_client_error() {
-            "invalid_request"
-        } else {
-            "execution_failed"
+        code: match error.kind {
+            ErrorKind::Unavailable => "service_unavailable",
+            ErrorKind::Internal => "execution_failed",
+            _ => "invalid_request",
         }
         .into(),
         message: error.message,

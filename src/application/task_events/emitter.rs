@@ -1,12 +1,11 @@
-use super::mapping::{
-    map_recording_entry_to_task_event, parse_task_event_level, parse_task_event_type,
-    recording_entry_occurred_at,
-};
-use super::types::{
-    RecordingEventForwarder, RecordingEventPlan, TaskEventInput, TaskReportContext,
-};
+#[cfg(feature = "agent")]
+use super::mapping::{map_recording_entry_to_task_event, recording_entry_occurred_at};
+use super::mapping::{parse_task_event_level, parse_task_event_type};
+#[cfg(feature = "agent")]
+use super::types::RecordingEventForwarder;
 use super::*;
 
+#[cfg(feature = "agent")]
 pub(crate) fn spawn_recording_event_forwarder(
     state: &Arc<AppState>,
     task_ctx: &Option<TaskReportContext>,
@@ -111,21 +110,18 @@ pub(crate) fn emit_task_event(
         details: event.details,
         occurred_at: Utc::now().to_rfc3339(),
     };
-    if state.registrar().is_none() {
-        if let Err(err) = task_store::append_task_event(&event.task_id, task_ctx.operation, &event)
-        {
+    let persist = move |event: &TaskEvent| {
+        if let Err(err) = task_store::append_task_event(&event.task_id, task_ctx.operation, event) {
             warn!("failed to persist task event {}: {}", event.task_id, err);
         }
+    };
+    #[cfg(feature = "agent")]
+    if let Some(registrar) = state.registrar() {
+        tokio::spawn(async move {
+            persist(&event);
+            registrar.report_task_event_best_effort(event).await;
+        });
         return;
     }
-    let state = state.clone();
-    tokio::spawn(async move {
-        if let Err(err) = task_store::append_task_event(&event.task_id, task_ctx.operation, &event)
-        {
-            warn!("failed to persist task event {}: {}", event.task_id, err);
-        }
-        if let Some(registrar) = state.registrar() {
-            registrar.report_task_event_best_effort(event).await;
-        }
-    });
+    persist(&event);
 }

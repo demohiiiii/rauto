@@ -1,15 +1,15 @@
 use anyhow::{Result, anyhow};
-use clap::ValueEnum;
 use rneter::device::DeviceShellFlavor;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxShellFlavor {
     #[default]
-    #[value(alias = "bash", alias = "sh", alias = "zsh")]
+    #[cfg_attr(feature = "cli", value(alias = "bash", alias = "sh", alias = "zsh"))]
     Posix,
     Fish,
 }

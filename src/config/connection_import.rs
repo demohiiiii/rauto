@@ -5,8 +5,10 @@ use crate::domain::device::DeviceEncoding;
 use anyhow::{Context, Result, anyhow};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "cli")]
 use std::fs;
 use std::io::Cursor;
+#[cfg(feature = "cli")]
 use std::path::Path;
 
 mod parsing;
@@ -43,6 +45,7 @@ enum ColumnKey {
     DeviceProfile,
 }
 
+#[cfg(feature = "cli")]
 pub fn import_connections_from_path(path: &Path) -> Result<ConnectionImportReport> {
     let bytes = fs::read(path)
         .with_context(|| format!("failed to read import file '{}'", path.display()))?;

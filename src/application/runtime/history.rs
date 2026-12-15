@@ -48,17 +48,15 @@ pub(crate) fn normalize_recording_jsonl_for_web_level(
 }
 
 pub(crate) fn to_record_level(level: Option<RecordLevel>) -> Option<SessionRecordLevel> {
-    match level {
-        Some(RecordLevel::KeyEventsOnly) => Some(SessionRecordLevel::KeyEventsOnly),
-        Some(RecordLevel::Full) => Some(SessionRecordLevel::Full),
-        None => Some(SessionRecordLevel::KeyEventsOnly),
-    }
+    Some(session_record_level(
+        level.unwrap_or(RecordLevel::KeyEventsOnly),
+    ))
 }
 
-pub(crate) fn to_cli_record_level(level: Option<RecordLevel>) -> RecordLevelOpt {
+pub(crate) fn session_record_level(level: RecordLevel) -> SessionRecordLevel {
     match level {
-        Some(RecordLevel::KeyEventsOnly) | None => RecordLevelOpt::KeyEventsOnly,
-        Some(RecordLevel::Full) => RecordLevelOpt::Full,
+        RecordLevel::KeyEventsOnly => SessionRecordLevel::KeyEventsOnly,
+        RecordLevel::Full => SessionRecordLevel::Full,
     }
 }
 
@@ -106,4 +104,40 @@ pub(crate) fn resolve_effective_mode(
 ) -> Result<String, ApiError> {
     template_loader::resolve_profile_mode_for_connection(device_profile, username, requested_mode)
         .map_err(|e| ApiError::bad_request(e.to_string()))
+}
+
+pub(crate) fn persist_auto_recording_history_jsonl(
+    jsonl: &str,
+    conn: &crate::application::connection::EffectiveConnection,
+    operation: &str,
+    command_label: &str,
+    mode: Option<&str>,
+    record_level: RecordLevel,
+) {
+    let result = history_store::save_recording(
+        HistoryBinding {
+            connection_name: conn.connection_name.as_deref(),
+            host: &conn.host,
+            port: conn.port,
+            username: &conn.username,
+            device_profile: &conn.device_profile,
+        },
+        operation,
+        command_label,
+        mode,
+        record_level_name(Some(record_level)),
+        jsonl,
+    );
+    match result {
+        Ok(entry) => {
+            tracing::info!(
+                "Auto-saved recording history: {} -> {}",
+                entry.connection_key,
+                entry.record_path
+            );
+        }
+        Err(e) => {
+            tracing::error!("Failed to auto-save recording history: {}", e);
+        }
+    }
 }

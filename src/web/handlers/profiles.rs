@@ -1,3 +1,4 @@
+use crate::application::storage;
 use crate::config::content_store;
 use crate::config::device_profile::DeviceProfile;
 use crate::config::template_loader;
@@ -7,7 +8,6 @@ use crate::web::models::{
     ProfileDiagnoseRequest, ProfileDiagnoseResponse, UpsertCustomProfileRequest,
 };
 use crate::web::state::AppState;
-use crate::web::storage;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::{Value, json};

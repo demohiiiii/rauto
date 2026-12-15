@@ -10,7 +10,7 @@ pub mod configuration;
 pub mod discovery;
 pub mod encoding;
 pub mod facts;
-pub mod profile;
+pub use crate::profile;
 pub mod shell;
 
 pub use catalog::{

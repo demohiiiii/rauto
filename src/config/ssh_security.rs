@@ -8,9 +8,6 @@ pub fn connection_security_options(profile: SshSecurityProfile) -> ConnectionSec
         SshSecurityProfile::Balanced => ConnectionSecurityOptions::balanced(),
         SshSecurityProfile::LegacyCompatible => ConnectionSecurityOptions::legacy_compatible(),
         #[cfg(test)]
-        SshSecurityProfile::TestNoCheck => ConnectionSecurityOptions {
-            level: rneter::session::SecurityLevel::Secure,
-            server_check: async_ssh2_tokio::ServerCheckMethod::NoCheck,
-        },
+        SshSecurityProfile::TestNoCheck => rneter::testkit::fake_device_security_options(),
     }
 }

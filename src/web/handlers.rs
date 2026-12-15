@@ -1,17 +1,18 @@
 use crate::config::{connection_store, connection_store::SavedConnection};
 use crate::web::error::ApiError;
 use crate::web::models::{
-    ApiResponse, AsyncTaskAcceptedResponse, ConfigBatchFetchRequest, ConfigBatchFetchResponse,
-    ConfigFetchRequest, ConfigFetchResponse, ConnectionRequest, ExecBatchExecuteRequest,
-    ExecBatchExecuteResponse, ExecRequest, ExecResponse, ExecuteInteractiveRequest,
-    ExecuteInteractiveResponse, ExecuteOrchestrationRequest, ExecuteOrchestrationResponse,
-    ExecuteTemplateRequest, ExecuteTemplateResponse, ExecuteTxWorkflowRequest,
-    ExecuteTxWorkflowResponse, ExecuteUploadRequest, ExecuteUploadResponse,
-    InteractiveBatchExecuteRequest, InteractiveBatchExecuteResponse, RenderRequest, RenderResponse,
-    SavedConnectionDetail, ShowBatchExecuteRequest, ShowBatchExecuteResponse, ShowExecuteRequest,
-    ShowExecuteResponse, ShowObjectsResponse,
+    ApiResponse, ConfigBatchFetchRequest, ConfigBatchFetchResponse, ConfigFetchRequest,
+    ConfigFetchResponse, ConnectionRequest, ExecBatchExecuteRequest, ExecBatchExecuteResponse,
+    ExecRequest, ExecResponse, ExecuteInteractiveRequest, ExecuteInteractiveResponse,
+    ExecuteOrchestrationRequest, ExecuteOrchestrationResponse, ExecuteTemplateRequest,
+    ExecuteTemplateResponse, ExecuteTxWorkflowRequest, ExecuteTxWorkflowResponse,
+    ExecuteUploadRequest, ExecuteUploadResponse, InteractiveBatchExecuteRequest,
+    InteractiveBatchExecuteResponse, RenderRequest, RenderResponse, SavedConnectionDetail,
+    ShowBatchExecuteRequest, ShowBatchExecuteResponse, ShowExecuteRequest, ShowExecuteResponse,
+    ShowObjectsResponse,
 };
 use crate::web::state::AppState;
+#[cfg(feature = "agent")]
 use axum::http::StatusCode;
 use axum::{
     Json,
@@ -19,6 +20,7 @@ use axum::{
 };
 use std::sync::Arc;
 
+#[cfg(feature = "agent")]
 mod async_tasks;
 mod command_templates;
 mod config_catalog;
@@ -33,22 +35,28 @@ mod maintenance;
 mod netfact;
 mod profiles;
 mod replay;
-mod runtime;
 mod schedules;
 mod show_objects_custom;
 mod textfsm_custom;
 mod textfsm_exports;
+#[cfg(feature = "agent")]
 use crate::application::execution::{queue_exec_async_task, queue_template_async_task};
+#[cfg(feature = "agent")]
+use crate::interfaces::api::models::AsyncTaskAcceptedResponse;
+#[cfg(feature = "agent")]
 pub(crate) use async_tasks::{queue_orchestration_async_task, queue_tx_workflow_async_task};
 pub use command_templates::{
     create_template, delete_template, get_template, inspect_command_template, list_templates,
     update_template,
 };
+#[cfg(feature = "agent")]
 pub use config_catalog::{
     ConfigCatalogQuery, DeleteConfigCommandRequest, UpsertConfigCommandRequest,
-    VolatilePatternRequest, add_config_volatile_pattern, delete_config_command,
-    list_config_commands, list_config_volatile_patterns, remove_config_volatile_pattern,
-    upsert_config_command,
+    VolatilePatternRequest,
+};
+pub use config_catalog::{
+    add_config_volatile_pattern, delete_config_command, list_config_commands,
+    list_config_volatile_patterns, remove_config_volatile_pattern, upsert_config_command,
 };
 pub use connections::{
     connect_connection, delete_connection, delete_connection_history, delete_inventory_group,
@@ -71,15 +79,15 @@ pub use device_discovery::{
     cancel_device_discovery_run, create_device_discovery_run, get_device_discovery_run,
     import_device_discovery_results, list_device_discovery_runs,
 };
-pub(crate) use device_discovery::{
-    import_device_discovery_run_results, start_device_discovery_run,
+#[cfg(feature = "agent")]
+pub use execute::{
+    ShowObjectsQuery, exec_command_async, execute_orchestration_async, execute_template_async,
+    execute_tx_workflow_async,
 };
 pub use execute::{
-    ShowObjectsQuery, exec_command, exec_command_async, execute_exec_batch, execute_interactive,
-    execute_interactive_batch, execute_orchestration, execute_orchestration_async, execute_show,
-    execute_show_batch, execute_template, execute_template_async, execute_tx_workflow,
-    execute_tx_workflow_async, execute_upload, fetch_config, fetch_config_batch, list_show_objects,
-    render_template,
+    exec_command, execute_exec_batch, execute_interactive, execute_interactive_batch,
+    execute_orchestration, execute_show, execute_show_batch, execute_template, execute_tx_workflow,
+    execute_upload, fetch_config, fetch_config_batch, list_show_objects, render_template,
 };
 pub use interactive_templates::{
     create_interactive_template, delete_interactive_template, get_builtin_interactive_template,
@@ -115,20 +123,25 @@ pub use profiles::{
     upsert_custom_profile_form,
 };
 pub use replay::replay_session;
-use runtime::*;
 pub use schedules::{
     create_schedule, delete_schedule, disable_schedule, enable_schedule, get_schedule,
     list_schedule_runs, list_schedules, preview_schedule, run_schedule_now, update_schedule,
 };
+#[cfg(feature = "agent")]
 pub use show_objects_custom::{
     CustomShowObjectQuery, DeleteCustomShowObjectRequest, UpsertCustomShowObjectRequest,
+};
+pub use show_objects_custom::{
     delete_custom_show_object, list_custom_show_objects, upsert_custom_show_object,
 };
+#[cfg(feature = "agent")]
 pub use textfsm_custom::{
     CreateTextfsmTemplateRequest, DeleteTextfsmMappingRequest, TextfsmMappingQuery,
-    UpdateTextfsmTemplateRequest, UpsertTextfsmMappingRequest, create_textfsm_template,
-    delete_textfsm_mapping, delete_textfsm_template, get_textfsm_template, list_textfsm_mappings,
-    list_textfsm_templates, update_textfsm_template, upsert_textfsm_mapping,
+    UpdateTextfsmTemplateRequest, UpsertTextfsmMappingRequest,
+};
+pub use textfsm_custom::{
+    create_textfsm_template, delete_textfsm_mapping, delete_textfsm_template, get_textfsm_template,
+    list_textfsm_mappings, list_textfsm_templates, update_textfsm_template, upsert_textfsm_mapping,
 };
 pub use textfsm_exports::export_textfsm_excel;
 

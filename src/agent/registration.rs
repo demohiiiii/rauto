@@ -2,10 +2,10 @@ use crate::agent::config::AgentConfig;
 use crate::agent::grpc_client::NetfactGrpcClient;
 use crate::agent::{
     collect_reported_device_statuses, collect_reported_inventory_devices, count_connections,
-    count_templates, default_agent_name, device_inventory_signature, list_agent_capabilities,
+    count_templates, device_inventory_signature, list_agent_capabilities,
 };
 use crate::application::state::AppState;
-use crate::web::models::{TaskCallback, TaskEvent};
+use crate::interfaces::api::models::{TaskCallback, TaskEvent};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use netfact_protocol::agent::v1::{
@@ -115,10 +115,6 @@ impl AsyncErrorReportInput {
         self.details = details;
         self
     }
-}
-
-pub fn current_agent_name(state: &AppState) -> String {
-    state.agent_name().unwrap_or_else(default_agent_name)
 }
 
 fn resolve_advertise_host(bind: &str, netfact_url: &str) -> Result<String> {

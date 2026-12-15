@@ -1,11 +1,11 @@
+use crate::application::error::ApiError;
+#[cfg(feature = "server")]
 use crate::config::content_store;
 use crate::config::device_profile::DeviceProfile;
 use crate::config::template_loader;
-use crate::web::error::ApiError;
-use crate::web::models::{
-    BuiltinProfileDetail, BuiltinProfileMeta, CustomProfileMeta, InteractiveTemplateMeta,
-    TemplateMeta,
-};
+use crate::interfaces::api::models::{BuiltinProfileDetail, BuiltinProfileMeta};
+#[cfg(feature = "server")]
+use crate::interfaces::api::models::{CustomProfileMeta, InteractiveTemplateMeta, TemplateMeta};
 use rneter::templates::{TemplateCapability, by_name_config, template_catalog, template_metadata};
 
 fn builtin_aliases(name: &str) -> Vec<String> {
@@ -109,6 +109,7 @@ pub fn builtin_profile_form(name: &str) -> Option<DeviceProfile> {
     ))
 }
 
+#[cfg(feature = "server")]
 pub fn list_custom_profiles() -> Result<Vec<CustomProfileMeta>, ApiError> {
     Ok(content_store::list_custom_profiles()
         .map_err(ApiError::from)?
@@ -120,6 +121,7 @@ pub fn list_custom_profiles() -> Result<Vec<CustomProfileMeta>, ApiError> {
         .collect())
 }
 
+#[cfg(feature = "server")]
 pub fn list_templates() -> Result<Vec<TemplateMeta>, ApiError> {
     Ok(content_store::list_command_templates()
         .map_err(ApiError::from)?
@@ -128,6 +130,7 @@ pub fn list_templates() -> Result<Vec<TemplateMeta>, ApiError> {
         .collect())
 }
 
+#[cfg(feature = "server")]
 pub fn list_interactive_templates() -> Result<Vec<InteractiveTemplateMeta>, ApiError> {
     Ok(content_store::list_interactive_templates()
         .map_err(ApiError::from)?
@@ -136,6 +139,7 @@ pub fn list_interactive_templates() -> Result<Vec<InteractiveTemplateMeta>, ApiE
         .collect())
 }
 
+#[cfg(feature = "server")]
 pub fn list_tx_block_templates() -> Result<Vec<TemplateMeta>, ApiError> {
     Ok(content_store::list_tx_block_templates()
         .map_err(ApiError::from)?
@@ -144,6 +148,7 @@ pub fn list_tx_block_templates() -> Result<Vec<TemplateMeta>, ApiError> {
         .collect())
 }
 
+#[cfg(feature = "server")]
 pub fn list_tx_workflow_templates() -> Result<Vec<TemplateMeta>, ApiError> {
     Ok(content_store::list_tx_workflow_templates()
         .map_err(ApiError::from)?
@@ -152,6 +157,7 @@ pub fn list_tx_workflow_templates() -> Result<Vec<TemplateMeta>, ApiError> {
         .collect())
 }
 
+#[cfg(feature = "server")]
 pub fn list_orchestration_templates() -> Result<Vec<TemplateMeta>, ApiError> {
     Ok(content_store::list_orchestration_templates()
         .map_err(ApiError::from)?
@@ -160,6 +166,7 @@ pub fn list_orchestration_templates() -> Result<Vec<TemplateMeta>, ApiError> {
         .collect())
 }
 
+#[cfg(feature = "server")]
 fn template_meta(
     item: content_store::StoredContent,
     kind: &str,
@@ -177,6 +184,7 @@ fn template_meta(
     }
 }
 
+#[cfg(feature = "server")]
 fn interactive_template_meta(
     item: content_store::StoredContent,
     kind: &str,
@@ -194,6 +202,7 @@ fn interactive_template_meta(
     }
 }
 
+#[cfg(feature = "server")]
 pub fn safe_profile_name(raw: &str) -> Result<String, ApiError> {
     let normalized = raw.trim().trim_end_matches(".toml");
     if normalized.is_empty() || !is_safe_name(normalized) {

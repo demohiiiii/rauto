@@ -1,5 +1,5 @@
 use super::build_local_app;
-use crate::cli::GlobalOpts;
+use crate::application::options::ConnectionDefaults;
 use crate::config::connection_store::{SavedConnection, save_connection};
 use crate::config::device_credential_store::{DeviceCredentialInput, create_credential};
 use crate::config::ssh_security::SshSecurityProfile;
@@ -289,8 +289,9 @@ impl TestResponse {
     }
 }
 
-fn defaults() -> GlobalOpts {
-    GlobalOpts {
+fn defaults() -> ConnectionDefaults {
+    ConnectionDefaults {
+        engine: crate::Engine::default(),
         host: None,
         port: None,
         ssh_security: None,
@@ -337,7 +338,7 @@ where
                 ..Default::default()
             })
             .expect("create virtual device credential");
-            let state = AppState::new(defaults(), None, None);
+            let state = AppState::new(defaults());
             let app = build_local_app(state.clone());
             test(RouteTestContext {
                 app,
@@ -483,6 +484,7 @@ fn netfact_bindings_are_managed_by_the_rauto_api_and_use_saved_connection_metada
     });
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn netfact_dataset_collect_reuses_native_show_and_preserves_running_binding() {
     run_route_test(|context| async move {
@@ -705,6 +707,7 @@ fn netfact_dataset_collect_reuses_native_show_and_preserves_running_binding() {
     });
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn netfact_without_startup_target_cannot_be_enabled_by_api_or_saved_state() {
     run_route_test(|context| async move {
@@ -749,6 +752,7 @@ fn netfact_without_startup_target_cannot_be_enabled_by_api_or_saved_state() {
 }
 
 /// Started by netfact-db with an isolated database and a real gRPC service.
+#[cfg(feature = "cli")]
 #[test]
 #[ignore = "requires NETFACT_E2E_ENDPOINT and NETFACT_E2E_AUTH_MODE from netfact-db"]
 fn netfact_real_database_push_loop() {
@@ -1190,6 +1194,44 @@ record_input = false
 }
 
 #[test]
+fn service_shutdown_closes_only_its_own_pool() {
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_cisco("service-pool", FaultInjection::new())
+            .await;
+        let request = device.handle.connection_request().unwrap();
+        let settings = device.handle.execution_context().with_keep_alive(true);
+        let defaults = context.state.defaults.clone();
+        let service = defaults
+            .engine
+            .manager
+            .get_with_context(request.clone(), settings.clone())
+            .await
+            .unwrap();
+        let host = rneter::session::SshConnectionManager::new();
+        let independent = host.get_with_context(request, settings).await.unwrap();
+        let root = TestRoot::new();
+        let lock = super::RuntimeLock::try_acquire(&root.path)
+            .unwrap()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        super::run_web_server(
+            listener,
+            "test".into(),
+            defaults,
+            None,
+            &lock,
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
+        assert!(service.is_closed());
+        assert!(!independent.is_closed());
+        assert_eq!(host.close_all().await.unwrap(), 1);
+    });
+}
+
+#[test]
 fn workbench_connection_preserves_heartbeat_policy_through_execution_and_releases_session() {
     run_route_test(|context| async move {
         let device = context
@@ -1201,7 +1243,8 @@ fn workbench_connection_preserves_heartbeat_policy_through_execution_and_release
             .execution_context()
             .with_keep_alive(true)
             .with_keep_alive_interval_secs(45);
-        let original = rneter::session::MANAGER
+        let manager = &context.state.defaults.engine.manager;
+        let original = manager
             .get_with_context(request.clone(), execution_context.clone())
             .await
             .expect("establish heartbeat session");
@@ -1214,7 +1257,7 @@ fn workbench_connection_preserves_heartbeat_policy_through_execution_and_release
             .await;
         let connected = connected.assert_ok();
         assert_eq!(connected["ok"], true);
-        let reused = rneter::session::MANAGER
+        let reused = manager
             .get_with_context(request.clone(), execution_context.clone())
             .await
             .expect("inspect warmed connection");
@@ -1236,7 +1279,7 @@ fn workbench_connection_preserves_heartbeat_policy_through_execution_and_release
                 )
                 .await
                 .assert_ok();
-            let after_test = rneter::session::MANAGER
+            let after_test = manager
                 .get_with_context(request.clone(), execution_context.clone())
                 .await
                 .expect("inspect connection after independent test");
@@ -1246,7 +1289,7 @@ fn workbench_connection_preserves_heartbeat_policy_through_execution_and_release
             );
         }
 
-        let (recorded, _) = rneter::session::MANAGER
+        let (recorded, _) = manager
             .get_with_recording_level_and_context(
                 request.clone(),
                 execution_context.clone(),
@@ -1262,7 +1305,7 @@ fn workbench_connection_preserves_heartbeat_policy_through_execution_and_release
             )
             .await
             .assert_ok();
-        let (after_exec, _) = rneter::session::MANAGER
+        let (after_exec, _) = manager
             .get_with_recording_level_and_context(
                 request.clone(),
                 execution_context,
@@ -1292,7 +1335,7 @@ fn workbench_connection_preserves_heartbeat_policy_through_execution_and_release
             .post_json("/api/connection/connect", json!({"connection": disabled}))
             .await
             .assert_ok();
-        let normal = rneter::session::MANAGER
+        let normal = manager
             .get_with_context(request, device.handle.execution_context())
             .await
             .expect("disabled heartbeat session");
@@ -1340,11 +1383,12 @@ fn workbench_connection_revalidates_a_dropped_session() {
             .assert_ok();
         let request = device.handle.connection_request().expect("request");
         let execution_context = device.handle.execution_context().with_keep_alive(true);
-        let original = rneter::session::MANAGER
+        let manager = &context.state.defaults.engine.manager;
+        let original = manager
             .get_with_context(request.clone(), execution_context.clone())
             .await
             .expect("pooled session");
-        let result = rneter::session::MANAGER
+        let result = manager
             .execute_command_with_context(
                 request.clone(),
                 rneter::session::Command {
@@ -1364,7 +1408,7 @@ fn workbench_connection_revalidates_a_dropped_session() {
             .post_json("/api/connection/connect", json!({"connection": connection}))
             .await
             .assert_ok();
-        let recovered = rneter::session::MANAGER
+        let recovered = manager
             .get_with_context(request, execution_context)
             .await
             .expect("recovered session");

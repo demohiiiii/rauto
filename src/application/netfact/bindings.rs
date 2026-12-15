@@ -20,6 +20,7 @@ pub async fn inherit(sink_id: &str, connection: &str, kind: &str) -> Result<bool
     netfact_rule_store::inherit(sink_id, connection, kind).await
 }
 
+#[cfg(feature = "cli")]
 pub async fn configured_sink(id: &str) -> Result<Sink> {
     netfact_store::list_sinks()
         .await?

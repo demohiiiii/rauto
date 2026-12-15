@@ -61,6 +61,7 @@ rauto web --bind 127.0.0.1 --port 3000
 
 - [功能特性](#功能特性)
 - [安装](#安装)
+- [Rust 库与构建特性](#rust-库与构建特性)
   - [一键安装脚本（推荐）](#一键安装脚本推荐)
   - [二进制文件安装](#二进制文件安装)
   - [通过 Homebrew 安装（macOS）](#通过-homebrew-安装macos)
@@ -183,6 +184,69 @@ rauto completion powershell | Out-String | Invoke-Expression
 ```
 
 补全脚本根据 CLI 定义静态生成，在 Shell 本地运行，支持子命令、参数名和固定枚举值。不会查询已保存的连接、凭证、设备组、profile 或模板名称。手动安装的补全脚本在升级后需要重新生成。此功能仅用于 CLI Shell 集成，无需 Web 或 API 入口。
+
+## Rust 库与构建特性
+
+在与本仓库同级的 Rust 项目中，可以添加以下依赖。Cargo 会从 GitHub 自动获取包含 `DeviceSession` 接口的 [rneter 指定版本](https://github.com/demohiiiii/rneter/commit/7cf38ceafde1e81af818c25ffade2de42729068c)。
+
+```toml
+[dependencies]
+rauto = { path = "../rauto", default-features = false }
+serde_json = "1"
+```
+
+```rust
+use rauto::{Engine, Renderer, session::{ConnectionRequest, ExecutionContext}, tx_operation::command};
+use serde_json::json;
+
+async fn inspect(engine: &Engine, request: ConnectionRequest, context: ExecutionContext)
+    -> Result<String, Box<dyn std::error::Error>>
+{
+    let text = Renderer::new().render_string("show {{ item }}", json!({"item": "version"}))?;
+    let output = engine.execute(request, context, command("Enable", text, Some(30))).await?;
+    if !output.success {
+        return Err("device rejected the command".into());
+    }
+    Ok(output.content)
+}
+```
+
+用 `Engine::builder().max_concurrency(8).build()?` 创建引擎，在 Tokio 任务之间共享其克隆。分别创建的引擎拥有独立的连接池和并发上限。`connect` 返回的会话在释放前会一直持有主机和端口对应的锁，并占用一个并发名额。多行命令可用 `Renderer::render_flow` 渲染后交给 `Session::execute_flow`。事务使用 `Engine::execute_workflow`，调用后检查 `committed` 和回滚结果。任务结束后可调用 `close_all().await` 关闭池中连接。
+
+可通过 `rauto::prelude::*` 导入常用 SDK 类型，匹配 `RenderError` 处理渲染失败。使用 `Session::execute_flow_detailed` 时，失败后可通过 `error.partial_output()` 获取已完成步骤。每个逻辑会话独立录制，重连后保留原有记录，释放会话时释放录制内容和执行许可。
+
+`Engine` 使用调用方传入的连接、主机密钥校验策略和变量，不初始化 `RAUTO_HOME`，不读取已保存的设备或命令黑名单，不写执行历史，也不启动后台服务。请在执行前应用调用方的命令策略。[集成测试](tests/engine.rs) 提供了模拟设备示例。
+
+| 配合 `--no-default-features` 选择的特性 | 包含的能力 |
+| --- | --- |
+| 不启用任何特性 | 核心 SDK，含 `Renderer`、`Engine`、设备配置、命令策略、命令流、录制及事务执行 |
+| `cli` | `rauto` 可执行文件、本地存储和运行时客户端 |
+| `server` | 可从 Rust 调用的 `rauto::serve`，包含 HTTP API、本地存储和调度器，无需 CLI 和前端 |
+| `cli,server` | `rauto serve` 无界面服务，含认证、HTTP API、调度和后台投递 |
+| `web` | 自动启用 `cli,server`，增加 `rauto web` 命令及内嵌 Svelte 界面 |
+| `agent` | 自动启用 `cli,server`，增加 `rauto agent` 命令及 gRPC 控制通道，无需前端 |
+
+核心 SDK 依赖 rneter 和 Tokio。启用 `cli` 或 `server` 后还可使用 `rauto::domain` 领域模型和 `rauto::interfaces::api::models` 接口类型。
+
+`cargo build --no-default-features --features cli,server` 可直接构建无界面服务。默认构建同时启用 `cli`、`web` 和 `agent`。启用 `web` 或使用默认配置时，先运行 `npm run frontend:build` 生成前端资源。
+
+### 在 Rust 程序中启动服务
+
+依赖 `rauto` 时设置 `default-features = false, features = ["server"]`，并为宿主程序添加启用 `net` 和 `rt-multi-thread` 的 Tokio 1。进程启动前将 `RAUTO_HOME` 指向专用数据目录。同一进程只使用一个固定目录。服务会初始化 SQLite、运行已保存的调度任务，并独占该目录的运行锁。如果目录中已有启用的投递目标，嵌入服务会保留配置并拒绝启动。
+
+```rust
+async fn start(password: String, stop: impl std::future::Future<Output = ()> + Send)
+    -> anyhow::Result<()>
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    rauto::serve(listener, password, stop).await?;
+    Ok(())
+}
+```
+
+示例使用 `anyhow` 1。宿主负责提供非空登录密码和关闭信号，密码仅保存在内存中。等待 `serve` 返回后即可重新启动。直接丢弃 future 也会请求关闭，清理工作在后台完成。详见[服务生命周期测试](tests/embedded.rs)。
+
+服务退出时只关闭自己的连接池，宿主连接保持可用。启动失败时可匹配 `ServeError`。启用 `cli` 后，在已有的多线程 Tokio 运行时中使用 `rauto::run_cli_from(["rauto", "device", "list"]).await`。同步入口 `run_cli()` 自建运行时，在 Tokio 内调用会返回失败。
 
 ## Skill
 
@@ -854,7 +918,8 @@ Web 静态资源在构建时会嵌入二进制。
 对于发布后的可执行文件，运行时不再依赖本地 `static/` 目录。
 
 Web 前端由 Svelte 5 构建。
-从源码构建时，请先执行 `npm run web:build` 再编译 Rust 二进制；该命令会校验前端结构、国际化键、Svelte 诊断结果，然后构建嵌入式静态资源。
+
+从源码构建时，请先执行 `npm run web:build` 再编译 Rust 二进制。该命令会校验前端结构、国际化键、Svelte 诊断结果，然后构建嵌入式静态资源。
 
 ```bash
 npm run frontend:build  # 仅构建 Svelte 控制台入口

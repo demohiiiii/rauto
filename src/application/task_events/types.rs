@@ -74,6 +74,7 @@ impl TaskEventInput {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Debug, Clone)]
 pub(crate) enum RecordingEventPlan {
     TxWorkflow {
@@ -85,12 +86,14 @@ pub(crate) enum RecordingEventPlan {
     },
 }
 
+#[cfg(feature = "agent")]
 pub(crate) struct RecordingEventForwarder {
     pub(crate) initial_entries: usize,
     pub(crate) finish_tx: oneshot::Sender<usize>,
     pub(crate) join_handle: JoinHandle<()>,
 }
 
+#[cfg(feature = "agent")]
 impl RecordingEventForwarder {
     pub(crate) async fn finish(self, expected_entries: usize) {
         let expected_new_entries = expected_entries.saturating_sub(self.initial_entries);

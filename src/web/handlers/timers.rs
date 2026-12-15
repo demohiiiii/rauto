@@ -82,10 +82,7 @@ async fn set_enabled(
     Ok(Json(timer))
 }
 fn not_found() -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_FOUND,
-        message: "timer not found".into(),
-    }
+    ApiError::not_found("timer not found")
 }
 fn map_error(error: anyhow::Error) -> ApiError {
     if let Some(conflict) = error.downcast_ref::<timer_store::TimerConflict>() {
@@ -111,11 +108,11 @@ mod tests {
         ] {
             let message = conflict.to_string();
             let mapped = map_error(anyhow::Error::new(conflict).context("storage context"));
-            assert_eq!(mapped.status, StatusCode::CONFLICT);
+            assert_eq!(mapped.kind, crate::application::error::ErrorKind::Conflict);
             assert_eq!(mapped.message, message);
         }
         let mapped = map_error(anyhow::anyhow!("UNIQUE constraint failed: timers.name"));
-        assert_eq!(mapped.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(mapped.kind, crate::application::error::ErrorKind::Internal);
         assert!(!mapped.message.contains("timers.name"));
     }
 }

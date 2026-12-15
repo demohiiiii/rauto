@@ -160,14 +160,14 @@ pub(crate) async fn run_profile_command(
             print_autodetect_report(&report, policy, verbose);
         }
         ProfileCommands::Show { name } => {
-            if let Some(mut profile) = crate::web::storage::builtin_profile_form(&name) {
+            if let Some(mut profile) = crate::application::storage::builtin_profile_form(&name) {
                 println!("# built-in profile: {}", name);
                 println!("# source: rneter built-in");
                 profile.name = name.clone();
                 println!("{}", toml::to_string_pretty(&profile)?);
                 return Ok(());
             }
-            if let Some(detail) = crate::web::storage::builtin_profile_detail(&name) {
+            if let Some(detail) = crate::application::storage::builtin_profile_detail(&name) {
                 println!("# built-in profile: {}", detail.name);
                 println!("# source: {}", detail.source);
                 println!("# summary: {}", detail.summary);
@@ -195,10 +195,10 @@ pub(crate) async fn run_profile_command(
             overwrite,
         } => {
             let mut profile =
-                if let Some(profile) = crate::web::storage::builtin_profile_form(&source) {
+                if let Some(profile) = crate::application::storage::builtin_profile_form(&source) {
                     profile
                 } else {
-                    let builtin_names = crate::web::storage::builtin_profiles()
+                    let builtin_names = crate::application::storage::builtin_profiles()
                         .into_iter()
                         .map(|profile| profile.name)
                         .collect::<Vec<_>>()
@@ -306,18 +306,26 @@ pub(crate) async fn run_device_command(
                 &conn.device_profile,
                 &conn.username,
             )?;
-            let _client = DeviceClient::connect_with_retry(
+            let request = crate::manager_connection_request(
+                conn.username.clone(),
                 conn.host.clone(),
                 conn.port,
-                conn.username.clone(),
                 conn.auth.clone(),
                 conn.enable_password.clone(),
                 handler,
                 conn.output_encoding,
-                default_mode,
+            );
+            let context = crate::manager_execution_context_with_security(
+                None,
                 conn.ssh_security,
                 conn.connect_timeout_secs,
-                conn.retry_policy,
+            )
+            .with_retry_policy(conn.retry_policy);
+            let _client = DeviceClient::connect_with_context(
+                &conn.engine,
+                request,
+                context,
+                default_mode,
                 None,
             )
             .await?;

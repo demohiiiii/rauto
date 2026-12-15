@@ -77,8 +77,20 @@ jobs:
       - name: Check formatting
         run: npm run format:check
 
+      - name: Test SDK and headless builds without frontend assets
+        run: |
+          export RAUTO_HOME="$(mktemp -d)"
+          cargo test --locked --no-default-features
+          cargo test --locked --no-default-features --features server --test embedded
+          cargo test --locked --no-default-features --features cli,server --lib enabled_services_match_the_compiled_features
+          cargo check --locked --no-default-features --features cli --all-targets
+          cargo check --locked --no-default-features --features agent --all-targets
+
       - name: Build web assets
         run: npm run web:build
+
+      - name: Check web build without agent
+        run: cargo check --locked --no-default-features --features web --all-targets
 
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings

@@ -1,16 +1,19 @@
 use super::{
     ActionExecutionOutcome, CompensationExecutionResult, OrchestrationAction,
     OrchestrationEventHook, OrchestrationPlan, OrchestrationRuntimeEvent, OrchestrationTarget,
-    RecordLevelOpt, TxWorkflowAction, template_resolver,
+    RecordLevel, TxWorkflowAction, template_resolver,
+};
+use crate::application::runtime::{
+    normalize_recording_jsonl_for_web_level, persist_auto_recording_history_jsonl,
+    session_record_level,
 };
 use crate::config::command_blacklist;
 use crate::config::template_loader;
 use crate::{
     EffectiveConnection, manager_connection_request, manager_execution_context_with_security,
-    normalize_recording_jsonl_for_cli_level, persist_auto_recording_history_jsonl, to_record_level,
 };
 use anyhow::Result;
-use rneter::session::{MANAGER, RollbackPolicy, SessionOperation, TxBlock, TxStep, TxWorkflow};
+use rneter::session::{RollbackPolicy, TxBlock, TxStep, TxWorkflow};
 use std::path::Path;
 use std::time::Instant;
 
@@ -40,7 +43,7 @@ pub(super) async fn execute_action(
     _target: &OrchestrationTarget,
     conn: &EffectiveConnection,
     _plan_root: &Path,
-    record_level: RecordLevelOpt,
+    record_level: RecordLevel,
 ) -> Result<ActionExecutionOutcome> {
     match action {
         OrchestrationAction::TxWorkflow(action) => {
@@ -59,7 +62,7 @@ pub(super) async fn execute_compensation_action(
     _target: &OrchestrationTarget,
     conn: &EffectiveConnection,
     _plan_root: &Path,
-    record_level: RecordLevelOpt,
+    record_level: RecordLevel,
 ) -> Result<CompensationExecutionResult> {
     let started = Instant::now();
     let (rollback_block, source_operation) =
@@ -96,15 +99,17 @@ pub(super) async fn execute_compensation_action(
         handler,
         conn.output_encoding,
     );
-    let level = to_record_level(record_level);
+    let level = session_record_level(record_level);
     let recorder = crate::config::session_recording::redacting_recorder(
         level,
         &conn.auth,
         conn.enable_password.as_deref(),
     );
     let rollback_name = rollback_block.name.clone();
-    let _lease = crate::application::limits::ExecutionLease::acquire(&conn.host, conn.port).await;
-    let workflow_result = MANAGER
+    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
+    let workflow_result = conn
+        .engine
+        .manager
         .execute_tx_workflow_with_recorder_and_context(
             request,
             TxWorkflow {
@@ -123,7 +128,7 @@ pub(super) async fn execute_compensation_action(
     let tx_result = workflow_result.block_results.first().ok_or_else(|| {
         anyhow::anyhow!("single-block compensation workflow returned no block result")
     })?;
-    let jsonl = normalize_recording_jsonl_for_cli_level(&recorder.to_jsonl()?, record_level);
+    let jsonl = normalize_recording_jsonl_for_web_level(Some(record_level), &recorder.to_jsonl()?);
     persist_auto_recording_history_jsonl(
         &jsonl,
         conn,
@@ -131,7 +136,7 @@ pub(super) async fn execute_compensation_action(
         &rollback_name,
         None,
         record_level,
-    )?;
+    );
     let success = tx_result.committed;
     Ok(CompensationExecutionResult {
         scope: scope.to_string(),
@@ -162,12 +167,10 @@ fn build_compensation_block(
     let (operations, source_operation) = match action {
         OrchestrationAction::TxWorkflow(action) => {
             let workflow = template_resolver::load_workflow(action, conn)?;
-            let workflow_name = workflow.name.clone();
-            let mut operations = Vec::new();
-            for block in workflow.blocks.iter().rev() {
-                operations.extend(rollback_operations_for_block(block)?);
-            }
-            (operations, format!("tx_workflow: {}", workflow_name))
+            (
+                workflow.compensation_operations()?,
+                format!("tx_workflow: {}", workflow.name),
+            )
         }
     };
 
@@ -184,22 +187,13 @@ fn build_compensation_block(
     Ok((tx_block, source_operation))
 }
 
-fn rollback_operations_for_block(block: &TxBlock) -> Result<Vec<SessionOperation>> {
-    let executed_step_indices = (0..block.steps.len()).collect::<Vec<_>>();
-    Ok(block
-        .plan_rollback(&executed_step_indices, None)?
-        .into_iter()
-        .map(|planned| planned.operation)
-        .collect())
-}
-
 async fn execute_tx_workflow_action(
     plan: &OrchestrationPlan,
     stage_name: &str,
     job_name: &str,
     action: &TxWorkflowAction,
     conn: &EffectiveConnection,
-    record_level: RecordLevelOpt,
+    record_level: RecordLevel,
 ) -> Result<ActionExecutionOutcome> {
     let workflow = template_resolver::load_workflow(action, conn)?;
     let workflow_name = workflow.name.clone();
@@ -224,14 +218,16 @@ async fn execute_tx_workflow_action(
         handler,
         conn.output_encoding,
     );
-    let level = to_record_level(record_level);
+    let level = session_record_level(record_level);
     let recorder = crate::config::session_recording::redacting_recorder(
         level,
         &conn.auth,
         conn.enable_password.as_deref(),
     );
-    let _lease = crate::application::limits::ExecutionLease::acquire(&conn.host, conn.port).await;
-    let workflow_result = MANAGER
+    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
+    let workflow_result = conn
+        .engine
+        .manager
         .execute_tx_workflow_with_recorder_and_context(
             request,
             workflow,
@@ -243,7 +239,7 @@ async fn execute_tx_workflow_action(
             recorder.clone(),
         )
         .await?;
-    let jsonl = normalize_recording_jsonl_for_cli_level(&recorder.to_jsonl()?, record_level);
+    let jsonl = normalize_recording_jsonl_for_web_level(Some(record_level), &recorder.to_jsonl()?);
     persist_auto_recording_history_jsonl(
         &jsonl,
         conn,
@@ -251,7 +247,7 @@ async fn execute_tx_workflow_action(
         &operation_name,
         None,
         record_level,
-    )?;
+    );
     let recording_jsonl = Some(jsonl);
 
     Ok(ActionExecutionOutcome {
@@ -290,7 +286,9 @@ mod tests {
 
     fn sample_conn() -> EffectiveConnection {
         EffectiveConnection {
+            engine: crate::Engine::default(),
             connection_name: Some("edge-01".to_string()),
+            #[cfg(feature = "cli")]
             credential_id: None,
             host: "192.0.2.10".to_string(),
             username: "admin".to_string(),
@@ -305,6 +303,7 @@ mod tests {
             device_profile: "linux".to_string(),
             vars: json!({}),
             force_autodetect: false,
+            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         }
     }
@@ -350,7 +349,7 @@ mod tests {
             &sample_target(),
             &sample_conn(),
             Path::new("."),
-            RecordLevelOpt::KeyEventsOnly,
+            RecordLevel::KeyEventsOnly,
         )
         .await
         .expect("compensation action");
@@ -424,7 +423,7 @@ mod tests {
             fail_fast: true,
         };
 
-        let operations = rollback_operations_for_block(&block).expect("rollback plan");
+        let operations = block.compensation_operations().expect("rollback plan");
         assert_eq!(operations.len(), 2);
         let first = operations[0].summary().expect("summary");
         let second = operations[1].summary().expect("summary");

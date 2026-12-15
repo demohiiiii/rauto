@@ -13,12 +13,15 @@ use crate::infrastructure::db;
 use anyhow::{Result, bail};
 use sqlx::{Row, Sqlite, Transaction};
 
+#[cfg(any(feature = "server", test))]
 pub struct SinkRecord {
     pub config: Sink,
     pub registration_id: String,
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
+    #[cfg(test)]
     pub session_bytes: Option<Vec<u8>>,
+    #[cfg(feature = "server")]
     pub retry_at_ms: i64,
 }
 
@@ -30,14 +33,17 @@ pub struct PreparedDelivery {
     pub normalizer: normalization::Normalizer,
 }
 
+#[cfg(any(feature = "server", test))]
 pub struct Pending {
     pub delivery: Delivery,
     pub capture: Option<Capture>,
     pub bytes: Option<Vec<u8>>,
     pub digest: Option<String>,
+    #[cfg(feature = "server")]
     pub source_session_id: String,
 }
 
+#[cfg(any(feature = "server", test))]
 fn request_id() -> String {
     format!("rauto-{:032x}", rand::random::<u128>())
 }
@@ -45,6 +51,7 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn sink(id: &str) -> Result<SinkRecord> {
     let row = sqlx::query("SELECT * FROM netfact_sinks WHERE id = ?")
         .bind(id)
@@ -55,11 +62,23 @@ pub async fn sink(id: &str) -> Result<SinkRecord> {
         registration_id: row.get("registration_id"),
         session_id: row.get("session_id"),
         agent_id: row.get("agent_id"),
+        #[cfg(test)]
         session_bytes: row.get("session_bytes"),
+        #[cfg(feature = "server")]
         retry_at_ms: row.get("retry_at_ms"),
     })
 }
 
+#[cfg(feature = "server")]
+pub(crate) async fn has_enabled_sink() -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM netfact_sinks WHERE enabled=1)")
+            .fetch_one(db::pool())
+            .await?,
+    )
+}
+
+#[cfg(any(feature = "cli", test))]
 pub async fn list_sinks() -> Result<Vec<Sink>> {
     let rows = sqlx::query("SELECT config_json FROM netfact_sinks WHERE enabled=1 ORDER BY id ASC")
         .fetch_all(db::pool())
@@ -72,6 +91,7 @@ pub async fn list_sinks() -> Result<Vec<Sink>> {
 /// Disable persisted destinations when the service starts without a target.
 /// This prevents a previous process configuration from being interpreted as
 /// an implicit runtime destination.
+#[cfg(any(feature = "server", test))]
 pub async fn disable_all_sinks() -> Result<()> {
     sqlx::query("UPDATE netfact_sinks SET enabled=0")
         .execute(db::pool())
@@ -85,6 +105,7 @@ pub async fn disable_all_sinks() -> Result<()> {
 /// reports cannot accidentally be delivered to a different database. Changes
 /// to credentials create a fresh registration/session while preserving the
 /// durable outbox. Local queue-limit changes preserve the existing session.
+#[cfg(any(feature = "server", test))]
 pub async fn initialize_sink(config: &Sink) -> Result<()> {
     config.validate()?;
     let mut tx = db::pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -279,6 +300,7 @@ pub async fn prepare_capture(connection: &str, kind: &str) -> Result<Vec<Prepare
     super::netfact_rule_store::resolve(&mut tx, connection, kind).await
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn scheduled_delivery(
     run_id: &str,
     connection: &str,
@@ -423,6 +445,7 @@ pub async fn enqueue_capture_in_transaction(
     Ok(queued)
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn save_session(
     id: &str,
     registration_id: &str,
@@ -438,6 +461,7 @@ pub async fn save_session(
     Ok(())
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn reset_session(id: &str) -> Result<()> {
     // Preserve the pinned Agent identity and immutable reports across re-registration.
     sqlx::query("UPDATE netfact_sinks SET registration_id=?,session_id=NULL,session_bytes=NULL,retry_at_ms=0,reason='NEED_BASELINE' WHERE id=?")
@@ -445,6 +469,7 @@ pub async fn reset_session(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub async fn sink_error(id: &str, reason: &str, retry_ms: i64) -> Result<()> {
     sqlx::query("UPDATE netfact_sinks SET reason=?,retry_at_ms=? WHERE id=?")
         .bind(reason)
@@ -517,6 +542,7 @@ fn display_delivery(row: &sqlx::sqlite::SqliteRow) -> Result<Delivery> {
     }
 }
 
+#[cfg(any(feature = "server", test))]
 fn decode_pending(row: &sqlx::sqlite::SqliteRow) -> Result<Pending> {
     let delivery = delivery(row)?;
     let capture = if delivery.state == DeliveryState::Captured {
@@ -531,10 +557,12 @@ fn decode_pending(row: &sqlx::sqlite::SqliteRow) -> Result<Pending> {
         capture,
         bytes: row.try_get("report_bytes")?,
         digest: row.try_get("report_digest")?,
+        #[cfg(feature = "server")]
         source_session_id: row.try_get("source_session_id")?,
     })
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn pending(sink_id: &str) -> Result<Vec<Pending>> {
     // Select metadata first so a backlog of large reports is never loaded in full.
     let candidates: Vec<(i64, i64)> = sqlx::query_as("SELECT id,coalesce(length(CAST(capture_json AS BLOB)),0)+coalesce(length(report_bytes),0) FROM netfact_outbox WHERE sink_id=? AND status IN ('captured','ready','accepted') AND retry_at_ms<=? ORDER BY id LIMIT 32")
@@ -574,6 +602,7 @@ pub async fn pending(sink_id: &str) -> Result<Vec<Pending>> {
     Ok(rows)
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn freeze_report(
     id: i64,
     session_id: &str,
@@ -617,12 +646,14 @@ pub async fn freeze_report(
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub async fn attempted(id: i64) -> Result<()> {
     sqlx::query("UPDATE netfact_outbox SET attempts=attempts+1,updated_at_ms=? WHERE id=? AND status='ready'")
         .bind(now()).bind(id).execute(db::pool()).await?;
     Ok(())
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn accepted(id: i64, receipt_id: &str) -> Result<()> {
     let mut tx = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE netfact_sinks SET last_ack_at_ms=?,reason=NULL WHERE id=(SELECT sink_id FROM netfact_outbox WHERE id=?)")
@@ -633,6 +664,7 @@ pub async fn accepted(id: i64, receipt_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub async fn poll_later(id: i64) -> Result<()> {
     sqlx::query("UPDATE netfact_outbox SET retry_at_ms=?,reason=NULL WHERE id=?")
         .bind(now() + 1000)
@@ -642,6 +674,7 @@ pub async fn poll_later(id: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub async fn defer_receipt(id: i64, reason: &'static str) -> Result<()> {
     let timestamp = now();
     sqlx::query("UPDATE netfact_outbox SET reason=?, updated_at_ms=?, retry_at_ms=? +
@@ -684,6 +717,7 @@ pub(crate) async fn recover_delivery(
     Ok(Some(delivery))
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn finish(
     id: i64,
     state: DeliveryState,

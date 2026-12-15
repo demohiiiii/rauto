@@ -1,3 +1,4 @@
+use crate::application::storage;
 use crate::config::content_store;
 use crate::template::renderer::Renderer;
 use crate::web::error::ApiError;
@@ -6,7 +7,6 @@ use crate::web::models::{
     TxWorkflowTemplatePreviewResponse, UpdateTemplateRequest,
 };
 use crate::web::state::AppState;
-use crate::web::storage;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::{Value, json};

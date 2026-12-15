@@ -5,8 +5,11 @@ use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::SshSecurityProfile;
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(any(test, feature = "server"))]
+use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
+#[cfg(any(test, feature = "server"))]
 const IMPLICIT_RUNTIME_VAR_NAMES: &[&str] = &[
     "connection_name",
     "default_mode",
@@ -254,10 +257,12 @@ pub fn resolve_interactive_runtime_vars(
     Ok(Value::Object(resolver.runtime_vars))
 }
 
+#[cfg(any(test, feature = "server"))]
 pub fn interactive_runtime_var_names(template: &InteractiveTemplate) -> Vec<String> {
     runtime_var_names_from_references(collect_template_inline_references(template))
 }
 
+#[cfg(any(test, feature = "server"))]
 pub fn inline_runtime_var_names(text: &str) -> Result<Vec<String>> {
     let references =
         crate::domain::template::renderer::Renderer::new().undeclared_variables(text)?;
@@ -276,6 +281,7 @@ pub fn inline_runtime_var_names(text: &str) -> Result<Vec<String>> {
     Ok(names.into_iter().collect())
 }
 
+#[cfg(any(test, feature = "server"))]
 fn runtime_var_names_from_references(references: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut names = references
         .into_iter()
@@ -352,9 +358,6 @@ mod tests {
     use crate::config::interactive_template::parse_interactive_template_str;
     use crate::db;
     use serde_json::json;
-    use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn derives_runtime_names_from_inline_command_content() {
@@ -394,50 +397,6 @@ mod tests {
             .unwrap(),
             vec!["description", "peer", "username", "vlans"]
         );
-    }
-
-    static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> anyhow::Result<Self> {
-            let guard = TEST_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("test env lock poisoned");
-            let root = std::env::temp_dir().join(format!(
-                "rauto-interactive-vars-test-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-                _guard: guard,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
     }
 
     fn sample_connection(
@@ -563,7 +522,7 @@ command = "show clock"
 
     #[test]
     fn resolves_connection_alias_then_named_connection_param_lookup() {
-        let _env_guard = TestEnvGuard::new().expect("env");
+        let _env_guard = db::isolated_test_db();
         db::init_sync().expect("db init");
         let credential_id = sample_credential().expect("credential");
         save_connection(
@@ -600,7 +559,7 @@ command = "show clock"
 
     #[test]
     fn resolves_inline_reference_from_connection_alias_only_peer_input() {
-        let _env_guard = TestEnvGuard::new().expect("env");
+        let _env_guard = db::isolated_test_db();
         db::init_sync().expect("db init");
         let credential_id = sample_credential().expect("credential");
         save_connection(

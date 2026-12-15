@@ -16,9 +16,7 @@ pub fn spawn_scheduler(state: Arc<AppState>) -> JoinHandle<()> {
 
 async fn run_scheduler(state: Arc<AppState>) {
     let owner = format!("scheduler-{:016x}", rand::random::<u64>());
-    let semaphore = Arc::new(Semaphore::new(
-        crate::application::limits::DEFAULT_EXECUTION_CONCURRENCY,
-    ));
+    let semaphore = Arc::new(Semaphore::new(crate::DEFAULT_EXECUTION_CONCURRENCY));
     let mut executions = JoinSet::new();
     let mut shutdown = state.subscribe_shutdown();
     info!(owner = %owner, "cron scheduler started");

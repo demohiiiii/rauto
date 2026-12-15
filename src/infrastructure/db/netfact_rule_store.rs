@@ -188,6 +188,7 @@ pub async fn disable(sink_id: &str, id: &str) -> Result<bool> {
 }
 
 /// Resolve current effective members. Explicit overrides and conflicting rules never execute.
+#[cfg(any(feature = "server", test))]
 pub async fn scheduled_connections(
     sink_id: &str,
     rule_id: &str,

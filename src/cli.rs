@@ -1,3 +1,5 @@
+mod entry;
+pub use entry::{run_cli, run_cli_from};
 mod args;
 mod commands;
 mod option_scope;

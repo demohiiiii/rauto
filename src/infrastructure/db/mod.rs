@@ -49,9 +49,37 @@ pub struct TestDbPathGuard {
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 pub fn set_test_db_path_for_current_thread(path: PathBuf) {
     TEST_DB_PATH_OVERRIDE.with(|value| *value.borrow_mut() = Some(path));
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_test_db() -> impl Drop {
+    struct IsolatedDb {
+        root: PathBuf,
+        _guard: TestDbPathGuard,
+    }
+
+    impl Drop for IsolatedDb {
+        fn drop(&mut self) {
+            let _ = run_sync(async {
+                close_test_db(&self.root.join("rauto.db")).await;
+                Ok(())
+            });
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "rauto-test-{}",
+        crate::infrastructure::runtime::new_id()
+    ));
+    std::fs::create_dir(&root).expect("create isolated database directory");
+    IsolatedDb {
+        _guard: override_test_db_path(root.join("rauto.db")),
+        root,
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +183,7 @@ pub fn db_path() -> std::path::PathBuf {
     TEST_DB_PATH_OVERRIDE.with(|value| value.borrow().clone().unwrap_or_else(default_db_path))
 }
 
+#[cfg(any(feature = "cli", test))]
 pub fn init_sync() -> Result<()> {
     #[cfg(test)]
     TEST_DB_PATH_OVERRIDE.with(|value| {

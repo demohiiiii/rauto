@@ -1,6 +1,10 @@
+#[cfg(feature = "agent")]
+use super::args::AgentArgs;
+#[cfg(feature = "server")]
+use super::args::WebArgs;
 use super::args::{
-    AgentArgs, ExecArgs, GlobalOpts, InteractiveArgs, OrchestrateArgs, RecordLevelOpt, ShowArgs,
-    TxWorkflowArgs, UploadArgs, WebArgs,
+    ExecArgs, GlobalOpts, InteractiveArgs, OrchestrateArgs, RecordLevelOpt, ShowArgs,
+    TxWorkflowArgs, UploadArgs,
 };
 use crate::config::device_credential_store::DeviceAuthType;
 use clap::{
@@ -127,12 +131,15 @@ pub enum Commands {
     Timer(TimerCommands),
 
     /// Start web service with visual UI
+    #[cfg(feature = "web")]
     Web(WebArgs),
 
     /// Run the local execution service (use a service manager to keep it in the background)
+    #[cfg(feature = "server")]
     Serve(WebArgs),
 
     /// Start an Agent that receives tasks over an outbound gRPC channel
+    #[cfg(feature = "agent")]
     Agent(AgentArgs),
 
     /// Inspect, manage, and replay session records; defaults to the most recent record
@@ -144,6 +151,20 @@ pub enum Commands {
 
     /// Generate static shell completions for commands and options
     Completion(super::completion::CompletionArgs),
+}
+
+impl Commands {
+    pub fn is_service(&self) -> bool {
+        match self {
+            #[cfg(feature = "web")]
+            Self::Web(_) => true,
+            #[cfg(feature = "server")]
+            Self::Serve(_) => true,
+            #[cfg(feature = "agent")]
+            Self::Agent(_) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -1402,6 +1423,21 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn enabled_services_match_the_compiled_features() {
+        for (name, enabled) in [
+            ("serve", cfg!(feature = "server")),
+            ("web", cfg!(feature = "web")),
+            ("agent", cfg!(feature = "agent")),
+        ] {
+            let parsed = Cli::try_parse_from(["rauto", name]);
+            assert_eq!(parsed.is_ok(), enabled, "{name}");
+            if let Ok(cli) = parsed {
+                assert!(cli.command.is_service());
+            }
+        }
+    }
+
+    #[test]
     fn show_owns_object_management_and_preserves_query_options() {
         for args in [
             vec!["rauto", "show", "object", "list"],
@@ -2384,6 +2420,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "web", feature = "agent"))]
     fn service_netfact_destination_is_parsed_as_startup_configuration() {
         for service in ["web", "serve", "agent"] {
             for password_mode in [false, true] {
@@ -2466,6 +2503,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "server")]
     fn netfact_startup_rejects_partial_and_conflicting_authentication() {
         for credentials in [
             vec!["--netfact-username", "agent"],
@@ -2517,6 +2555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "server")]
     fn netfact_startup_allows_plaintext_for_a_remote_endpoint_without_extra_options() {
         let cli = Cli::try_parse_from([
             "rauto",
@@ -2538,6 +2577,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "web", feature = "agent"))]
     fn netfact_space_creation_requires_explicit_startup_opt_in() {
         for service in ["web", "serve", "agent"] {
             let cli = Cli::try_parse_from([

@@ -1,3 +1,4 @@
+use crate::application::options::ConnectionDefaults;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::SshSecurityProfile;
 use clap::{Args, ValueEnum};
@@ -317,6 +318,7 @@ pub struct OrchestrateArgs {
     pub record_level: RecordLevelOpt,
 }
 
+#[cfg(feature = "server")]
 #[derive(Args, Debug)]
 pub struct WebArgs {
     /// Bind address for web server
@@ -335,6 +337,7 @@ pub struct WebArgs {
 ///
 /// A complete set of options enables delivery. Supplying only part of the
 /// configuration is rejected before the server binds its listener.
+#[cfg(feature = "server")]
 #[derive(Args, Debug, Clone, Default)]
 pub struct NetfactArgs {
     /// Delivery service gRPC endpoint (for example https://collector.example:50051)
@@ -396,6 +399,7 @@ pub struct NetfactArgs {
     pub netfact_max_pending_bytes: Option<u64>,
 }
 
+#[cfg(feature = "server")]
 impl NetfactArgs {
     pub fn build_sink(&self) -> anyhow::Result<Option<crate::domain::netfact::Sink>> {
         let configured = self.netfact_endpoint.is_some()
@@ -472,6 +476,7 @@ impl NetfactArgs {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Args, Debug)]
 pub struct AgentArgs {
     /// Bind address for agent web server
@@ -541,7 +546,7 @@ pub struct GlobalOpts {
         long,
         global = true,
         env = "RAUTO_SESSION_RETRIES",
-        default_value_t = GlobalOpts::default().session_retries
+        default_value_t = ConnectionDefaults::default().session_retries
     )]
     pub session_retries: usize,
 
@@ -551,7 +556,7 @@ pub struct GlobalOpts {
         long,
         global = true,
         env = "RAUTO_RETRY_INITIAL_BACKOFF_MS",
-        default_value_t = GlobalOpts::default().retry_initial_backoff_ms
+        default_value_t = ConnectionDefaults::default().retry_initial_backoff_ms
     )]
     pub retry_initial_backoff_ms: u64,
 
@@ -561,7 +566,7 @@ pub struct GlobalOpts {
         long,
         global = true,
         env = "RAUTO_RETRY_MAX_BACKOFF_MS",
-        default_value_t = GlobalOpts::default().retry_max_backoff_ms
+        default_value_t = ConnectionDefaults::default().retry_max_backoff_ms
     )]
     pub retry_max_backoff_ms: u64,
 
@@ -571,7 +576,7 @@ pub struct GlobalOpts {
         long,
         global = true,
         env = "RAUTO_RETRY_AUTHENTICATION_ERRORS",
-        default_value_t = GlobalOpts::default().retry_authentication_errors
+        default_value_t = ConnectionDefaults::default().retry_authentication_errors
     )]
     pub retry_authentication_errors: bool,
 
@@ -594,22 +599,23 @@ pub struct GlobalOpts {
     pub save_connection: Option<String>,
 }
 
-impl Default for GlobalOpts {
-    fn default() -> Self {
+impl From<GlobalOpts> for ConnectionDefaults {
+    fn from(options: GlobalOpts) -> Self {
         Self {
-            host: None,
-            port: None,
-            ssh_security: None,
-            linux_shell_flavor: None,
-            device_profile: None,
-            force_autodetect: false,
-            session_retries: 0,
-            retry_initial_backoff_ms: 200,
-            retry_max_backoff_ms: 2000,
-            retry_authentication_errors: false,
-            connection: None,
-            credential: None,
-            save_connection: None,
+            engine: crate::Engine::default(),
+            host: options.host,
+            port: options.port,
+            ssh_security: options.ssh_security,
+            linux_shell_flavor: options.linux_shell_flavor,
+            device_profile: options.device_profile,
+            force_autodetect: options.force_autodetect,
+            session_retries: options.session_retries,
+            retry_initial_backoff_ms: options.retry_initial_backoff_ms,
+            retry_max_backoff_ms: options.retry_max_backoff_ms,
+            retry_authentication_errors: options.retry_authentication_errors,
+            connection: options.connection,
+            credential: options.credential,
+            save_connection: options.save_connection,
         }
     }
 }

@@ -22,7 +22,7 @@ pub fn is_autodetect_profile_name(name: &str) -> bool {
 pub use crate::domain::device::canonical_builtin_profile_name;
 
 pub fn load_device_profile(name: &str) -> Result<DeviceHandler> {
-    load_device_profile_form(name)?.to_device_handler()
+    Ok(load_device_profile_form(name)?.to_device_handler()?)
 }
 
 pub fn load_device_profile_for_connection(
@@ -33,7 +33,7 @@ pub fn load_device_profile_for_connection(
     if let Some(flavor) = linux_shell_flavor {
         profile.apply_shell_flavor_override(flavor.to_device_shell_flavor());
     }
-    profile.to_device_handler()
+    Ok(profile.to_device_handler()?)
 }
 
 pub fn load_device_profile_form(name: &str) -> Result<DeviceProfile> {
@@ -56,6 +56,7 @@ pub fn load_device_profile_form(name: &str) -> Result<DeviceProfile> {
     ))
 }
 
+#[cfg(feature = "server")]
 pub fn list_profile_modes(name: &str) -> Result<Vec<String>> {
     if is_autodetect_profile_name(name) {
         return list_profile_modes(AUTODETECT_MODE_FALLBACK_PROFILE);
@@ -92,59 +93,12 @@ pub fn resolve_profile_mode_for_connection(
     resolve_profile_mode(name, requested_mode)
 }
 
-fn canonicalize_profile_mode<'a>(
-    available_modes: &'a [String],
-    requested_mode: &str,
-) -> Option<&'a str> {
-    available_modes
-        .iter()
-        .find(|mode| mode.eq_ignore_ascii_case(requested_mode))
-        .map(String::as_str)
-}
-
-fn split_profile_mode_candidates(requested_mode: &str) -> impl Iterator<Item = &str> {
-    requested_mode
-        .split([',', '|'])
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-}
-
 pub fn resolve_profile_mode(name: &str, requested_mode: Option<&str>) -> Result<String> {
     if is_autodetect_profile_name(name) {
         return resolve_profile_mode(AUTODETECT_MODE_FALLBACK_PROFILE, requested_mode);
     }
 
-    let profile = load_device_profile_form(name)?;
-    let available_modes = profile.available_modes();
-    let default_mode = profile.default_mode();
-
-    let Some(requested_mode) = requested_mode
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-    else {
-        return Ok(default_mode);
-    };
-
-    let mut canonical_modes = Vec::new();
-    let mut invalid_modes = Vec::new();
-    for mode in split_profile_mode_candidates(requested_mode) {
-        match canonicalize_profile_mode(&available_modes, mode) {
-            Some(canonical_mode) => canonical_modes.push(canonical_mode.to_string()),
-            None => invalid_modes.push(mode.to_string()),
-        }
-    }
-
-    if !canonical_modes.is_empty() && invalid_modes.is_empty() {
-        return Ok(canonical_modes.join(","));
-    }
-
-    Err(anyhow!(
-        "invalid mode '{}' for profile '{}'; default_mode='{}'; available_modes=[{}]",
-        requested_mode,
-        name,
-        default_mode,
-        available_modes.join(", ")
-    ))
+    Ok(load_device_profile_form(name)?.resolve_mode(name, requested_mode)?)
 }
 
 pub fn list_available_profiles() -> Result<Vec<String>> {
@@ -205,39 +159,33 @@ pub fn autodetect_template_definitions() -> Result<Vec<DetectTemplateDefinition>
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize_profile_mode, default_profile_mode_for_connection, resolve_profile_mode,
-        resolve_profile_mode_for_connection, split_profile_mode_candidates,
+        default_profile_mode_for_connection, resolve_profile_mode,
+        resolve_profile_mode_for_connection,
     };
 
     #[test]
     fn canonicalizes_mode_case_insensitively() {
-        let modes = vec![
-            "Enable".to_string(),
-            "Config".to_string(),
-            "Shell".to_string(),
-        ];
-
-        assert_eq!(canonicalize_profile_mode(&modes, "enable"), Some("Enable"));
-        assert_eq!(canonicalize_profile_mode(&modes, "CONFIG"), Some("Config"));
-        assert_eq!(canonicalize_profile_mode(&modes, "sHeLl"), Some("Shell"));
+        assert_eq!(
+            resolve_profile_mode("IOS", Some("enable")).expect("mode"),
+            "Enable"
+        );
     }
 
     #[test]
-    fn returns_none_for_unknown_mode() {
-        let modes = vec!["Enable".to_string(), "Config".to_string()];
-
-        assert_eq!(canonicalize_profile_mode(&modes, "user"), None);
+    fn unknown_mode_retains_requested_profile_alias_in_error() {
+        let error = resolve_profile_mode("vrp", Some("missing")).expect_err("unknown mode");
+        assert!(error.to_string().contains("profile 'vrp'"));
     }
 
     #[test]
     fn splits_multi_mode_candidates_on_comma_or_pipe() {
         assert_eq!(
-            split_profile_mode_candidates(" Root, User | Config ").collect::<Vec<_>>(),
-            vec!["Root", "User", "Config"]
+            resolve_profile_mode("linux", Some(" Root, User | Root ")).expect("modes"),
+            "Root,User,Root"
         );
         assert_eq!(
-            split_profile_mode_candidates(",,Enable||").collect::<Vec<_>>(),
-            vec!["Enable"]
+            resolve_profile_mode("ios", Some(",,Enable||")).expect("mode"),
+            "Enable"
         );
     }
 

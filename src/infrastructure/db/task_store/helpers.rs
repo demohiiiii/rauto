@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::Value;
 
+#[cfg(feature = "server")]
 pub(super) fn row_to_task_run_record(row: sqlx::sqlite::SqliteRow) -> TaskRunRecord {
     TaskRunRecord {
         task_id: row.get("task_id"),
@@ -27,6 +28,7 @@ pub(super) fn row_to_task_run_record(row: sqlx::sqlite::SqliteRow) -> TaskRunRec
     }
 }
 
+#[cfg(feature = "server")]
 pub(super) fn row_to_task_event_record(row: sqlx::sqlite::SqliteRow) -> TaskEventRecord {
     TaskEventRecord {
         seq: row.get::<i64, _>("seq") as u64,
@@ -44,6 +46,7 @@ pub(super) fn row_to_task_event_record(row: sqlx::sqlite::SqliteRow) -> TaskEven
     }
 }
 
+#[cfg(feature = "server")]
 pub(super) fn row_to_task_artifact_record(row: sqlx::sqlite::SqliteRow) -> TaskArtifactRecord {
     TaskArtifactRecord {
         id: row.get::<i64, _>("id") as u64,
@@ -60,6 +63,7 @@ pub(super) fn row_to_task_artifact_record(row: sqlx::sqlite::SqliteRow) -> TaskA
     }
 }
 
+#[cfg(feature = "server")]
 fn parse_optional_json(raw: Option<String>) -> Option<Value> {
     raw.and_then(|value| {
         let trimmed = value.trim();

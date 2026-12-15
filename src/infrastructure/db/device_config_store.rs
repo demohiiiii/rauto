@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::Row;
 
+#[cfg(test)]
 pub async fn save_snapshot(
     input: NewDeviceConfigSnapshot<'_>,
 ) -> Result<DeviceConfigSnapshotSummary> {
@@ -271,6 +272,7 @@ pub async fn delete_snapshot(id: &str) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(feature = "server")]
 pub async fn list_connection_names() -> Result<Vec<String>> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT connection_name FROM device_config_snapshots ORDER BY connection_name COLLATE NOCASE ASC",
@@ -308,6 +310,7 @@ pub async fn list_history_devices() -> Result<Vec<DeviceConfigHistoryDevice>> {
         .collect())
 }
 
+#[cfg(feature = "server")]
 pub async fn list_kinds() -> Result<Vec<String>> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT kind FROM device_config_snapshots ORDER BY kind COLLATE NOCASE ASC",

@@ -1,6 +1,7 @@
+#[cfg(feature = "agent")]
 use crate::agent::registration::AgentRegistrar;
 use crate::application::error::ApiError;
-use crate::cli::GlobalOpts;
+use crate::application::options::ConnectionDefaults;
 use crate::config::connection_resolver::ResolvedConnection as SavedResolvedConnection;
 use crate::config::connection_store;
 use crate::config::linux_shell::LinuxShellFlavor;
@@ -11,51 +12,94 @@ use crate::interfaces::api::models::{ConnectionRequest, SessionRetryOptions};
 use rneter::session::{DetectRequest, SshAuthMethod};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, watch};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+#[cfg(feature = "agent")]
+use std::time::Instant;
+#[cfg(feature = "server")]
+use tokio::sync::Notify;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub defaults: GlobalOpts,
+    pub defaults: ConnectionDefaults,
     pub(crate) connection_overrides: Option<ConnectionRequest>,
+    #[cfg(feature = "agent")]
     pub api_token: Option<String>,
+    #[cfg(feature = "agent")]
     registrar: Option<Arc<AgentRegistrar>>,
     runtime: Arc<RuntimeState>,
 }
 
+struct DiscoveryTask {
+    cancel: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
 struct RuntimeState {
+    #[cfg(feature = "agent")]
     started_at: Instant,
     netfact: OnceLock<Option<crate::domain::netfact::Sink>>,
     running_tasks: AtomicU32,
-    discovery_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    discovery_tasks: Mutex<HashMap<String, DiscoveryTask>>,
+    #[cfg(feature = "server")]
     schedule_changed: Notify,
     shutdown_tx: watch::Sender<bool>,
 }
 
+pub fn default_agent_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "rauto-agent".to_string())
+}
+
+pub fn current_agent_name(state: &AppState) -> String {
+    state.agent_name().unwrap_or_else(default_agent_name)
+}
+
 impl AppState {
-    pub fn new(
-        defaults: GlobalOpts,
-        registrar: Option<Arc<AgentRegistrar>>,
+    pub fn new(defaults: ConnectionDefaults) -> Arc<Self> {
+        Arc::new(Self::local(defaults))
+    }
+
+    #[cfg(feature = "agent")]
+    pub fn managed(
+        defaults: ConnectionDefaults,
+        registrar: Arc<AgentRegistrar>,
         api_token: Option<String>,
     ) -> Arc<Self> {
-        let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
+            registrar: Some(registrar),
+            api_token,
+            ..Self::local(defaults)
+        })
+    }
+
+    fn local(defaults: ConnectionDefaults) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
             defaults,
             connection_overrides: None,
-            registrar,
-            api_token,
+            #[cfg(feature = "agent")]
+            registrar: None,
+            #[cfg(feature = "agent")]
+            api_token: None,
             runtime: Arc::new(RuntimeState {
+                #[cfg(feature = "agent")]
                 started_at: Instant::now(),
                 netfact: OnceLock::new(),
                 running_tasks: AtomicU32::new(0),
-                discovery_cancellations: Mutex::new(HashMap::new()),
+                discovery_tasks: Mutex::new(HashMap::new()),
+                #[cfg(feature = "server")]
                 schedule_changed: Notify::new(),
                 shutdown_tx,
             }),
-        })
+        }
     }
 
     pub(crate) fn bind_netfact(
@@ -77,15 +121,24 @@ impl AppState {
     }
 
     pub fn agent_name(&self) -> Option<String> {
-        self.registrar
-            .as_ref()
-            .map(|registrar| registrar.agent_name().to_owned())
+        #[cfg(not(feature = "agent"))]
+        {
+            None
+        }
+        #[cfg(feature = "agent")]
+        {
+            self.registrar
+                .as_ref()
+                .map(|registrar| registrar.agent_name().to_owned())
+        }
     }
 
+    #[cfg(feature = "agent")]
     pub fn uptime_seconds(&self) -> u64 {
         self.runtime.started_at.elapsed().as_secs()
     }
 
+    #[cfg(feature = "agent")]
     pub fn running_task_count(&self) -> u32 {
         self.runtime.running_tasks.load(Ordering::Relaxed)
     }
@@ -98,14 +151,39 @@ impl AppState {
         self.runtime.running_tasks.fetch_sub(1, Ordering::Relaxed);
     }
 
-    pub fn is_managed(&self) -> bool {
-        self.registrar.is_some()
+    pub async fn inventory_changed(&self, _operation: &str) {
+        #[cfg(feature = "agent")]
+        if let Some(registrar) = self.registrar()
+            && let Err(error) = registrar.trigger_device_inventory_sync_if_changed(5).await
+        {
+            tracing::warn!(
+                "failed to schedule device inventory sync after {}: {}",
+                _operation,
+                error
+            );
+        }
     }
 
+    pub fn is_managed(&self) -> bool {
+        #[cfg(feature = "agent")]
+        {
+            self.registrar.is_some()
+        }
+        #[cfg(not(feature = "agent"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(any(test, feature = "server"))]
     pub fn begin_shutdown(&self) {
         self.runtime.shutdown_tx.send_replace(true);
+        for task in self.discovery_tasks().values() {
+            task.cancel.send_replace(true);
+        }
     }
 
+    #[cfg(feature = "server")]
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.runtime.shutdown_tx.subscribe()
     }
@@ -140,33 +218,34 @@ impl AppState {
         merge_connection_options(&self.defaults, Some(incoming))
     }
 
+    #[cfg(feature = "server")]
     pub fn notify_schedule_changed(&self) {
         self.runtime.schedule_changed.notify_one();
     }
 
+    #[cfg(feature = "server")]
     pub async fn wait_for_schedule_change(&self) {
         self.runtime.schedule_changed.notified().await;
     }
 
-    pub async fn run_until_shutdown<T, F>(&self, future: F) -> Result<T, ApiError>
+    pub fn run_until_shutdown<T, F>(&self, future: F) -> impl Future<Output = Result<T, ApiError>>
     where
         F: Future<Output = Result<T, ApiError>>,
     {
         let mut shutdown_rx = self.runtime.shutdown_tx.subscribe();
-        tokio::select! {
-            biased;
-            _ = async {
-                if *self.runtime.shutdown_tx.borrow() {
-                    return;
-                }
-                let _ = shutdown_rx.changed().await;
-            } => Err(ApiError::service_unavailable(
-                "server is shutting down; cancelled in-flight request",
-            )),
-            result = future => result,
+        let future = Box::pin(future);
+        async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Err(ApiError::service_unavailable(
+                    "server is shutting down; cancelled in-flight request",
+                )),
+                result = future => result,
+            }
         }
     }
 
+    #[cfg(feature = "agent")]
     pub fn registrar(&self) -> Option<Arc<AgentRegistrar>> {
         self.registrar.clone()
     }
@@ -181,31 +260,45 @@ impl AppState {
         })
     }
 
-    pub async fn register_discovery_run(&self, run_id: &str) -> watch::Receiver<bool> {
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+    fn discovery_tasks(&self) -> std::sync::MutexGuard<'_, HashMap<String, DiscoveryTask>> {
         self.runtime
-            .discovery_cancellations
+            .discovery_tasks
             .lock()
-            .await
-            .insert(run_id.to_string(), cancel_tx);
-        cancel_rx
+            .expect("discovery task registry poisoned")
     }
 
-    pub async fn cancel_discovery_run(&self, run_id: &str) -> bool {
-        self.runtime
-            .discovery_cancellations
-            .lock()
-            .await
+    pub(crate) fn spawn_discovery_run<Task>(
+        &self,
+        run_id: String,
+        start: impl FnOnce(watch::Receiver<bool>) -> Task,
+    ) where
+        Task: Future<Output = ()> + Send + 'static,
+    {
+        let (cancel, receiver) = watch::channel(false);
+        let future = start(receiver);
+        let mut tasks = self.discovery_tasks();
+        tasks.retain(|_, task| !task.handle.is_finished());
+        if *self.runtime.shutdown_tx.borrow() {
+            cancel.send_replace(true);
+        }
+        let handle = tokio::spawn(future);
+        tasks.insert(run_id, DiscoveryTask { cancel, handle });
+    }
+
+    pub fn cancel_discovery_run(&self, run_id: &str) -> bool {
+        self.discovery_tasks()
             .get(run_id)
-            .is_some_and(|cancel_tx| cancel_tx.send(true).is_ok())
+            .is_some_and(|task| task.cancel.send(true).is_ok())
     }
 
-    pub async fn unregister_discovery_run(&self, run_id: &str) {
-        self.runtime
-            .discovery_cancellations
-            .lock()
-            .await
-            .remove(run_id);
+    #[cfg(feature = "server")]
+    pub(crate) async fn finish_discovery_runs(&self) {
+        let tasks = std::mem::take(&mut *self.discovery_tasks());
+        for (_, task) in tasks {
+            if let Err(error) = task.handle.await {
+                tracing::warn!("discovery task failed to join: {error}");
+            }
+        }
     }
 }
 
@@ -222,6 +315,7 @@ impl Drop for RunningTaskGuard {
 }
 
 pub struct ResolvedConnection {
+    pub(crate) engine: crate::Engine,
     pub credential_id: Option<String>,
     pub keep_alive: Option<crate::domain::connection::ConnectionKeepAlive>,
     pub connection_name: Option<String>,
@@ -307,23 +401,21 @@ fn resolve_session_retry_policy(
         .max_backoff_ms
         .map(Duration::from_millis)
         .unwrap_or(current.max_backoff);
-    if max_retries > 0 && initial_backoff > max_backoff {
-        return Err(ApiError::bad_request(
-            "retry.initial_backoff_ms must not exceed retry.max_backoff_ms when retries are enabled",
-        ));
-    }
-
-    Ok(rneter::session::RetryPolicy::new(max_retries)
+    let policy = rneter::session::RetryPolicy::new(max_retries)
         .with_backoff(initial_backoff, max_backoff)
         .with_authentication_retries(
             options
                 .retry_authentication_errors
                 .unwrap_or(current.retry_authentication_errors),
-        ))
+        );
+    policy.validate().map_err(|_| ApiError::bad_request(
+        "retry.initial_backoff_ms must not exceed retry.max_backoff_ms when retries are enabled",
+    ))?;
+    Ok(policy)
 }
 
 pub fn merge_connection_options(
-    defaults: &GlobalOpts,
+    defaults: &ConnectionDefaults,
     incoming: Option<ConnectionRequest>,
 ) -> Result<ResolvedConnection, ApiError> {
     let incoming = incoming.unwrap_or(ConnectionRequest {
@@ -382,6 +474,7 @@ pub async fn resolve_autodetect_connection_with_mode(
         .with_connection_mode(connection_mode);
     (conn.device_profile, conn.linux_shell_flavor) =
         crate::application::autodetect::resolve_connection_profile(
+            &conn.engine,
             request,
             conn.enable_password.clone(),
             context,
@@ -395,7 +488,7 @@ pub async fn resolve_autodetect_connection_with_mode(
 }
 
 fn merge_connection_sources(
-    defaults: &GlobalOpts,
+    defaults: &ConnectionDefaults,
     incoming: ConnectionRequest,
     saved: Option<SavedResolvedConnection>,
     connection_name: Option<String>,
@@ -491,6 +584,7 @@ fn merge_connection_sources(
         .or_else(|| defaults.device_profile.clone())
         .unwrap_or_else(|| DEFAULT_DEVICE_PROFILE.to_string());
     Ok(ResolvedConnection {
+        engine: defaults.engine.clone(),
         credential_id,
         keep_alive: incoming.keep_alive,
         connection_name,
@@ -524,13 +618,13 @@ mod tests {
     use super::SavedResolvedConnection;
     use super::merge_connection_sources;
     use crate::application::error::ApiError;
-    use crate::cli::GlobalOpts;
+    use crate::application::error::ErrorKind;
+    use crate::application::options::ConnectionDefaults;
     use crate::config::connection_store::SavedConnection;
     use crate::config::ssh_security::SshSecurityProfile;
     use crate::domain::device::DeviceEncoding;
     use crate::interfaces::api::models::ConnectionRequest;
     use crate::interfaces::api::models::SessionRetryOptions;
-    use axum::http::StatusCode;
     use rneter::session::RetryPolicy;
     use rneter::templates::{
         DetectFactKind, DetectFactSource, TemplateDetectFact, TemplateDetectReport,
@@ -604,11 +698,12 @@ mod tests {
 
         let error = super::resolve_session_retry_policy(RetryPolicy::default(), Some(&options))
             .expect_err("invalid retry backoff must fail");
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
     }
 
-    fn defaults() -> GlobalOpts {
-        GlobalOpts {
+    fn defaults() -> ConnectionDefaults {
+        ConnectionDefaults {
+            engine: crate::Engine::default(),
             credential: None,
             host: Some("default-host".to_string()),
             port: Some(22),
@@ -706,27 +801,41 @@ mod tests {
         assert_eq!(resolved.enable_password, Some(String::new()));
     }
 
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn shutdown_waits_for_discovery_cleanup_even_for_late_registrations() {
+        for late in [false, true] {
+            let state = AppState::new(defaults());
+            let (cancelled, observed) = tokio::sync::oneshot::channel();
+            let (release, cleanup) = tokio::sync::oneshot::channel();
+            if late {
+                state.begin_shutdown();
+            }
+            state.spawn_discovery_run("pending".into(), |mut cancel| async move {
+                cancel.wait_for(|value| *value).await.unwrap();
+                cancelled.send(()).unwrap();
+                cleanup.await.unwrap();
+            });
+            if !late {
+                state.begin_shutdown();
+            }
+            tokio::time::timeout(Duration::from_secs(2), observed)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut drain = Box::pin(state.finish_discovery_runs());
+            assert!(futures_util::poll!(&mut drain).is_pending());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .unwrap();
+            assert!(state.discovery_tasks().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn shutdown_cancels_pending_request_future() {
-        let state = AppState::new(
-            GlobalOpts {
-                credential: None,
-                host: None,
-                port: None,
-                ssh_security: None,
-                linux_shell_flavor: None,
-                device_profile: None,
-                force_autodetect: false,
-                session_retries: 0,
-                retry_initial_backoff_ms: 200,
-                retry_max_backoff_ms: 2000,
-                retry_authentication_errors: false,
-                connection: None,
-                save_connection: None,
-            },
-            None,
-            None,
-        );
+        let state = AppState::new(ConnectionDefaults::default());
         let shutdown_state = state.clone();
         tokio::spawn(async move {
             sleep(Duration::from_millis(25)).await;
@@ -741,7 +850,7 @@ mod tests {
             .await
             .expect_err("shutdown should cancel the in-flight request");
 
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.kind, ErrorKind::Unavailable);
         assert!(err.message.contains("shutting down"));
 
         let polled = std::cell::Cell::new(false);
@@ -752,7 +861,7 @@ mod tests {
             })
             .await
             .expect_err("shutdown must take priority over a ready execution");
-        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.kind, ErrorKind::Unavailable);
         assert!(!polled.get());
     }
 }

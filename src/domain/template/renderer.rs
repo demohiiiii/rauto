@@ -1,19 +1,49 @@
-use anyhow::{Result, anyhow};
 use minijinja::value::ValueKind;
 use minijinja::{AutoEscape, Environment, Error, UndefinedBehavior, escape_formatter};
 use serde_json::Value;
 
 pub type TemplateLoaderResult = std::result::Result<Option<String>, Error>;
 
+/// Failures during template inspection, rendering and command expansion.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RenderError {
+    #[error("Failed to load template '{name}': {source}")]
+    Load { name: String, source: Error },
+    #[error("Failed to render template '{name}': {source}")]
+    File { name: String, source: Error },
+    #[error("Failed to render string template: {0}")]
+    Inline(#[source] Error),
+    #[error("Failed to inspect template: {0}")]
+    Inspect(#[source] Error),
+    #[error(transparent)]
+    Expression(#[from] Error),
+    #[error("workflow expression evaluated to an undefined value")]
+    Undefined,
+    #[error("workflow expression exceeds {0} items")]
+    Limit(usize),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Workflow(crate::workflow_template::WorkflowError),
+    #[error("{0}")]
+    Command(#[source] Box<crate::ConnectError>),
+}
+
+type Result<T> = std::result::Result<T, RenderError>;
+
+/// Strict MiniJinja renderer. The default environment has no filesystem or database loader.
 pub struct Renderer<'source> {
     env: Environment<'source>,
 }
 
 impl<'source> Renderer<'source> {
+    /// Create a strict renderer without external template sources.
     pub fn new() -> Self {
         Self::from_environment(strict_environment())
     }
 
+    /// Resolve named templates using a caller-provided loader.
     pub fn new_with_loader<L>(loader: L) -> Self
     where
         L: Fn(&str) -> TemplateLoaderResult + Send + Sync + 'source + 'static,
@@ -27,28 +57,50 @@ impl<'source> Renderer<'source> {
         Self { env }
     }
 
+    /// Render a named template through the configured loader.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Load`] or [`RenderError::File`] with the template name.
     pub fn render_file(&self, template_name: &str, context: Value) -> Result<String> {
         let tmpl = self
             .env
             .get_template(template_name)
-            .map_err(|e| anyhow!("Failed to load template '{}': {}", template_name, e))?;
+            .map_err(|source| RenderError::Load {
+                name: template_name.into(),
+                source,
+            })?;
 
-        let rendered = tmpl
-            .render(context)
-            .map_err(|e| anyhow!("Failed to render template '{}': {}", template_name, e))?;
+        let rendered = tmpl.render(context).map_err(|source| RenderError::File {
+            name: template_name.into(),
+            source,
+        })?;
 
         Ok(rendered)
     }
 
+    /// Render an inline template with strict undefined variable checking.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Inline`] on invalid syntax or rendering failure.
     pub fn render_string(&self, template_str: &str, context: Value) -> Result<String> {
-        let rendered = self
-            .env
+        self.env
             .render_str(template_str, context)
-            .map_err(|e| anyhow!("Failed to render string template: {}", e))?;
-
-        Ok(rendered)
+            .map_err(RenderError::Inline)
     }
 
+    /// Render nested JSON, including bounded workflow loops and choices.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Workflow`] for invalid or unrenderable workflow nodes.
+    pub fn render_json_value(&self, input: &Value, context: &Value) -> Result<Value> {
+        crate::workflow_template::render_json_template_value(input, context, self)
+            .map_err(RenderError::Workflow)
+    }
+
+    /// Evaluate a workflow expression and convert its bounded result to JSON.
+    ///
+    /// # Errors
+    /// Rejects invalid expressions, undefined values, overlong results and invalid JSON.
     pub fn evaluate_expression(
         &self,
         expression: &str,
@@ -57,12 +109,10 @@ impl<'source> Renderer<'source> {
     ) -> Result<Value> {
         let value = self.env.compile_expression(expression)?.eval(context)?;
         if value.is_undefined() {
-            return Err(anyhow!(
-                "workflow expression evaluated to an undefined value"
-            ));
+            return Err(RenderError::Undefined);
         }
         if value.len().is_some_and(|length| length > max_length) {
-            return Err(anyhow!("workflow expression exceeds {max_length} items"));
+            return Err(RenderError::Limit(max_length));
         }
         serde_json::to_value(value).map_err(Into::into)
     }
@@ -71,10 +121,13 @@ impl<'source> Renderer<'source> {
     /// Nested attribute paths are retained so adapters can resolve context namespaces.
     /// Referenced templates and computed attribute names require runtime context
     /// and are not expanded by this source-level inspection.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Inspect`] if the source cannot be parsed.
     pub fn undeclared_variables(&self, template_str: &str) -> Result<Vec<String>> {
         let globals = self.env.globals().map(|(name, _)| name).collect::<Vec<_>>();
         let names = super::variables::undeclared_variables(template_str)
-            .map_err(|e| anyhow!("Failed to inspect template: {}", e))?
+            .map_err(RenderError::Inspect)?
             .into_iter()
             .filter(|name| {
                 let root = name.split('.').next().unwrap_or(name);
@@ -88,12 +141,16 @@ impl<'source> Renderer<'source> {
     /// and cannot be found. This is deliberately used as error enrichment after
     /// rendering fails; it must not report values protected by `default` or
     /// expressions in an unselected branch.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Inspect`] if the source cannot be parsed.
     pub fn missing_variables(&self, template_str: &str, context: &Value) -> Result<Vec<String>> {
         let globals = self.env.globals().map(|(name, _)| name).collect::<Vec<_>>();
         let names = super::variables::active_undeclared_variables(template_str, |expression| {
             self.evaluate_expression(expression, context, usize::MAX)
                 .ok()
-        })?
+        })
+        .map_err(RenderError::Inspect)?
         .into_iter()
         .filter(|path| {
             let root = path.split('.').next().unwrap_or(path);
@@ -103,6 +160,10 @@ impl<'source> Renderer<'source> {
         Ok(names)
     }
 
+    /// Inspect missing variables in one expression.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::Inspect`] if the expression cannot be parsed.
     pub fn missing_expression_variables(
         &self,
         expression: &str,
@@ -155,7 +216,17 @@ fn strict_environment<'source>() -> Environment<'source> {
 
 #[cfg(test)]
 mod tests {
-    use super::Renderer;
+    use super::{RenderError, Renderer};
+
+    #[test]
+    fn workflow_errors_preserve_the_failing_path() {
+        let input = serde_json::json!({"blocks": [{"command": "{{ missing }}"}]});
+        let error = Renderer::new()
+            .render_json_value(&input, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(matches!(error, RenderError::Workflow(_)));
+        assert!(error.to_string().contains("$.blocks[0].command"));
+    }
 
     #[test]
     fn rendering_preserves_scalar_spelling_and_strict_undefined_values() {

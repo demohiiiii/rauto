@@ -1,3 +1,4 @@
+use crate::application::storage;
 use crate::config::content_store;
 use crate::config::interactive_template::{
     InteractiveTemplate, cisco_like_copy_interactive_template, normalize_interactive_template_body,
@@ -10,7 +11,6 @@ use crate::web::models::{
     InteractiveTemplateMeta, InteractiveTemplateVarField, UpdateInteractiveTemplateRequest,
 };
 use crate::web::state::AppState;
-use crate::web::storage;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::{Value, json};
@@ -293,7 +293,10 @@ command = "copy {{source}} {{peer.host}} {{host}} {{api_token}}"
     fn rejects_invalid_unsaved_interactive_content() {
         let error =
             inspect_interactive_template_content("name = [").expect_err("invalid TOML must fail");
-        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.kind,
+            crate::application::error::ErrorKind::InvalidRequest
+        );
         assert!(
             error
                 .message

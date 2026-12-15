@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
-use tracing::warn;
 
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct ImportTemplateQuery {
@@ -225,14 +224,7 @@ pub async fn restore_backup(
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     backup::restore_backup(&archive, req.replace)?;
     crate::config::paths::ensure_default_layout().map_err(ApiError::from)?;
-    if let Some(registrar) = state.registrar()
-        && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-    {
-        warn!(
-            "failed to schedule device inventory sync after backup restore: {}",
-            err
-        );
-    }
+    state.inventory_changed("backup restore").await;
     Ok(Json(BackupRestoreResponse {
         restored: true,
         archive: archive_name.to_string(),
@@ -318,7 +310,6 @@ mod tests {
     use super::create_backup;
     use crate::web::models::BackupCreateRequest;
     use axum::Json;
-    use axum::http::StatusCode;
 
     #[tokio::test]
     async fn web_backup_creation_rejects_custom_output_paths() {
@@ -328,6 +319,9 @@ mod tests {
         .await
         .expect_err("custom host output path should be rejected");
 
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.kind,
+            crate::application::error::ErrorKind::InvalidRequest
+        );
     }
 }

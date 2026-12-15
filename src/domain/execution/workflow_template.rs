@@ -1,4 +1,4 @@
-use crate::domain::template::renderer::Renderer;
+use crate::Renderer;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -155,12 +155,21 @@ pub fn has_workflow_controls(value: &Value) -> bool {
     }
 }
 
+/// Failure while validating or expanding a workflow control or template.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct WorkflowError(anyhow::Error);
+
+/// Render nested JSON with workflow control expansion.
+///
+/// # Errors
+/// Returns [`WorkflowError`] for invalid controls, expansion limits or rendering failures.
 pub fn render_json_template_value(
     input: &Value,
     context: &Value,
     renderer: &Renderer<'_>,
-) -> Result<Value> {
-    render_value(input, context, renderer, "$", 0, &mut 0)
+) -> Result<Value, WorkflowError> {
+    render_value(input, context, renderer, "$", 0, &mut 0).map_err(WorkflowError)
 }
 
 fn expression_error(
@@ -168,7 +177,7 @@ fn expression_error(
     expression: &str,
     context: &Value,
     prefix: String,
-    error: anyhow::Error,
+    error: crate::RenderError,
 ) -> anyhow::Error {
     match renderer.missing_expression_variables(expression, context) {
         Ok(missing) if !missing.is_empty() => anyhow!(
@@ -655,7 +664,7 @@ mod tests {
         }
     }
 
-    fn render(blocks: Value, vars: Value) -> Result<Value> {
+    fn render(blocks: Value, vars: Value) -> Result<Value, WorkflowError> {
         render_json_template_value(
             &json!({"name":"test", "fail_fast":true,"blocks":blocks}),
             &json!({"vars":vars}),

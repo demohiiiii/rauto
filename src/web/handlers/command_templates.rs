@@ -1,3 +1,4 @@
+use crate::application::storage;
 use crate::config::content_store;
 use crate::config::interactive_vars::inline_runtime_var_names;
 use crate::web::error::ApiError;
@@ -6,7 +7,6 @@ use crate::web::models::{
     InteractiveTemplateVarField, TemplateDetail, TemplateMeta, UpdateTemplateRequest,
 };
 use crate::web::state::AppState;
-use crate::web::storage;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::{Value, json};
@@ -135,7 +135,10 @@ mod tests {
     #[test]
     fn command_template_inspection_returns_bad_request_for_invalid_syntax() {
         let error = inspect_command_template_content("{{ description | }}").unwrap_err();
-        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.kind,
+            crate::application::error::ErrorKind::InvalidRequest
+        );
         assert!(error.message.contains("Failed to inspect template"));
     }
 }

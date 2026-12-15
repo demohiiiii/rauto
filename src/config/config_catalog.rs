@@ -265,48 +265,10 @@ pub fn list_volatile_patterns(profile: Option<&str>) -> Result<Vec<VolatilePatte
 mod tests {
     use super::*;
     use crate::db;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: PathBuf,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> Result<Self> {
-            let root = std::env::temp_dir().join(format!(
-                "rauto-config-catalog-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
-    }
 
     #[test]
     fn builtin_catalog_resolves_and_custom_override_wins() -> Result<()> {
-        let _guard = TestEnvGuard::new()?;
+        let _guard = db::isolated_test_db();
         db::init_sync()?;
 
         let command = resolve_config_command("cisco_ios", "running")?;
@@ -514,7 +476,7 @@ startup = "cat /etc/profile"
 
     #[test]
     fn custom_volatile_patterns_merge_with_builtin() -> Result<()> {
-        let _guard = TestEnvGuard::new()?;
+        let _guard = db::isolated_test_db();
         db::init_sync()?;
 
         let builtin_count = builtin_volatile_patterns("cisco_ios").len();

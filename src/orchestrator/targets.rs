@@ -1,6 +1,6 @@
 use super::{OrchestrationJob, OrchestrationTarget};
 use crate::EffectiveConnection;
-use crate::cli::GlobalOpts;
+use crate::application::options::ConnectionDefaults;
 use crate::config::connection_store::{
     list_connections_by_groups_any, list_connections_by_labels_any, load_connection,
 };
@@ -97,7 +97,7 @@ fn push_connection_target(
 }
 
 pub(crate) fn resolve_target_connection(
-    opts: &GlobalOpts,
+    opts: &ConnectionDefaults,
     target: &OrchestrationTarget,
 ) -> Result<EffectiveConnection> {
     let saved = if let Some(name) = &target.connection {
@@ -182,10 +182,12 @@ pub(crate) fn resolve_target_connection(
         .and_then(|credential| credential.runtime_enable_password());
 
     Ok(EffectiveConnection {
+        engine: opts.engine.clone(),
         connection_name: target
             .connection
             .clone()
             .or_else(|| opts.connection.clone()),
+        #[cfg(feature = "cli")]
         credential_id: selected_credential_id,
         host,
         username,
@@ -200,6 +202,7 @@ pub(crate) fn resolve_target_connection(
         device_profile,
         vars,
         force_autodetect: opts.force_autodetect,
+        #[cfg(feature = "cli")]
         retry_policy: crate::manager_retry_policy(opts),
     })
 }

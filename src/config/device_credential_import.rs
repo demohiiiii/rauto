@@ -3,8 +3,10 @@ use crate::config::device_credential_store::{self, DeviceCredentialInput, Device
 use anyhow::{Context, Result, anyhow};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "cli")]
 use std::fs;
 use std::io::Cursor;
+#[cfg(feature = "cli")]
 use std::path::Path;
 
 pub use crate::domain::credential::{DeviceCredentialImportFailure, DeviceCredentialImportReport};
@@ -48,6 +50,7 @@ enum ImportFormat {
     Excel,
 }
 
+#[cfg(feature = "cli")]
 pub fn import_credentials_from_path(path: &Path) -> Result<DeviceCredentialImportReport> {
     let bytes = fs::read(path)
         .with_context(|| format!("failed to read credential import file '{}'", path.display()))?;
@@ -58,6 +61,7 @@ pub fn import_credentials_from_path(path: &Path) -> Result<DeviceCredentialImpor
     import_credentials_from_bytes(file_name, &bytes)
 }
 
+#[cfg(feature = "cli")]
 pub fn import_credentials_from_bytes(
     file_name: &str,
     bytes: &[u8],
@@ -69,6 +73,7 @@ pub fn import_credentials_from_bytes(
     apply_import_rows(file_name, parsed)
 }
 
+#[cfg(any(test, feature = "server"))]
 pub fn import_credentials_from_web_bytes(
     file_name: &str,
     bytes: &[u8],

@@ -1,11 +1,7 @@
 use super::{HistoryQuery, SessionHistoryQuery, saved_connection_detail_response};
-use super::{WebTextfsmParseOptions, parse_textfsm_output_optional, resolve_effective_mode};
 use crate::config::connection_import;
 use crate::config::connection_store::{self, SavedConnection};
-use crate::config::textfsm::extract_device_facts;
-use crate::config::{
-    custom_textfsm_store, history_store, inventory_store, show_catalog, template_loader,
-};
+use crate::config::{history_store, inventory_store, template_loader};
 use crate::device::DeviceClient;
 use crate::domain::connection::{
     ConnectionRuleError, normalize_optional_text as normalize_connection_text,
@@ -29,9 +25,9 @@ use rneter::session::{ConnectionMode, SessionRecorder};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use tracing::warn;
 
 pub async fn disconnect_connection(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<ConnectionDisconnectRequest>,
 ) -> Result<Json<ConnectionDisconnectResponse>, ApiError> {
     if req.host.trim().is_empty() || req.username.trim().is_empty() || req.port == 0 {
@@ -51,7 +47,12 @@ pub async fn disconnect_connection(
         handler,
         Default::default(),
     );
-    let closed_connections = rneter::session::MANAGER.close_connection(&request).await?;
+    let closed_connections = state
+        .defaults
+        .engine
+        .manager
+        .close_connection(&request)
+        .await?;
     Ok(Json(ConnectionDisconnectResponse { closed_connections }))
 }
 
@@ -66,19 +67,11 @@ pub async fn connect_connection(
         &conn.device_profile,
         conn.linux_shell_flavor,
     )?;
-    let _client = DeviceClient::connect_with_retry(
-        conn.host.clone(),
-        conn.port,
-        conn.username.clone(),
-        conn.auth,
-        conn.enable_password,
+    let _client = DeviceClient::connect(
+        &conn,
         handler,
-        conn.output_encoding,
         template_loader::default_profile_mode_for_connection(&conn.device_profile, &conn.username)?,
-        conn.ssh_security,
-        conn.connect_timeout_secs,
-        conn.retry_policy,
-        conn.keep_alive,
+        None,
     )
     .await?;
 
@@ -123,7 +116,9 @@ pub async fn test_connection(
         handler,
         conn.output_encoding,
     );
-    let _client = DeviceClient::connect_with_context(request, context, default_mode).await?;
+    let _client =
+        DeviceClient::connect_with_context(&conn.engine, request, context, default_mode, None)
+            .await?;
     Ok(Json(ConnectionTestResponse {
         ok: true,
         host: conn.host,
@@ -136,133 +131,13 @@ pub async fn test_connection(
     }))
 }
 
-pub(super) fn connection_facts_response(
-    device_profile: &str,
-    linux_shell_flavor: Option<crate::domain::device::LinuxShellFlavor>,
-    parsed_output: Option<&Value>,
-    warning: Option<String>,
-) -> ConnectionFactsDetectResponse {
-    let facts = parsed_output.map(extract_device_facts).unwrap_or_default();
-    let missing_facts = [
-        facts.device_model.is_none().then_some("device model"),
-        facts
-            .software_version
-            .is_none()
-            .then_some("software version"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    let warning = match (warning, missing_facts.is_empty()) {
-        (warning, true) => warning,
-        (Some(warning), false) => Some(format!(
-            "{}; missing detected {}",
-            warning,
-            missing_facts.join(" and ")
-        )),
-        (None, false) => Some(format!(
-            "version output did not contain a recognized {}",
-            missing_facts.join(" or ")
-        )),
-    };
-    ConnectionFactsDetectResponse {
-        ok: true,
-        device_profile: device_profile.to_string(),
-        device_model: facts.device_model,
-        linux_shell_flavor,
-        software_version: facts.software_version,
-        warning,
-    }
-}
-
 pub async fn detect_connection_facts(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ConnectionTestRequest>,
 ) -> Result<Json<ConnectionFactsDetectResponse>, ApiError> {
-    let conn =
-        resolve_autodetect_connection(merge_connection_options(&state.defaults, req.connection)?)
-            .await?;
-    let handler = template_loader::load_device_profile_for_connection(
-        &conn.device_profile,
-        conn.linux_shell_flavor,
-    )?;
-    let client = DeviceClient::connect_with_retry(
-        conn.host.clone(),
-        conn.port,
-        conn.username.clone(),
-        conn.auth.clone(),
-        conn.enable_password.clone(),
-        handler,
-        conn.output_encoding,
-        template_loader::default_profile_mode_for_connection(&conn.device_profile, &conn.username)?,
-        conn.ssh_security,
-        conn.connect_timeout_secs,
-        conn.retry_policy,
-        conn.keep_alive,
-    )
-    .await?;
-
-    let platform = show_catalog::platform_for_show(&conn.device_profile);
-    let show = match show_catalog::resolve_show_command(
-        "version",
-        platform.as_deref(),
-        &conn.device_profile,
-    ) {
-        Ok(show) => show,
-        Err(error) => {
-            return Ok(Json(connection_facts_response(
-                &conn.device_profile,
-                conn.linux_shell_flavor,
-                None,
-                Some(error.to_string()),
-            )));
-        }
-    };
-    let effective_mode =
-        resolve_effective_mode(show.mode.as_deref(), &conn.device_profile, &conn.username)?;
-    let output = client
-        .execute_output(&show.command, Some(effective_mode.as_str()))
-        .await?;
-    if output.exit_code.is_some_and(|code| code != 0) {
-        return Ok(Json(connection_facts_response(
-            &conn.device_profile,
-            conn.linux_shell_flavor,
-            None,
-            Some(format!(
-                "version command exited with code {:?}",
-                output.exit_code
-            )),
-        )));
-    }
-
-    let textfsm_template_content = show
-        .textfsm_template_name
-        .as_deref()
-        .map(|name| {
-            custom_textfsm_store::load_template(name)
-                .map_err(ApiError::from)?
-                .map(|template| template.content)
-                .ok_or_else(|| {
-                    ApiError::bad_request(format!("TextFSM template '{}' not found", name))
-                })
-        })
-        .transpose()?;
-    let (parsed_output, parse_error) = parse_textfsm_output_optional(
-        &output.content,
-        &show.command,
-        WebTextfsmParseOptions {
-            template_content: textfsm_template_content.as_deref(),
-            enabled: true,
-            device_profile: Some(conn.device_profile.as_str()),
-            ..Default::default()
-        },
-    );
-    Ok(Json(connection_facts_response(
-        &conn.device_profile,
-        conn.linux_shell_flavor,
-        parsed_output.as_ref(),
-        parse_error,
-    )))
+    crate::application::device_facts::detect_connection_facts(state, req)
+        .await
+        .map(Json)
 }
 
 pub async fn list_connections() -> Result<Json<Vec<SavedConnectionMeta>>, ApiError> {
@@ -335,14 +210,8 @@ pub async fn import_connections(
     let report = connection_import::import_connections_from_bytes(&file_name, &file_bytes)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    if report.imported > 0
-        && let Some(registrar) = state.registrar()
-        && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-    {
-        warn!(
-            "failed to schedule device inventory sync after connection import: {}",
-            err
-        );
+    if report.imported > 0 {
+        state.inventory_changed("connection import").await;
     }
 
     Ok(Json(report))
@@ -538,14 +407,7 @@ pub async fn upsert_connection(
     if target_safe != safe && existing.is_some() {
         connection_store::delete_connection(&safe).map_err(ApiError::from)?;
     }
-    if let Some(registrar) = state.registrar()
-        && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-    {
-        warn!(
-            "failed to schedule device inventory sync after connection upsert: {}",
-            err
-        );
-    }
+    state.inventory_changed("connection upsert").await;
 
     Ok(Json(saved_connection_detail_response(
         &target_safe,
@@ -561,14 +423,8 @@ pub async fn delete_connection(
     let safe = connection_store::safe_connection_name(&name)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let deleted = connection_store::delete_connection(&safe).map_err(ApiError::from)?;
-    if deleted
-        && let Some(registrar) = state.registrar()
-        && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-    {
-        warn!(
-            "failed to schedule device inventory sync after connection delete: {}",
-            err
-        );
+    if deleted {
+        state.inventory_changed("connection delete").await;
     }
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -692,14 +548,7 @@ pub async fn upsert_inventory_label(
     Json(req): Json<UpsertInventoryLabelRequest>,
 ) -> Result<Json<InventoryLabel>, ApiError> {
     let item = upsert_label_hosts(&name, &req.hosts)?;
-    if let Some(registrar) = state.registrar()
-        && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-    {
-        warn!(
-            "failed to schedule device inventory sync after inventory label upsert: {}",
-            err
-        );
-    }
+    state.inventory_changed("inventory label upsert").await;
     Ok(Json(item))
 }
 
@@ -713,14 +562,7 @@ pub async fn delete_inventory_label(
         .any(|item| item.name == label);
     if existed {
         let _ = upsert_label_hosts(&label, &[])?;
-        if let Some(registrar) = state.registrar()
-            && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-        {
-            warn!(
-                "failed to schedule device inventory sync after inventory label delete: {}",
-                err
-            );
-        }
+        state.inventory_changed("inventory label delete").await;
     }
     Ok(Json(json!({ "ok": true, "deleted": existed })))
 }

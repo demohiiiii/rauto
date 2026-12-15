@@ -183,7 +183,7 @@ pub struct BindingRulePreview {
     pub devices: Vec<BindingRuleMatch>,
 }
 
-pub(crate) fn analyze(
+pub fn analyze(
     rule: &BindingRule,
     devices: &[BindingDevice],
     rules: &[BindingRule],

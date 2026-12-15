@@ -545,48 +545,10 @@ mod tests {
     use super::*;
     use crate::infrastructure::db;
     use anyhow::Result;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: PathBuf,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> Result<Self> {
-            let root = std::env::temp_dir().join(format!(
-                "rauto-device-credential-store-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
-    }
 
     #[test]
     fn credential_crud_resolves_secrets_and_blocks_referenced_delete() -> Result<()> {
-        let _guard = TestEnvGuard::new()?;
+        let _guard = db::isolated_test_db();
         db::init_sync()?;
 
         let created = create_credential(&DeviceCredentialInput {

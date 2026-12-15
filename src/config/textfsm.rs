@@ -279,6 +279,7 @@ pub fn ntc_platform_for_device_profile(device_profile: &str) -> Option<String> {
     Some(platform.to_string())
 }
 
+#[cfg(feature = "cli")]
 pub fn format_parsed_output_table(value: &Value) -> String {
     let Some(rows) = value.as_array() else {
         return serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
@@ -347,6 +348,7 @@ pub fn format_parsed_output_table(value: &Value) -> String {
     output.join("\n")
 }
 
+#[cfg(feature = "cli")]
 fn format_cell_value(value: &Value) -> String {
     let raw = match value {
         Value::Null => String::new(),
@@ -363,6 +365,7 @@ fn format_cell_value(value: &Value) -> String {
     truncate_cell(raw)
 }
 
+#[cfg(feature = "cli")]
 fn truncate_cell(value: String) -> String {
     const MAX_CELL_CHARS: usize = 80;
     let mut chars = value.chars();
@@ -374,6 +377,7 @@ fn truncate_cell(value: String) -> String {
     }
 }
 
+#[cfg(feature = "cli")]
 fn format_table_row(cells: &[String], widths: &[usize]) -> String {
     let padded = cells
         .iter()

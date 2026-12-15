@@ -1,12 +1,12 @@
 use super::{OrchestrationAction, OrchestrationJob, OrchestrationPlan, targets, template_resolver};
 use crate::EffectiveConnection;
-use crate::cli::GlobalOpts;
+use crate::application::options::ConnectionDefaults;
 use crate::domain::orchestration::{RenderedOrchestrationWorkflow, job_name};
 use anyhow::{Context, Result, bail};
 
 pub(crate) fn preview_plan_commands(
     plan: &OrchestrationPlan,
-    opts: &GlobalOpts,
+    opts: &ConnectionDefaults,
 ) -> Result<Vec<RenderedOrchestrationWorkflow>> {
     preview_with_connections(plan, |stage, job| {
         targets::resolve_job_targets(stage, job)?
@@ -66,7 +66,9 @@ mod tests {
 
     fn connection(host: &str) -> EffectiveConnection {
         EffectiveConnection {
+            engine: crate::Engine::default(),
             connection_name: Some(host.into()),
+            #[cfg(feature = "cli")]
             credential_id: None,
             host: host.into(),
             username: "admin".into(),
@@ -81,6 +83,7 @@ mod tests {
             device_profile: "linux".into(),
             vars: json!({}),
             force_autodetect: false,
+            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         }
     }

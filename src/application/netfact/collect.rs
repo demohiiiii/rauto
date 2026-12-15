@@ -122,6 +122,7 @@ async fn execute(
 }
 
 /// Automatic collections retain binding ownership and use the same durable outbox as manual work.
+#[cfg(feature = "server")]
 pub async fn run_scheduled(
     state: Arc<AppState>,
     sink_id: &str,

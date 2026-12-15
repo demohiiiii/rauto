@@ -117,7 +117,7 @@ fn credential_input(
     let private_key_path = request
         .private_key_path
         .as_deref()
-        .map(crate::web::path_policy::resolve_private_key_file)
+        .map(crate::infrastructure::path_policy::resolve_private_key_file)
         .transpose()?
         .map(|path| path.to_string_lossy().to_string());
     Ok(DeviceCredentialInput {

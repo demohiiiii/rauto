@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, anyhow};
 use rust_xlsxwriter::{Format, Workbook};
 use serde_json::Value;
+#[cfg(feature = "cli")]
 use std::path::Path;
 
 pub use crate::domain::template::ParsedOutputSheet;
 
+#[cfg(feature = "cli")]
 pub fn write_parsed_outputs_xlsx(path: &Path, sheets: &[ParsedOutputSheet]) -> Result<()> {
     let bytes = parsed_outputs_xlsx_bytes(sheets)?;
     std::fs::write(path, bytes)

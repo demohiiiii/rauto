@@ -4,53 +4,6 @@ use super::*;
 use crate::config::connection_store::{SavedConnection, save_connection};
 use crate::db;
 use serde_json::json;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-struct TestEnvGuard {
-    original_home: Option<std::ffi::OsString>,
-    _root: PathBuf,
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-impl TestEnvGuard {
-    fn new() -> anyhow::Result<Self> {
-        let guard = TEST_ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("test env lock poisoned");
-        let root = std::env::temp_dir().join(format!(
-            "rauto-orchestrator-test-{}",
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        let original_home = std::env::var_os("RAUTO_HOME");
-        unsafe {
-            std::env::set_var("RAUTO_HOME", &root);
-        }
-        Ok(Self {
-            original_home,
-            _root: root,
-            _guard: guard,
-        })
-    }
-}
-
-impl Drop for TestEnvGuard {
-    fn drop(&mut self) {
-        if let Some(value) = &self.original_home {
-            unsafe {
-                std::env::set_var("RAUTO_HOME", value);
-            }
-        } else {
-            unsafe {
-                std::env::remove_var("RAUTO_HOME");
-            }
-        }
-    }
-}
 
 fn saved_connection(host: &str, groups: Vec<&str>, labels: Vec<&str>) -> SavedConnection {
     SavedConnection {
@@ -120,7 +73,7 @@ fn legacy_inventory_fields_are_ignored() -> anyhow::Result<()> {
 
 #[test]
 fn resolve_job_targets_uses_saved_groups_and_deduplicates_connections() -> anyhow::Result<()> {
-    let _env_guard = TestEnvGuard::new()?;
+    let _env_guard = db::isolated_test_db();
     db::init_sync()?;
     save_connection(
         "orchestration-edge-a",
@@ -171,7 +124,7 @@ fn orchestration_plan_rejects_custom_target_objects() {
 
 #[test]
 fn resolve_job_targets_rejects_unknown_saved_group() -> anyhow::Result<()> {
-    let _env_guard = TestEnvGuard::new()?;
+    let _env_guard = db::isolated_test_db();
     db::init_sync()?;
     let mut job = sample_job_with_targets();
     job.name = Some("deploy".to_string());

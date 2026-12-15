@@ -79,55 +79,10 @@ fn now_ms() -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
-
-    static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: std::path::PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> Result<Self> {
-            let guard = TEST_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("test env lock poisoned");
-            let root = std::env::temp_dir().join(format!(
-                "rauto-autodetect-cache-test-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-                _guard: guard,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
-    }
 
     #[test]
     fn cache_roundtrip_uses_host_port_key() -> Result<()> {
-        let _env_guard = TestEnvGuard::new()?;
+        let _env_guard = db::isolated_test_db();
         db::init_sync()?;
 
         assert_eq!(load_cached_profile("192.0.2.10", 22)?, None);
@@ -142,7 +97,7 @@ mod tests {
 
     #[test]
     fn cache_normalizes_host_case() -> Result<()> {
-        let _env_guard = TestEnvGuard::new()?;
+        let _env_guard = db::isolated_test_db();
         db::init_sync()?;
 
         save_cached_profile("EDGE-A.EXAMPLE.COM", 2222, "huawei")?;

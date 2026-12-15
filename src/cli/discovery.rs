@@ -1,3 +1,7 @@
+use crate::application::device_discovery::{
+    import_device_discovery_run_results, start_device_discovery_run,
+};
+use crate::application::state::AppState;
 use crate::cli::discovery_tui::run_discovery_tui;
 use crate::cli::{
     DeviceDiscoveryArgs, DeviceDiscoveryCommands, DeviceDiscoveryFilterArgs,
@@ -5,12 +9,10 @@ use crate::cli::{
 };
 use crate::config::device_credential_store;
 use crate::config::device_discovery_store::{self, DiscoveryResultRecord};
-use crate::web::handlers::{import_device_discovery_run_results, start_device_discovery_run};
-use crate::web::models::{
+use crate::interfaces::api::models::{
     CreateDiscoveryRunRequest, DiscoveryRunDetailResponse, ImportDiscoveryResultItem,
     ImportDiscoveryResultsRequest, ImportDiscoveryResultsResponse,
 };
-use crate::web::state::AppState;
 use anyhow::{Context, Result, anyhow};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::HashSet;
@@ -36,7 +38,7 @@ pub(crate) async fn run_device_discovery(
         !args.json && !args.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal();
     let show_progress = !args.json && io::stderr().is_terminal();
     let credential_ids = resolve_probe_credentials(&args, global_opts)?;
-    let state = AppState::new(global_opts.clone(), None, None);
+    let state = AppState::new(global_opts.clone().into());
     let started = start_device_discovery_run(
         state.clone(),
         CreateDiscoveryRunRequest {
@@ -77,7 +79,7 @@ pub(crate) async fn run_device_discovery(
             signal = tokio::signal::ctrl_c(), if !cancellation_requested => {
                 signal.context("failed to listen for Ctrl+C")?;
                 cancellation_requested = true;
-                let _ = state.cancel_discovery_run(&run_id).await;
+                let _ = state.cancel_discovery_run(&run_id);
                 if let Some(progress) = &progress {
                     progress.set_message("cancelling...");
                 } else if !args.json {
@@ -221,7 +223,7 @@ async fn save_latest_discovery(
     }
     validate_connection_name_match_count(args.connection_name.as_deref(), importable.len())?;
 
-    let state = AppState::new(global_opts.clone(), None, None);
+    let state = AppState::new(global_opts.clone().into());
     let response = save_discovery_results(
         state,
         &detail,

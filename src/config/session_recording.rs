@@ -1,40 +1,14 @@
 use anyhow::Result;
-use rneter::session::{SessionEvent, SessionRecordLevel, SessionRecorder, SshAuthMethod};
+use rneter::session::{
+    AuthenticationRedactor, SessionEvent, SessionRecordLevel, SessionRecorder, SshAuthMethod,
+};
 
 pub fn redacting_recorder(
     level: SessionRecordLevel,
     auth: &SshAuthMethod,
     enable_password: Option<&str>,
 ) -> SessionRecorder {
-    with_authentication_redaction(SessionRecorder::new(level), auth, enable_password)
-}
-
-pub fn with_authentication_redaction(
-    recorder: SessionRecorder,
-    auth: &SshAuthMethod,
-    enable_password: Option<&str>,
-) -> SessionRecorder {
-    let mut secrets = authentication_secrets(auth);
-    if let Some(secret) = enable_password.filter(|value| !value.is_empty()) {
-        secrets.push(secret.to_string());
-    }
-    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    secrets.dedup();
-    recorder.with_redactor(move |event| redact_event(event, &secrets))
-}
-
-fn authentication_secrets(auth: &SshAuthMethod) -> Vec<String> {
-    match auth {
-        SshAuthMethod::Password(password) => vec![password.clone()],
-        SshAuthMethod::PrivateKey {
-            key_data,
-            passphrase,
-        } => std::iter::once(key_data.clone())
-            .chain(passphrase.iter().cloned())
-            .collect(),
-        SshAuthMethod::PrivateKeyFile { passphrase, .. } => passphrase.iter().cloned().collect(),
-        _ => Vec::new(),
-    }
+    SessionRecorder::for_authentication(level, auth, enable_password)
 }
 
 pub(crate) fn redact_authentication_json(
@@ -42,57 +16,18 @@ pub(crate) fn redact_authentication_json(
     auth: &SshAuthMethod,
     enable_password: Option<&str>,
 ) {
-    let mut secrets = authentication_secrets(auth);
-    secrets.extend(enable_password.map(str::to_string));
-    crate::domain::template::redaction::redact_preview_json_with_secrets(value, &secrets, "***");
-}
-
-fn redact_event(event: SessionEvent, secrets: &[String]) -> SessionEvent {
-    if secrets.is_empty() {
-        return event;
-    }
-    let Ok(mut value) = serde_json::to_value(&event) else {
-        return event;
-    };
-    redact_json_strings(&mut value, secrets);
-    serde_json::from_value(value).unwrap_or(event)
-}
-
-fn redact_json_strings(value: &mut serde_json::Value, secrets: &[String]) {
-    match value {
-        serde_json::Value::String(text) => {
-            for secret in secrets {
-                *text = text.replace(secret, "***");
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                redact_json_strings(value, secrets);
-            }
-        }
-        serde_json::Value::Object(values) => {
-            for value in values.values_mut() {
-                redact_json_strings(value, secrets);
-            }
-        }
-        _ => {}
-    }
+    let redactor = AuthenticationRedactor::new(auth, enable_password);
+    crate::domain::template::redaction::redact_preview_strings(value, &|text| {
+        redactor.redact(text)
+    });
 }
 
 pub fn command_output_only_jsonl(jsonl: &str) -> Result<String> {
-    if jsonl.trim().is_empty() {
-        return Ok(String::new());
-    }
-    let recorder = SessionRecorder::from_jsonl(jsonl)?;
-    let entries = recorder.entries()?;
-    let mut lines = Vec::new();
-    for entry in entries {
-        if !matches!(entry.event, SessionEvent::CommandOutput { .. }) {
-            continue;
-        }
-        lines.push(serde_json::to_string(&entry)?);
-    }
-    Ok(lines.join("\n"))
+    Ok(
+        SessionRecorder::from_jsonl(jsonl)?.export_jsonl(0, |event| {
+            matches!(event, SessionEvent::CommandOutput { .. })
+        })?,
+    )
 }
 
 #[cfg(test)]

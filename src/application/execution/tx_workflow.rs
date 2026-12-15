@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "server")]
 pub async fn execute_tx_workflow(
     state: Arc<AppState>,
     req: ExecuteTxWorkflowRequest,
@@ -15,6 +16,7 @@ pub(crate) async fn execute_tx_workflow_with_input_mode(
     Box::pin(execute_tx_workflow_request(state, req, false, input_mode)).await
 }
 
+#[cfg(feature = "server")]
 pub(crate) async fn execute_scheduled_tx_workflow(
     state: Arc<AppState>,
     req: ExecuteTxWorkflowRequest,
@@ -189,6 +191,7 @@ async fn execute_tx_workflow_request(
                 &task_ctx,
                 &conn,
                 record_level,
+                #[cfg(feature = "agent")]
                 build_tx_workflow_recording_plan(&workflow),
                 RecordedHistory {
                     kind: "tx_workflow",
@@ -198,7 +201,8 @@ async fn execute_tx_workflow_request(
                 async |request, context, recorder| {
                     match recorder {
                         Some(recorder) => {
-                            MANAGER
+                            conn.engine
+                                .manager
                                 .execute_tx_workflow_with_recorder_and_context(
                                     request,
                                     workflow.clone(),
@@ -208,7 +212,8 @@ async fn execute_tx_workflow_request(
                                 .await
                         }
                         None => {
-                            MANAGER
+                            conn.engine
+                                .manager
                                 .execute_tx_workflow_with_context(
                                     request,
                                     workflow.clone(),

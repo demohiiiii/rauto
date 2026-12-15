@@ -6,7 +6,6 @@ use crate::interfaces::api::models::{
 use crate::web::error::ApiError;
 use axum::Json;
 use axum::extract::{Path, Query};
-use axum::http::StatusCode;
 use chrono::DateTime;
 
 pub async fn list_device_config_history(
@@ -87,10 +86,7 @@ pub async fn delete_device_config_snapshot(
 }
 
 fn snapshot_not_found() -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_FOUND,
-        message: "device configuration snapshot not found".to_string(),
-    }
+    ApiError::not_found("device configuration snapshot not found")
 }
 
 #[cfg(test)]

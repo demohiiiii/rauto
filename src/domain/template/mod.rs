@@ -5,8 +5,7 @@
 pub mod content;
 pub mod interactive;
 pub mod redaction;
-pub mod renderer;
-mod variables;
+pub use crate::renderer;
 
 pub use content::{
     CustomTextfsmMapping, CustomTextfsmTemplate, ParsedOutputSheet, ResolvedCustomTextfsmTemplate,

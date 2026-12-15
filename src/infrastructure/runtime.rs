@@ -1,8 +1,14 @@
 //! Process ownership is tied to the open file, never to a PID or file existence.
-use anyhow::{Context, Result, bail};
+#[cfg(any(feature = "cli", test))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, Write};
+#[cfg(any(feature = "cli", test))]
+use std::io::Read;
+use std::io::Seek;
+#[cfg(any(feature = "server", test))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -40,6 +46,7 @@ impl RuntimeLock {
         }
     }
 
+    #[cfg(any(feature = "server", test))]
     pub fn publish(&self, info: &RuntimeInfo) -> Result<()> {
         // Readers may observe a partial write during startup and retry. Keeping
         // one inode also avoids Windows rename/delete sharing constraints.
@@ -54,6 +61,7 @@ impl RuntimeLock {
         Ok(())
     }
 
+    #[cfg(any(feature = "cli", test))]
     pub fn read(home: &Path) -> Result<RuntimeInfo> {
         let mut file = File::open(home.join("runtime.json"))?;
         let mut data = String::new();
@@ -98,6 +106,7 @@ fn private_options() -> OpenOptions {
     options
 }
 
+#[cfg(any(feature = "server", test))]
 fn restrict_permissions(file: &File) -> Result<()> {
     #[cfg(unix)]
     {

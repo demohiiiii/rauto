@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
-pub(crate) struct InlineWorkflowTemplateContext {
+pub struct InlineWorkflowTemplateContext {
     pub vars: Value,
     pub now: Option<Value>,
     pub defaults: Option<Value>,
@@ -70,7 +70,7 @@ fn render_plan_value(source: &Value, context: &Value, renderer: &Renderer<'_>) -
             .iter()
             .map(|value| render_plan_value(value, context, renderer))
             .collect(),
-        _ => render_json_template_value(source, context, renderer),
+        _ => Ok(render_json_template_value(source, context, renderer)?),
     }
 }
 

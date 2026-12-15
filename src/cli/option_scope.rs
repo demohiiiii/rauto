@@ -353,6 +353,18 @@ mod tests {
     use crate::cli::{Cli, Commands};
     use clap::{Args, CommandFactory, Parser, error::ErrorKind};
 
+    #[cfg(feature = "server")]
+    fn service_commands() -> impl Iterator<Item = &'static str> {
+        [
+            "serve",
+            #[cfg(feature = "web")]
+            "web",
+            #[cfg(feature = "agent")]
+            "agent",
+        ]
+        .into_iter()
+    }
+
     fn help(path: &[&str], flag: &str) -> String {
         let error = Cli::try_parse_from(
             ["rauto"]
@@ -462,9 +474,10 @@ mod tests {
 
     #[test]
     fn service_discovery_and_management_help_prioritize_their_own_inputs() {
-        for path in [vec!["web"], vec!["agent"]] {
+        #[cfg(feature = "server")]
+        for service in service_commands() {
             assert_help_order(
-                &help(&path, "--help"),
+                &help(&[service], "--help"),
                 &[
                     "Service:", "--bind", "--port", "Device:", "Retries:", "Help:",
                 ],
@@ -687,7 +700,9 @@ mod tests {
             vec!["interactive"],
             vec!["device", "test"],
             vec!["config", "fetch"],
+            #[cfg(feature = "web")]
             vec!["web"],
+            #[cfg(feature = "agent")]
             vec!["agent"],
         ] {
             let text = help(&path, "--help");
@@ -986,8 +1001,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "server")]
     fn ssh_and_service_ports_are_independent() {
-        for service in ["web", "agent"] {
+        for service in service_commands() {
             for (listen_port, ssh_port) in [("--port", "--ssh-port"), ("-p", "-P")] {
                 let cli = Cli::try_parse_from(["rauto", service, listen_port, "8124"]).unwrap();
                 assert_eq!(cli.global_opts.port, None);
@@ -996,7 +1012,10 @@ mod tests {
                         .unwrap();
                 assert_eq!(cli.global_opts.port, Some(2222));
                 match cli.command {
+                    Commands::Serve(args) => assert_eq!(args.port, 8124),
+                    #[cfg(feature = "web")]
                     Commands::Web(args) => assert_eq!(args.port, 8124),
+                    #[cfg(feature = "agent")]
                     Commands::Agent(args) => assert_eq!(args.port, 8124),
                     _ => unreachable!(),
                 }

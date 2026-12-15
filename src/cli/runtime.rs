@@ -1,77 +1,10 @@
-use crate::cli::{GlobalOpts, RecordLevelOpt};
+use crate::application::connection::{EffectiveConnection, manager_retry_policy};
+use crate::cli::GlobalOpts;
 use crate::config::connection_store::{SavedConnection, load_connection, save_connection};
-use crate::config::history_store::{self, HistoryBinding};
-use crate::config::linux_shell::LinuxShellFlavor;
-use crate::config::session_recording;
-use crate::config::ssh_security::{SshSecurityProfile, connection_security_options};
 use crate::config::template_loader::AUTODETECT_DEVICE_PROFILE;
-use crate::domain::device::DeviceEncoding;
 use anyhow::Result;
-use rneter::device::DeviceHandler;
-use rneter::session::{
-    ConnectionRequest as ManagerConnectionRequest, DetectRequest, ExecutionContext, RetryPolicy,
-    SessionRecordLevel, SshAuthMethod,
-};
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
-use tracing::{error, info, warn};
-
-pub(crate) fn manager_connection_request(
-    username: String,
-    host: String,
-    port: u16,
-    auth: SshAuthMethod,
-    enable_password: Option<String>,
-    handler: DeviceHandler,
-    output_encoding: DeviceEncoding,
-) -> ManagerConnectionRequest {
-    ManagerConnectionRequest::new_with_auth(username, host, port, auth, enable_password, handler)
-        .with_output_encoding(output_encoding.to_text_encoding())
-}
-
-pub(crate) fn manager_execution_context_with_security(
-    sys: Option<String>,
-    ssh_security: SshSecurityProfile,
-    connect_timeout_secs: Option<u64>,
-) -> ExecutionContext {
-    let context = ExecutionContext::new()
-        .with_security_options(connection_security_options(ssh_security))
-        .with_sys(sys);
-    match connect_timeout_secs {
-        Some(timeout_secs) => context.with_connect_timeout_secs(timeout_secs),
-        None => context,
-    }
-}
-
-pub(crate) fn manager_retry_policy(opts: &GlobalOpts) -> RetryPolicy {
-    RetryPolicy::new(opts.session_retries)
-        .with_backoff(
-            Duration::from_millis(opts.retry_initial_backoff_ms),
-            Duration::from_millis(opts.retry_max_backoff_ms),
-        )
-        .with_authentication_retries(opts.retry_authentication_errors)
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct EffectiveConnection {
-    pub(crate) connection_name: Option<String>,
-    pub(crate) credential_id: Option<String>,
-    pub(crate) host: String,
-    pub(crate) username: String,
-    pub(crate) auth: SshAuthMethod,
-    pub(crate) password: String,
-    pub(crate) port: u16,
-    pub(crate) connect_timeout_secs: Option<u64>,
-    pub(crate) enable_password: Option<String>,
-    pub(crate) ssh_security: SshSecurityProfile,
-    pub(crate) linux_shell_flavor: Option<LinuxShellFlavor>,
-    pub(crate) output_encoding: DeviceEncoding,
-    pub(crate) device_profile: String,
-    pub(crate) vars: serde_json::Value,
-    pub(crate) force_autodetect: bool,
-    pub(crate) retry_policy: RetryPolicy,
-}
 
 pub(crate) fn resolve_effective_connection(opts: &GlobalOpts) -> Result<EffectiveConnection> {
     let saved = if let Some(name) = &opts.connection {
@@ -156,6 +89,7 @@ pub(crate) fn resolve_effective_connection(opts: &GlobalOpts) -> Result<Effectiv
         .or_else(|| saved.as_ref().and_then(|s| s.enable_password.clone()));
 
     Ok(EffectiveConnection {
+        engine: crate::Engine::default(),
         connection_name: opts
             .connection
             .clone()
@@ -174,33 +108,8 @@ pub(crate) fn resolve_effective_connection(opts: &GlobalOpts) -> Result<Effectiv
         device_profile,
         vars,
         force_autodetect: opts.force_autodetect,
-        retry_policy: manager_retry_policy(opts),
+        retry_policy: manager_retry_policy(&opts.clone().into()),
     })
-}
-
-pub(crate) async fn resolve_autodetect_connection(
-    mut conn: EffectiveConnection,
-) -> Result<EffectiveConnection> {
-    let request = DetectRequest::new_with_auth(
-        conn.username.clone(),
-        conn.host.clone(),
-        conn.port,
-        conn.auth.clone(),
-    )
-    .with_output_encoding(conn.output_encoding.to_text_encoding());
-    let context =
-        manager_execution_context_with_security(None, conn.ssh_security, conn.connect_timeout_secs);
-    (conn.device_profile, conn.linux_shell_flavor) =
-        crate::application::autodetect::resolve_connection_profile(
-            request,
-            conn.enable_password.clone(),
-            context,
-            conn.device_profile,
-            conn.linux_shell_flavor,
-            conn.force_autodetect,
-        )
-        .await?;
-    Ok(conn)
 }
 
 pub(crate) fn maybe_save_connection_profile(
@@ -251,119 +160,5 @@ pub(crate) fn read_required_text_input(
             "choose either --file or --content, not both"
         )),
         (None, None) => Err(anyhow::anyhow!("one of --file or --content is required")),
-    }
-}
-
-pub(crate) fn to_record_level(level: RecordLevelOpt) -> SessionRecordLevel {
-    match level {
-        RecordLevelOpt::KeyEventsOnly => SessionRecordLevel::KeyEventsOnly,
-        RecordLevelOpt::Full => SessionRecordLevel::Full,
-    }
-}
-
-pub(crate) fn record_level_name(level: RecordLevelOpt) -> &'static str {
-    match level {
-        RecordLevelOpt::KeyEventsOnly => "key-events-only",
-        RecordLevelOpt::Full => "full",
-    }
-}
-
-pub(crate) fn normalize_recording_jsonl_for_cli_level(
-    jsonl: &str,
-    level: RecordLevelOpt,
-) -> String {
-    if !matches!(level, RecordLevelOpt::KeyEventsOnly) {
-        return jsonl.to_string();
-    }
-    match session_recording::command_output_only_jsonl(jsonl) {
-        Ok(value) => value,
-        Err(err) => {
-            warn!(
-                "failed to apply audit recording filter, fallback to raw jsonl: {}",
-                err
-            );
-            jsonl.to_string()
-        }
-    }
-}
-
-pub(crate) fn persist_auto_recording_history_jsonl(
-    jsonl: &str,
-    conn: &EffectiveConnection,
-    operation: &str,
-    command_label: &str,
-    mode: Option<&str>,
-    record_level: RecordLevelOpt,
-) -> Result<()> {
-    let jsonl = normalize_recording_jsonl_for_cli_level(jsonl, record_level);
-    let result = history_store::save_recording(
-        HistoryBinding {
-            connection_name: conn.connection_name.as_deref(),
-            host: &conn.host,
-            port: conn.port,
-            username: &conn.username,
-            device_profile: &conn.device_profile,
-        },
-        operation,
-        command_label,
-        mode,
-        record_level_name(record_level),
-        &jsonl,
-    );
-    match result {
-        Ok(entry) => {
-            info!(
-                "Auto-saved recording history: {} -> {}",
-                entry.connection_key, entry.record_path
-            );
-        }
-        Err(e) => {
-            error!("Failed to auto-save recording history: {}", e);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{manager_execution_context_with_security, manager_retry_policy};
-    use crate::cli::GlobalOpts;
-    use crate::config::ssh_security::SshSecurityProfile;
-    use std::time::Duration;
-
-    #[test]
-    fn manager_execution_context_applies_optional_connect_timeout() {
-        let default_context =
-            manager_execution_context_with_security(None, SshSecurityProfile::default(), None);
-        assert_eq!(default_context.connect_timeout, Duration::from_secs(60));
-
-        let custom_context =
-            manager_execution_context_with_security(None, SshSecurityProfile::default(), Some(23));
-        assert_eq!(custom_context.connect_timeout, Duration::from_secs(23));
-    }
-
-    #[test]
-    fn manager_retry_policy_maps_global_execution_options() {
-        let opts = GlobalOpts {
-            host: None,
-            port: None,
-            ssh_security: None,
-            linux_shell_flavor: None,
-            device_profile: None,
-            force_autodetect: false,
-            session_retries: 3,
-            retry_initial_backoff_ms: 25,
-            retry_max_backoff_ms: 400,
-            retry_authentication_errors: true,
-            connection: None,
-            credential: None,
-            save_connection: None,
-        };
-
-        let policy = manager_retry_policy(&opts);
-        assert_eq!(policy.max_retries, 3);
-        assert_eq!(policy.initial_backoff, Duration::from_millis(25));
-        assert_eq!(policy.max_backoff, Duration::from_millis(400));
-        assert!(policy.retry_authentication_errors);
     }
 }

@@ -1,3 +1,5 @@
+use crate::application::device_discovery::import_device_discovery_run_results;
+use crate::application::state::AppState;
 use crate::cli::DiscoveryStatusFilter;
 use crate::cli::discovery::{
     default_discovery_connection_name, discovery_result_can_import, discovery_result_key,
@@ -5,11 +7,9 @@ use crate::cli::discovery::{
 };
 use crate::config::connection_store;
 use crate::config::device_discovery_store::{self, DiscoveryResultRecord};
-use crate::web::handlers::import_device_discovery_run_results;
-use crate::web::models::{
+use crate::interfaces::api::models::{
     DiscoveryRunDetailResponse, ImportDiscoveryResultItem, ImportDiscoveryResultsRequest,
 };
-use crate::web::state::AppState;
 use anyhow::{Context, Result};
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

@@ -36,10 +36,12 @@ pub fn list_backups() -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+#[cfg(feature = "server")]
 pub fn backup_path_by_name(name: &str) -> Result<PathBuf> {
     backup_path_by_name_in(&backups_dir(), name)
 }
 
+#[cfg(any(test, feature = "server"))]
 fn backup_path_by_name_in(root: &Path, name: &str) -> Result<PathBuf> {
     let trimmed = name.trim();
     if trimmed.is_empty() {

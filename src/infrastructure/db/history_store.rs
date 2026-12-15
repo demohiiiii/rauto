@@ -83,6 +83,7 @@ pub fn list_history(limit: usize) -> Result<Vec<HistoryEntry>> {
     })
 }
 
+#[cfg(any(feature = "server", test))]
 pub fn list_history_by_temporary_device(
     host: &str,
     port: u16,
@@ -113,6 +114,7 @@ pub fn list_history_by_temporary_device(
     })
 }
 
+#[cfg(any(feature = "server", test))]
 pub fn list_history_devices() -> Result<Vec<HistoryEntry>> {
     db::run_sync(async move {
         let rows = sqlx::query(
@@ -246,27 +248,6 @@ pub fn list_history_by_key(key: &str, limit: usize) -> Result<Vec<HistoryEntry>>
             sqlx::query(sql).bind(key).fetch_all(db::pool()).await?
         };
         Ok(rows.into_iter().map(row_to_history_entry).collect())
-    })
-}
-
-pub fn load_recording_jsonl_by_key(key: &str, id: &str) -> Result<Option<String>> {
-    let safe_id = slug(id);
-    if safe_id.is_empty() {
-        return Ok(None);
-    }
-
-    db::run_sync(async move {
-        let row = sqlx::query(
-            "SELECT record_jsonl FROM history_entries WHERE connection_key = ? AND id = ?",
-        )
-        .bind(key)
-        .bind(&safe_id)
-        .fetch_optional(db::pool())
-        .await?;
-        Ok(row.and_then(|row| {
-            let jsonl = row.get::<String, _>("record_jsonl");
-            if jsonl.is_empty() { None } else { Some(jsonl) }
-        }))
     })
 }
 

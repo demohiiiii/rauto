@@ -59,17 +59,17 @@ pub fn redact_preview_json(value: &mut Value, context: &Value) {
     let mut secrets = Vec::new();
     collect_sensitive_strings(context, None, &mut secrets);
     collect_sensitive_strings(value, None, &mut secrets);
-    redact_preview_json_with_secrets(value, &secrets, "******");
-}
-
-pub(crate) fn redact_preview_json_with_secrets(value: &mut Value, secrets: &[String], mask: &str) {
-    let mut secrets = secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .collect::<Vec<_>>();
     secrets.sort_by_key(|secret| Reverse(secret.len()));
     secrets.dedup();
-    redact_preview_strings(value, &secrets, mask, false);
+    redact_preview_strings(value, &|text| {
+        for secret in &secrets {
+            *text = text.replace(secret, "******");
+        }
+    });
+}
+
+pub(crate) fn redact_preview_strings(value: &mut Value, redact: &impl Fn(&mut String)) {
+    visit_preview_strings(value, redact, false);
 }
 
 fn is_preview_structure_field(key: &str, value: &Value) -> bool {
@@ -85,21 +85,12 @@ fn is_preview_structure_field(key: &str, value: &Value) -> bool {
     )
 }
 
-fn redact_preview_strings(
-    value: &mut Value,
-    secrets: &[&String],
-    mask: &str,
-    parameter_data: bool,
-) {
+fn visit_preview_strings(value: &mut Value, redact: &impl Fn(&mut String), parameter_data: bool) {
     match value {
-        Value::String(text) => {
-            for secret in secrets {
-                *text = text.replace(secret.as_str(), mask);
-            }
-        }
+        Value::String(text) => redact(text),
         Value::Array(values) => values
             .iter_mut()
-            .for_each(|value| redact_preview_strings(value, secrets, mask, parameter_data)),
+            .for_each(|value| visit_preview_strings(value, redact, parameter_data)),
         Value::Object(values) => {
             for (key, value) in values {
                 // Parameter maps may use the same keys as protocol selectors.
@@ -112,7 +103,7 @@ fn redact_preview_strings(
                 if !parameter_data && is_preview_structure_field(key, value) {
                     continue;
                 }
-                redact_preview_strings(value, secrets, mask, parameter_data);
+                visit_preview_strings(value, redact, parameter_data);
             }
         }
         _ => {}

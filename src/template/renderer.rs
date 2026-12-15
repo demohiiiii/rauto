@@ -18,19 +18,21 @@ impl Renderer<'static> {
 
 impl<'a> Renderer<'a> {
     pub fn render_file(&self, template_name: &str, context: Value) -> Result<String> {
-        self.inner.render_file(template_name, context)
+        self.inner
+            .render_file(template_name, context)
+            .map_err(Into::into)
     }
 
     pub fn render_string(&self, template_str: &str, context: Value) -> Result<String> {
-        self.inner.render_string(template_str, context)
+        self.inner
+            .render_string(template_str, context)
+            .map_err(Into::into)
     }
 
     pub fn render_json_value(&self, input: &Value, context: &Value) -> Result<Value> {
-        crate::domain::execution::workflow_template::render_json_template_value(
-            input,
-            context,
-            &self.inner,
-        )
+        self.inner
+            .render_json_value(input, context)
+            .map_err(Into::into)
     }
 
     pub fn render_orchestration_plan(

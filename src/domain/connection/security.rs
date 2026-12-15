@@ -1,7 +1,7 @@
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum SshSecurityProfile {
     Secure,
@@ -9,7 +9,7 @@ pub enum SshSecurityProfile {
     #[default]
     LegacyCompatible,
     #[cfg(test)]
-    #[value(skip)]
+    #[cfg_attr(feature = "cli", value(skip))]
     TestNoCheck,
 }
 

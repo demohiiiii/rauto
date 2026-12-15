@@ -1,6 +1,6 @@
 <!-- FOR AI AGENTS - Human readability is a side effect, not a goal -->
 <!-- Managed by agent: keep project facts synchronized with the repository -->
-<!-- Last verified: 2026-09-02 -->
+<!-- Last verified: 2026-12-15 -->
 
 # AGENTS.md
 
@@ -12,7 +12,8 @@
 ## Scope
 
 These instructions apply to the entire repository. This repository is one Rust
-package that builds the `rauto` binary and embeds a Svelte frontend. It is not a
+package with a core SDK and a `cli`-gated binary. Both `web` and `agent` enable
+`cli` and `server`. The default build includes all four features. It is not a
 Cargo workspace. Keep domain boundaries as modules and folders unless the user
 explicitly requests a packaging change.
 
@@ -20,6 +21,7 @@ explicitly requests a packaging change.
 
 | Area                   | Path                                                                        | Responsibility                                                          |
 | ---------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Rust library           | `src/lib.rs`, `src/engine.rs`, `src/web/embedded.rs`                         | Template rendering, device execution, optional embedded service         |
 | Backend domain         | `src/domain/`                                                               | Business models, invariants, validation, and domain services            |
 | Backend application    | `src/application/`, `src/cli/`, `src/web/`, `src/agent/`, `src/orchestrator/`, `src/scheduler/` | Use-case coordination and runtime adapters                              |
 | Backend infrastructure | `src/infrastructure/`                                                       | SQLite, repositories, keyring, encryption, and external adapters        |
@@ -183,6 +185,8 @@ Install dependencies with `npm ci` when `node_modules/` is unavailable.
 | Repository format check   | `npm run format:check`                                              |
 | Rust lint                 | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
 | Rust tests                | `cargo test --locked --all-targets`                                 |
+| Library-only tests        | `cargo test --locked --no-default-features`                          |
+| Embedded service tests    | `cargo test --locked --no-default-features --features server --test embedded` |
 
 Before finishing a frontend-only change, run type checking, relevant tests, the
 full frontend test suite when feasible, the production build, format checking,

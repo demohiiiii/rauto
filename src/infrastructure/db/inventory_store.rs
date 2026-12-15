@@ -165,55 +165,6 @@ mod tests {
     use crate::infrastructure::db::connection_store::{SavedConnection, save_connection};
     use anyhow::Result;
     use serde_json::json;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> Result<Self> {
-            let guard = TEST_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("test env lock poisoned");
-            let root = std::env::temp_dir().join(format!(
-                "rauto-inventory-store-test-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            fs::create_dir_all(&root)?;
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-                _guard: guard,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
-    }
 
     fn sample_connection(
         host: &str,
@@ -254,7 +205,7 @@ mod tests {
 
     #[test]
     fn inventory_group_crud_roundtrip() -> Result<()> {
-        let _env_guard = TestEnvGuard::new()?;
+        let _env_guard = db::isolated_test_db();
         db::init_sync()?;
         save_connection(
             "edge-01",
@@ -290,7 +241,7 @@ mod tests {
 
     #[test]
     fn upsert_group_rejects_unknown_saved_connection() -> Result<()> {
-        let _env_guard = TestEnvGuard::new()?;
+        let _env_guard = db::isolated_test_db();
         db::init_sync()?;
 
         let err = super::upsert_group(

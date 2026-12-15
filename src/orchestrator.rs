@@ -1,10 +1,10 @@
-use crate::cli::{GlobalOpts, JsonTemplateCommands, RecordLevelOpt};
-use crate::config::content_store;
+use crate::application::options::ConnectionDefaults;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::SshSecurityProfile;
 use crate::domain::orchestration::{
-    action_kind_name, action_summary, build_job_result, build_stage_result, job_name,
+    action_kind_name, build_job_result, build_stage_result, job_name,
 };
+use crate::interfaces::api::models::RecordLevel;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +14,7 @@ use std::sync::Arc;
 mod execution;
 mod execution_actions;
 mod preview;
+#[cfg(any(feature = "cli", test))]
 mod render;
 mod targets;
 mod template_resolver;
@@ -26,6 +27,7 @@ pub use crate::domain::orchestration::{
     OrchestrationStage, StageExecutionResult, StageStatus, StageStrategy, TargetExecutionResult,
     TargetStatus, TxWorkflowAction,
 };
+#[cfg(feature = "cli")]
 pub(crate) use render::{render_execution_result, render_plan};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,86 +57,11 @@ struct ActionExecutionOutcome {
 
 pub type OrchestrationEventHook = Arc<dyn Fn(OrchestrationRuntimeEvent) + Send + Sync>;
 
-pub fn run_orchestration_template_command(cmd: JsonTemplateCommands) -> Result<()> {
-    match cmd {
-        JsonTemplateCommands::List => {
-            let items = content_store::list_orchestration_templates()?;
-            if items.is_empty() {
-                println!("-");
-            } else {
-                for item in items {
-                    println!("- {}", item.name);
-                }
-            }
-        }
-        JsonTemplateCommands::Show { name } => {
-            let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
-            let stored =
-                content_store::load_orchestration_template(&safe_name)?.ok_or_else(|| {
-                    anyhow::anyhow!("orchestration template '{}' not found", safe_name)
-                })?;
-            println!("{}", stored.content);
-        }
-        JsonTemplateCommands::Create {
-            name,
-            file,
-            content,
-        } => {
-            let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
-            let body = crate::cli::json_templates::read_json_template_body(
-                crate::cli::json_templates::JsonTemplateKind::Orchestration,
-                file,
-                content,
-            )?;
-            let created = content_store::create_orchestration_template(&safe_name, &body)?;
-            if !created {
-                return Err(anyhow::anyhow!(
-                    "orchestration template '{}' already exists",
-                    safe_name
-                ));
-            }
-            println!("Created orchestration template '{}'", safe_name);
-        }
-        JsonTemplateCommands::Update {
-            name,
-            file,
-            content,
-        } => {
-            let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
-            let body = crate::cli::json_templates::read_json_template_body(
-                crate::cli::json_templates::JsonTemplateKind::Orchestration,
-                file,
-                content,
-            )?;
-            let updated = content_store::update_orchestration_template(&safe_name, &body)?;
-            if !updated {
-                return Err(anyhow::anyhow!(
-                    "orchestration template '{}' not found",
-                    safe_name
-                ));
-            }
-            println!("Updated orchestration template '{}'", safe_name);
-        }
-        JsonTemplateCommands::Delete { name } => {
-            let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
-            let deleted = content_store::delete_orchestration_template(&safe_name)?;
-            if !deleted {
-                return Err(anyhow::anyhow!(
-                    "orchestration template '{}' not found",
-                    safe_name
-                ));
-            }
-            println!("Deleted orchestration template '{}'", safe_name);
-        }
-    }
-    Ok(())
-}
-
 pub async fn execute_loaded_plan_with_events(
     plan: &OrchestrationPlan,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<OrchestrationExecutionResult> {
     execution::execute_plan(plan, plan_root, opts, record_level, event_hook).await

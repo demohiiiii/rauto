@@ -1,10 +1,13 @@
-pub(crate) use crate::agent::registration::{AsyncErrorReportInput, current_agent_name};
+#[cfg(feature = "agent")]
+pub(crate) use crate::agent::registration::AsyncErrorReportInput;
 pub(crate) use crate::application::error::ApiError;
+pub(crate) use crate::application::state::current_agent_name;
+#[cfg(feature = "server")]
+pub(crate) use crate::application::state::merge_connection_options;
 pub(crate) use crate::application::state::{
-    AppState, ResolvedConnection, apply_session_retry_options, merge_connection_options,
-    resolve_autodetect_connection,
+    AppState, ResolvedConnection, apply_session_retry_options, resolve_autodetect_connection,
 };
-pub(crate) use crate::cli::RecordLevelOpt;
+pub(crate) use crate::application::storage;
 pub(crate) use crate::config::interactive_template::{
     InteractiveTemplate, build_interactive_runtime, parse_interactive_template,
     resolve_interactive_runtime_default_mode,
@@ -22,41 +25,48 @@ pub(crate) use crate::config::{connection_store, content_store, task_store};
 pub(crate) use crate::config::{history_store, history_store::HistoryBinding};
 pub(crate) use crate::device::DeviceClient;
 pub(crate) use crate::interfaces::api::models::{
-    ApiResponse, AsyncTaskAcceptedResponse, CommandResult, ConfigBatchFetchRequest,
-    ConfigBatchFetchResponse, ConfigFetchRequest, ConfigFetchResponse, ConfigFetchTargetResponse,
-    ConnectionRequest, ExecBatchExecuteRequest, ExecBatchExecuteResponse, ExecBatchTargetResponse,
-    ExecRequest, ExecResponse, ExecuteInteractiveRequest, ExecuteInteractiveResponse,
+    ApiResponse, CommandResult, ConfigBatchFetchRequest, ConfigBatchFetchResponse,
+    ConfigFetchRequest, ConfigFetchResponse, ConfigFetchTargetResponse, ConnectionRequest,
+    ExecBatchExecuteRequest, ExecBatchExecuteResponse, ExecBatchTargetResponse, ExecRequest,
+    ExecResponse, ExecuteInteractiveRequest, ExecuteInteractiveResponse,
     ExecuteOrchestrationRequest, ExecuteOrchestrationResponse, ExecuteTemplateRequest,
     ExecuteTemplateResponse, ExecuteTxWorkflowRequest, ExecuteTxWorkflowResponse,
     ExecuteUploadRequest, ExecuteUploadResponse, InteractiveBatchExecuteRequest,
-    InteractiveBatchExecuteResponse, InteractiveBatchTargetResponse, RecordLevel, RenderRequest,
-    RenderResponse, SessionRetryOptions, ShowBatchExecuteRequest, ShowBatchExecuteResponse,
-    ShowBatchTargetResponse, ShowExecuteRequest, ShowExecuteResponse, ShowObjectEntry,
-    ShowObjectsResponse, TaskEvent,
+    InteractiveBatchExecuteResponse, InteractiveBatchTargetResponse, RecordLevel,
+    SessionRetryOptions, ShowBatchExecuteRequest, ShowBatchExecuteResponse,
+    ShowBatchTargetResponse, ShowExecuteRequest, ShowExecuteResponse, TaskEvent,
 };
+#[cfg(feature = "server")]
+pub(crate) use crate::interfaces::api::models::{RenderRequest, RenderResponse};
+#[cfg(any(feature = "server", test))]
+pub(crate) use crate::interfaces::api::models::{ShowObjectEntry, ShowObjectsResponse};
 pub(crate) use crate::manager_connection_request;
 pub(crate) use crate::orchestrator;
 pub(crate) use crate::task::{
     TaskCallback, TaskEventLevel, TaskEventType, TaskOperation, TaskResultEnvelope,
     TaskResultOutcome, TaskStatus, build_error_result_summary, build_result_summary,
-    extract_result_summary, result_counts, result_counts_with_skipped, task_name_to_operation,
-    task_result_with_counts, task_result_with_details, task_result_with_recording,
+    extract_result_summary, result_counts, result_counts_with_skipped, task_result_with_counts,
+    task_result_with_details, task_result_with_recording,
 };
 pub(crate) use crate::template::renderer::Renderer;
-pub(crate) use crate::web::storage;
 pub(crate) use chrono::Utc;
 pub(crate) use rneter::session::{
-    Command, CommandDynamicParams, CommandInteraction, MANAGER, MultilineMode, SessionEvent,
-    SessionRecordEntry, SessionRecordLevel, SessionRecorder,
+    Command, CommandDynamicParams, CommandInteraction, MultilineMode, SessionRecordLevel,
+    SessionRecorder,
 };
+#[cfg(feature = "agent")]
+pub(crate) use rneter::session::{SessionEvent, SessionRecordEntry};
 pub(crate) use serde::Serialize;
 pub(crate) use serde_json::{Value, json};
-pub(crate) use std::collections::{BTreeSet, HashMap};
-pub(crate) use std::future::Future;
+pub(crate) use std::collections::BTreeSet;
+#[cfg(feature = "agent")]
+pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::PathBuf;
 pub(crate) use std::sync::Arc;
 pub(crate) use std::time::Instant;
+#[cfg(feature = "agent")]
 pub(crate) use tokio::sync::oneshot;
+#[cfg(feature = "agent")]
 pub(crate) use tokio::task::JoinHandle;
 pub(crate) use tracing::warn;
 
@@ -80,17 +90,22 @@ pub(crate) use standard::execute_template_with_error_policy;
 pub(crate) use tx_workflow::execute_tx_workflow_with_input_mode;
 
 use crate::application::netfact::collect::CollectionPlan;
-pub(crate) use config_fetch::{execute_config_fetch_request, execute_scheduled_config_batch};
+pub(crate) use config_fetch::execute_config_fetch_request;
+#[cfg(feature = "server")]
+pub(crate) use config_fetch::execute_scheduled_config_batch;
 pub use config_fetch::{fetch_config, fetch_config_batch};
 pub use interactive_upload::{execute_interactive, execute_interactive_batch, execute_upload};
+#[cfg(feature = "server")]
 pub use orchestration::execute_orchestration;
+#[cfg(feature = "server")]
 pub(crate) use orchestration::execute_scheduled_orchestration;
 pub(crate) use standard::execute_show_with_plan;
-pub use standard::{
-    ShowObjectsQuery, exec_command, execute_exec_batch, execute_show, execute_show_batch,
-    execute_template, list_show_objects, render_template,
-};
+#[cfg(feature = "server")]
+pub use standard::{ShowObjectsQuery, execute_template, list_show_objects, render_template};
+pub use standard::{exec_command, execute_exec_batch, execute_show, execute_show_batch};
+#[cfg(feature = "server")]
 pub(crate) use tx_workflow::execute_scheduled_tx_workflow;
+#[cfg(feature = "server")]
 pub use tx_workflow::execute_tx_workflow;
 
 /// Stage and message prefix used for the terminal "failed" task event.
@@ -179,7 +194,7 @@ fn finish_reported_task<T: Serialize>(
     envelope_result
 }
 
-/// Runs a MANAGER-backed execution, optionally with live session recording,
+/// Runs a pooled execution, optionally with live session recording,
 /// and returns the execution result plus the recording JSONL when the caller
 /// requested a record level. Shared by the tx block and tx workflow handlers.
 async fn run_recorded_manager_execution<R, F>(
@@ -187,7 +202,7 @@ async fn run_recorded_manager_execution<R, F>(
     task_ctx: &Option<TaskReportContext>,
     conn: &ResolvedConnection,
     record_level: Option<RecordLevel>,
-    recording_plan: RecordingEventPlan,
+    #[cfg(feature = "agent")] recording_plan: RecordingEventPlan,
     history: RecordedHistory<'_>,
     execute: F,
 ) -> Result<(R, Option<String>), ApiError>
@@ -198,7 +213,7 @@ where
         Option<SessionRecorder>,
     ) -> Result<R, ApiError>,
 {
-    let _lease = crate::application::limits::ExecutionLease::acquire(&conn.host, conn.port).await;
+    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
     let requested_record_level = to_record_level(record_level);
     let live_record_level = if task_ctx.is_some() {
         requested_record_level.or(Some(SessionRecordLevel::KeyEventsOnly))
@@ -224,6 +239,7 @@ where
             &conn.auth,
             conn.enable_password.as_deref(),
         );
+        #[cfg(feature = "agent")]
         let forwarder = spawn_recording_event_forwarder(state, task_ctx, &recorder, recording_plan);
         let execution_result = execute(
             request,
@@ -232,8 +248,9 @@ where
             Some(recorder.clone()),
         )
         .await;
-        let expected_entries = recorder.entries().map_err(ApiError::from)?.len();
+        #[cfg(feature = "agent")]
         if let Some(forwarder) = forwarder {
+            let expected_entries = recorder.position().map_err(ApiError::from)?;
             forwarder.finish(expected_entries).await;
         }
         let result = execution_result?;
@@ -309,28 +326,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    use crate::cli::GlobalOpts;
+    use crate::application::options::ConnectionDefaults;
 
     fn unmanaged_state() -> Arc<AppState> {
-        AppState::new(
-            GlobalOpts {
-                credential: None,
-                host: None,
-                port: None,
-                ssh_security: None,
-                linux_shell_flavor: None,
-                device_profile: None,
-                force_autodetect: false,
-                session_retries: 0,
-                retry_initial_backoff_ms: 200,
-                retry_max_backoff_ms: 2000,
-                retry_authentication_errors: false,
-                connection: None,
-                save_connection: None,
-            },
-            None,
-            None,
-        )
+        AppState::new(ConnectionDefaults::default())
     }
 
     #[tokio::test]

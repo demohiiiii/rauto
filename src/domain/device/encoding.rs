@@ -1,20 +1,20 @@
 use anyhow::{Result, anyhow};
-use clap::ValueEnum;
 use rneter::session::TextEncoding;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceEncoding {
     #[default]
-    #[value(alias = "utf-8")]
+    #[cfg_attr(feature = "cli", value(alias = "utf-8"))]
     Utf8,
-    #[value(alias = "gb-2312")]
+    #[cfg_attr(feature = "cli", value(alias = "gb-2312"))]
     Gb2312,
     Gbk,
-    #[value(alias = "gb-18030")]
+    #[cfg_attr(feature = "cli", value(alias = "gb-18030"))]
     Gb18030,
 }
 

@@ -1,13 +1,13 @@
-use crate::application::limits::ExecutionLease;
 use crate::config::autodetect_cache;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::template_loader;
 use anyhow::Result;
-use rneter::session::{DetectRequest, ExecutionContext, MANAGER};
+use rneter::session::{DetectRequest, ExecutionContext};
 use rneter::templates::DetectConnectPolicy;
 use tracing::{info, warn};
 
 pub(crate) async fn resolve_connection_profile(
+    engine: &crate::Engine,
     request: DetectRequest,
     enable_password: Option<String>,
     context: ExecutionContext,
@@ -42,8 +42,9 @@ pub(crate) async fn resolve_connection_profile(
         }
     }
 
-    let _lease = ExecutionLease::acquire(&host, port).await;
-    let connected = MANAGER
+    let _lease = engine.acquire(&host, port).await;
+    let connected = engine
+        .manager
         .autodetect_and_connect_with_templates_and_context(
             request,
             enable_password,
@@ -86,7 +87,7 @@ pub(crate) async fn resolve_connection_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime::EffectiveConnection;
+    use crate::EffectiveConnection;
     use crate::config::ssh_security::SshSecurityProfile;
     use crate::infrastructure::db;
     use rneter::testkit::{DevicePersona, FakeSshDevice};
@@ -107,7 +108,9 @@ mod tests {
         let password = persona.password.clone();
         let device = FakeSshDevice::spawn(persona).await?;
         let conn = EffectiveConnection {
+            engine: crate::Engine::default(),
             connection_name: None,
+            #[cfg(feature = "cli")]
             credential_id: None,
             host: "127.0.0.1".into(),
             username,
@@ -122,9 +125,10 @@ mod tests {
             device_profile: "autodetect".into(),
             vars: serde_json::json!({}),
             force_autodetect: true,
+            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         };
-        let lease = ExecutionLease::acquire(&conn.host, conn.port).await;
+        let lease = conn.engine.acquire(&conn.host, conn.port).await;
         // Exercise the same entry point used by orchestration and compensation.
         let mut detect = Box::pin(crate::resolve_autodetect_connection(conn));
         assert!(
@@ -139,7 +143,7 @@ mod tests {
         let commands = device.received_commands();
         assert!(!commands.is_empty());
 
-        let _lease = ExecutionLease::acquire(&resolved.host, resolved.port).await;
+        let _lease = resolved.engine.acquire(&resolved.host, resolved.port).await;
         resolved.device_profile = "autodetect".into();
         resolved.force_autodetect = false;
         let cached = tokio::time::timeout(

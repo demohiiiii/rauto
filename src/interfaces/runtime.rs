@@ -1,8 +1,16 @@
 //! Authenticated loopback-only control plane, separate from browser login.
+#[cfg(feature = "server")]
 use crate::application::{dispatch, error::ApiError, state::AppState};
-use crate::infrastructure::runtime::{PROTOCOL_VERSION, RuntimeInfo, RuntimeLock, new_id};
-use crate::interfaces::api::models::{ExecutionReply, ExecutionRequest};
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "server")]
+use crate::infrastructure::runtime::new_id;
+use crate::infrastructure::runtime::{PROTOCOL_VERSION, RuntimeInfo, RuntimeLock};
+#[cfg(feature = "cli")]
+use crate::interfaces::api::models::ExecutionReply;
+use crate::interfaces::api::models::ExecutionRequest;
+use anyhow::Result;
+#[cfg(feature = "cli")]
+use anyhow::{Context, bail};
+#[cfg(feature = "server")]
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -12,21 +20,28 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+#[cfg(feature = "server")]
 use std::sync::Arc;
+#[cfg(feature = "cli")]
 use std::time::Duration;
+#[cfg(feature = "server")]
 use subtle::ConstantTimeEq;
+#[cfg(feature = "server")]
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "server")]
 #[derive(Clone)]
 struct ControlState {
     info: RuntimeInfo,
     app: Arc<AppState>,
 }
 
+#[cfg(feature = "server")]
 pub struct RuntimeServer {
     http: JoinHandle<()>,
 }
 
+#[cfg(feature = "server")]
 impl RuntimeServer {
     pub async fn start(state: Arc<AppState>, lock: &RuntimeLock) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -63,6 +78,7 @@ impl RuntimeServer {
     }
 }
 
+#[cfg(feature = "server")]
 fn control_router(state: ControlState) -> Router {
     Router::new()
         .route("/runtime", get(identity))
@@ -72,6 +88,7 @@ fn control_router(state: ControlState) -> Router {
         .with_state(state)
 }
 
+#[cfg(feature = "server")]
 async fn authenticate(State(state): State<ControlState>, request: Request, next: Next) -> Response {
     let expected = format!("Bearer {}", state.info.token);
     let supplied = request
@@ -85,12 +102,14 @@ async fn authenticate(State(state): State<ControlState>, request: Request, next:
     next.run(request).await
 }
 
+#[cfg(feature = "server")]
 async fn identity(State(state): State<ControlState>) -> Json<serde_json::Value> {
     Json(
         serde_json::json!({ "protocol": state.info.protocol, "instance_id": state.info.instance_id }),
     )
 }
 
+#[cfg(feature = "server")]
 async fn execute(
     State(state): State<ControlState>,
     Json(request): Json<ExecutionRequest>,
@@ -109,12 +128,14 @@ async fn execute(
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+#[cfg(feature = "cli")]
 #[derive(Clone)]
 pub struct RuntimeClient {
     client: reqwest::Client,
     info: RuntimeInfo,
 }
 
+#[cfg(feature = "cli")]
 impl RuntimeClient {
     pub fn new(info: RuntimeInfo) -> Result<Self> {
         Ok(Self {
@@ -175,11 +196,13 @@ impl RuntimeClient {
     }
 }
 
+#[cfg(feature = "cli")]
 pub enum ExecutionBackend {
     Local(RuntimeLock),
     Service(RuntimeClient),
 }
 
+#[cfg(feature = "cli")]
 pub async fn discover(home: &std::path::Path) -> Result<ExecutionBackend> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -201,6 +224,7 @@ pub async fn discover(home: &std::path::Path) -> Result<ExecutionBackend> {
     }
 }
 
+#[cfg(feature = "cli")]
 pub async fn acquire_service(home: &std::path::Path) -> Result<RuntimeLock> {
     loop {
         if let Some(lock) = RuntimeLock::try_acquire(home)? {
@@ -219,7 +243,7 @@ pub async fn acquire_service(home: &std::path::Path) -> Result<RuntimeLock> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli", feature = "server"))]
 mod tests {
     use super::*;
     use crate::cli::{Cli, execution::prepare};
@@ -261,7 +285,7 @@ mod tests {
         ])?;
         cli.global_opts.ssh_security =
             Some(crate::config::ssh_security::SshSecurityProfile::TestNoCheck);
-        let state = AppState::new(cli.global_opts.clone(), None, None);
+        let state = AppState::new(cli.global_opts.clone().into());
         Ok((device, state, prepare(&cli)?.unwrap().request))
     }
 
@@ -297,7 +321,7 @@ mod tests {
             serde_json::json!({"kind":"interactive", "request":{"content":"name = 'test'\ncommand = 'uname -a'"}}),
             serde_json::json!({"kind":"upload", "request":{"request":{"local_path":"test.txt", "remote_path":"/tmp/test.txt"}, "content_base64":"dGVzdA=="}}),
         ] {
-            let state = AppState::new(defaults.defaults.clone(), None, None);
+            let state = AppState::new(defaults.defaults.clone());
             let mut request = request.clone();
             request.options.save_device = Some("cancelled-device".into());
             request.action = serde_json::from_value(action)?;
@@ -311,9 +335,11 @@ mod tests {
                 info: info.clone(),
                 app: state.clone(),
             });
-            let lease =
-                crate::application::limits::ExecutionLease::acquire("127.0.0.1", device.port())
-                    .await;
+            let lease = state
+                .defaults
+                .engine
+                .acquire("127.0.0.1", device.port())
+                .await;
             let response = app
                 .oneshot(
                     Request::post("/execute")
@@ -475,7 +501,7 @@ mod tests {
         let _db_guard = db::override_test_db_path(path.clone());
         db::init_sync()?;
         let cli = Cli::try_parse_from(["rauto", "exec", "--template", "unused", "--dry-run"])?;
-        let state = AppState::new(cli.global_opts.clone(), None, None);
+        let state = AppState::new(cli.global_opts.clone().into());
         let mut request = prepare(&cli)?.unwrap().request;
         let ExecutionAction::Template(ref mut template) = request.action else {
             panic!("template");
@@ -626,7 +652,7 @@ mod tests {
         ])?;
         cli.global_opts.ssh_security =
             Some(crate::config::ssh_security::SshSecurityProfile::TestNoCheck);
-        let state = AppState::new(cli.global_opts.clone(), None, None);
+        let state = AppState::new(cli.global_opts.clone().into());
         let request = prepare(&cli)?.unwrap().request;
         let reply = dispatch::execute(state.clone(), request.clone()).await;
         let ExecutionReply::Completed(output) = reply else {
@@ -653,8 +679,11 @@ mod tests {
             info: info.clone(),
             app: state.clone(),
         });
-        let lease =
-            crate::application::limits::ExecutionLease::acquire("127.0.0.1", device.port()).await;
+        let lease = state
+            .defaults
+            .engine
+            .acquire("127.0.0.1", device.port())
+            .await;
         let response = app
             .oneshot(
                 Request::post("/execute")

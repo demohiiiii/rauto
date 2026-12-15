@@ -180,10 +180,7 @@ fn map_store_error(error: anyhow::Error) -> ApiError {
 }
 
 fn not_found(message: &str) -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_FOUND,
-        message: message.to_string(),
-    }
+    ApiError::not_found(message)
 }
 
 #[cfg(test)]
@@ -213,11 +210,17 @@ mod tests {
         let invalid = map_validation_error(ScheduleDefinitionValidationError::Invalid(
             anyhow::anyhow!("invalid schedule"),
         ));
-        assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid.kind,
+            crate::application::error::ErrorKind::InvalidRequest
+        );
 
         let infrastructure = map_validation_error(
             ScheduleDefinitionValidationError::Infrastructure(anyhow::anyhow!("database closed")),
         );
-        assert_eq!(infrastructure.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            infrastructure.kind,
+            crate::application::error::ErrorKind::Internal
+        );
     }
 }

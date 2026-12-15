@@ -5,11 +5,11 @@ use super::targets as orchestrator_targets;
 use super::{
     JobExecutionResult, OrchestrationEventHook, OrchestrationExecutionResult, OrchestrationJob,
     OrchestrationPlan, OrchestrationRuntimeEvent, OrchestrationStage, OrchestrationTarget,
-    RecordLevelOpt, StageExecutionResult, StageStatus, StageStrategy, TargetExecutionResult,
+    RecordLevel, StageExecutionResult, StageStatus, StageStrategy, TargetExecutionResult,
     TargetStatus, action_kind_name, build_job_result, build_skipped_job, build_skipped_stage,
     build_skipped_target, build_stage_result, job_name, target_label,
 };
-use crate::cli::GlobalOpts;
+use crate::application::options::ConnectionDefaults;
 use anyhow::{Result, anyhow};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -20,8 +20,8 @@ use tokio::task::JoinSet;
 pub(super) async fn execute_plan(
     plan: &OrchestrationPlan,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<OrchestrationExecutionResult> {
     let mut stages = Vec::with_capacity(plan.stages.len());
@@ -201,8 +201,8 @@ async fn compensate_completed_stages(
     plan: &OrchestrationPlan,
     stages: &mut [StageExecutionResult],
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<()> {
     for (stage_idx, stage_result) in stages.iter_mut().enumerate().rev() {
@@ -233,8 +233,8 @@ async fn compensate_stage(
     stage_idx: usize,
     stage_result: &mut StageExecutionResult,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<()> {
     emit_orchestration_event(
@@ -413,8 +413,8 @@ async fn execute_stage(
     stage: &OrchestrationStage,
     stage_idx: usize,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<StageExecutionResult> {
     let stage_fail_fast = stage.fail_fast.unwrap_or(false);
@@ -456,8 +456,8 @@ async fn execute_serial_stage_jobs(
     stage: &OrchestrationStage,
     stage_idx: usize,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     stage_fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<Vec<JobExecutionResult>> {
@@ -500,8 +500,8 @@ async fn execute_parallel_stage_jobs(
     stage: &OrchestrationStage,
     stage_idx: usize,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     stage_fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<Vec<JobExecutionResult>> {
@@ -588,8 +588,8 @@ async fn execute_job(
     job: &OrchestrationJob,
     job_idx: usize,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<JobExecutionResult> {
     let job_fail_fast = job.fail_fast.unwrap_or(true);
@@ -695,8 +695,8 @@ async fn execute_serial_job_targets(
     job_idx: usize,
     targets: &[OrchestrationTarget],
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<Vec<TargetExecutionResult>> {
@@ -736,8 +736,8 @@ async fn execute_parallel_job_targets(
     job_idx: usize,
     targets: &[OrchestrationTarget],
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<Vec<TargetExecutionResult>> {
@@ -819,8 +819,8 @@ async fn execute_target(
     target: &OrchestrationTarget,
     target_idx: usize,
     plan_root: &Path,
-    opts: &GlobalOpts,
-    record_level: RecordLevelOpt,
+    opts: &ConnectionDefaults,
+    record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> TargetExecutionResult {
     let label = target_label(target, target_idx);
@@ -996,8 +996,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_opts() -> GlobalOpts {
-        GlobalOpts {
+    fn sample_opts() -> ConnectionDefaults {
+        ConnectionDefaults {
+            engine: crate::Engine::default(),
             credential: None,
             host: None,
             port: None,
@@ -1144,7 +1145,7 @@ mod tests {
             &mut stage_result,
             Path::new("."),
             &sample_opts(),
-            RecordLevelOpt::KeyEventsOnly,
+            RecordLevel::KeyEventsOnly,
             None,
         )
         .await
@@ -1235,7 +1236,7 @@ mod tests {
             &mut stages,
             Path::new("."),
             &sample_opts(),
-            RecordLevelOpt::KeyEventsOnly,
+            RecordLevel::KeyEventsOnly,
             None,
         )
         .await

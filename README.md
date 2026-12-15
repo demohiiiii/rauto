@@ -62,6 +62,7 @@ rauto web --bind 127.0.0.1 --port 3000
 
 - [Features](#features)
 - [Installation](#installation)
+- [Rust library and build features](#rust-library-and-build-features)
   - [Install Script (Recommended)](#install-script-recommended)
   - [From Binary](#from-binary)
   - [Homebrew (macOS)](#homebrew-macos)
@@ -184,6 +185,69 @@ rauto completion powershell | Out-String | Invoke-Expression
 ```
 
 Completions are generated from the CLI definition and run locally in your shell. They cover subcommands, option names, and fixed enum values. Saved connection, credential, group, profile, and template names are not queried. Regenerate manual completions after upgrading. This is CLI-only shell integration; no Web or API endpoint is needed.
+
+## Rust library and build features
+
+For a local Rust project next to this checkout, add the following dependency. Cargo fetches the pinned [rneter revision](https://github.com/demohiiiii/rneter/commit/7cf38ceafde1e81af818c25ffade2de42729068c) from GitHub for the `DeviceSession` API.
+
+```toml
+[dependencies]
+rauto = { path = "../rauto", default-features = false }
+serde_json = "1"
+```
+
+```rust
+use rauto::{Engine, Renderer, session::{ConnectionRequest, ExecutionContext}, tx_operation::command};
+use serde_json::json;
+
+async fn inspect(engine: &Engine, request: ConnectionRequest, context: ExecutionContext)
+    -> Result<String, Box<dyn std::error::Error>>
+{
+    let text = Renderer::new().render_string("show {{ item }}", json!({"item": "version"}))?;
+    let output = engine.execute(request, context, command("Enable", text, Some(30))).await?;
+    if !output.success {
+        return Err("device rejected the command".into());
+    }
+    Ok(output.content)
+}
+```
+
+Use `Engine::builder().max_concurrency(8).build()?` once and share clones across Tokio tasks. Separate engines have independent pools and limits. `connect` holds the host/port lock and a slot until the returned session is dropped. Use `Renderer::render_flow` and `Session::execute_flow` for multiline commands, or `Engine::execute_workflow` for transactions. Check `committed` and rollback results. After work stops, `close_all().await` closes pooled connections.
+
+Use `rauto::prelude::*` for common SDK imports. Match `RenderError` to handle rendering failures. `Session::execute_flow_detailed` keeps completed steps in `error.partial_output()` on failure. A transcript belongs to one logical session across reconnects. Drop the session to release its recording and lease.
+
+`Engine` uses the connection, host-key policy and variables supplied by the caller. It does not initialize `RAUTO_HOME`, read saved devices or blacklist patterns, persist history, or start services. Apply your application's command policy before execution. See [the integration tests](tests/engine.rs) for examples using simulated devices.
+
+| Feature selected with `--no-default-features` | Provides |
+| --- | --- |
+| None | Core SDK with `Renderer`, `Engine`, device profiles, command policies, flows, recordings and transactions |
+| `cli` | `rauto` executable, local storage and runtime client |
+| `server` | Embeddable `rauto::serve` with the HTTP API, storage and scheduler, independent of CLI and UI |
+| `cli,server` | Headless `rauto serve` with authenticated HTTP API, scheduler and delivery worker |
+| `web` | Enables `cli,server` and adds `rauto web` with the embedded Svelte UI |
+| `agent` | Enables `cli,server` and adds `rauto agent` with its gRPC control channel, without requiring frontend assets |
+
+The core SDK depends on rneter and Tokio. Enabling either `cli` or `server` also exposes domain types in `rauto::domain` and API contracts in `rauto::interfaces::api::models`.
+
+`cargo build --no-default-features --features cli,server` builds the headless service without a frontend build. The default build enables `cli`, `web` and `agent`. Run `npm run frontend:build` before building with `web` or the default features.
+
+### Embed the service in Rust
+
+Set `default-features = false, features = ["server"]` on the `rauto` dependency and add Tokio 1 with `net` and `rt-multi-thread`. Set `RAUTO_HOME` to a dedicated directory before starting the process and keep it fixed for the process lifetime. The service initializes SQLite, runs saved schedules and holds the runtime lock for that directory. If the directory already has an enabled delivery destination, the embedded service preserves that configuration and rejects startup.
+
+```rust
+async fn start(password: String, stop: impl std::future::Future<Output = ()> + Send)
+    -> anyhow::Result<()>
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    rauto::serve(listener, password, stop).await?;
+    Ok(())
+}
+```
+
+This example uses `anyhow` 1. The host supplies a nonempty login password and a shutdown signal. The password stays in memory. Await `serve` to finish cleanup before restarting. Dropping its future requests shutdown with cleanup continuing in the background. See the [service lifecycle test](tests/embedded.rs).
+
+The service closes its own pool on shutdown. Host connections remain open. Match `ServeError` for startup failures. With `cli` enabled, call `rauto::run_cli_from(["rauto", "device", "list"]).await` inside a multi-thread Tokio runtime. `run_cli()` owns a runtime and returns failure inside Tokio.
 
 ## Skill
 
@@ -865,7 +929,8 @@ Web assets are embedded into the binary at build time.
 For released binaries, users only need to run the executable (no extra `static/` files required at runtime).
 
 The web frontend is built with Svelte 5.
-When building from source, run `npm run web:build` before compiling the Rust binary; it validates frontend structure, i18n keys, Svelte diagnostics, and then builds the embedded assets.
+
+When building from source, run `npm run web:build` before compiling the Rust binary. It validates frontend structure, i18n keys, Svelte diagnostics, and then builds the embedded assets.
 
 ```bash
 npm run frontend:build  # build only the Svelte dashboard entry

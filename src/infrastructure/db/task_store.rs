@@ -1,3 +1,4 @@
+#[cfg(feature = "server")]
 pub use crate::domain::task::{TaskArtifactRecord, TaskEventRecord, TaskRunRecord};
 use crate::domain::task::{TaskCallback, TaskEvent, TaskOperation};
 use crate::infrastructure::db;
@@ -8,9 +9,10 @@ use sqlx::Row;
 mod artifacts;
 mod helpers;
 use self::artifacts::replace_task_artifacts;
+use self::helpers::{event_status_name, infer_target_label_from_details};
+#[cfg(feature = "server")]
 use self::helpers::{
-    event_status_name, infer_target_label_from_details, row_to_task_artifact_record,
-    row_to_task_event_record, row_to_task_run_record,
+    row_to_task_artifact_record, row_to_task_event_record, row_to_task_run_record,
 };
 
 pub fn save_task_accepted(task_id: &str, operation: TaskOperation) -> Result<()> {
@@ -51,6 +53,7 @@ pub fn save_task_accepted(task_id: &str, operation: TaskOperation) -> Result<()>
     })
 }
 
+#[cfg(feature = "server")]
 pub fn set_task_source(task_id: &str, source: &str) -> Result<()> {
     let task_id = task_id.trim().to_string();
     let source = source.trim().to_string();
@@ -251,6 +254,7 @@ pub fn task_event_count(task_id: &str) -> Result<u64> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn list_task_runs(
     limit: usize,
     operation: Option<&str>,
@@ -273,6 +277,7 @@ pub fn list_task_runs(
     })
 }
 
+#[cfg(any(feature = "server", test))]
 fn task_runs_query(
     limit: usize,
     operation: Option<String>,
@@ -292,6 +297,7 @@ fn task_runs_query(
     query
 }
 
+#[cfg(feature = "server")]
 pub fn load_task_run(task_id: &str) -> Result<Option<TaskRunRecord>> {
     let task_id = task_id.trim().to_string();
     if task_id.is_empty() {
@@ -306,6 +312,7 @@ pub fn load_task_run(task_id: &str) -> Result<Option<TaskRunRecord>> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn list_task_events(task_id: &str) -> Result<Vec<TaskEventRecord>> {
     let task_id = task_id.trim().to_string();
     if task_id.is_empty() {
@@ -320,6 +327,7 @@ pub fn list_task_events(task_id: &str) -> Result<Vec<TaskEventRecord>> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn list_task_artifacts(task_id: &str) -> Result<Vec<TaskArtifactRecord>> {
     let task_id = task_id.trim().to_string();
     if task_id.is_empty() {

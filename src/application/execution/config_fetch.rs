@@ -159,6 +159,7 @@ pub async fn fetch_config_batch(
     Box::pin(execute_config_batch_request(state, req, false)).await
 }
 
+#[cfg(feature = "server")]
 pub(crate) async fn execute_scheduled_config_batch(
     state: Arc<AppState>,
     req: ConfigBatchFetchRequest,
@@ -429,46 +430,16 @@ async fn fetch_config_target_inner(
         &target.conn.device_profile,
         target.conn.linux_shell_flavor,
     )?;
-    let client = if let Some(level) = to_record_level(options.record_level) {
-        DeviceClient::connect_with_recording_and_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            template_loader::default_profile_mode_for_connection(
-                &target.conn.device_profile,
-                &target.conn.username,
-            )?,
-            level,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    } else {
-        DeviceClient::connect_with_retry(
-            target.conn.host.clone(),
-            target.conn.port,
-            target.conn.username.clone(),
-            target.conn.auth.clone(),
-            target.conn.enable_password.clone(),
-            handler,
-            target.conn.output_encoding,
-            template_loader::default_profile_mode_for_connection(
-                &target.conn.device_profile,
-                &target.conn.username,
-            )?,
-            target.conn.ssh_security,
-            target.conn.connect_timeout_secs,
-            target.conn.retry_policy,
-            target.conn.keep_alive,
-        )
-        .await?
-    };
+    let client = DeviceClient::connect(
+        &target.conn,
+        handler,
+        template_loader::default_profile_mode_for_connection(
+            &target.conn.device_profile,
+            &target.conn.username,
+        )?,
+        to_record_level(options.record_level),
+    )
+    .await?;
 
     let output = client
         .execute_output(&target.fetch_command.command, Some(&target.effective_mode))

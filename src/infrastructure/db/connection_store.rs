@@ -18,6 +18,7 @@ pub type SavedConnection = crate::domain::connection::SavedConnection<
     DeviceEncoding,
 >;
 
+#[cfg(feature = "server")]
 pub fn storage_path() -> PathBuf {
     db::db_path()
 }
@@ -363,57 +364,10 @@ mod tests {
     use crate::domain::device::DeviceEncoding;
     use crate::infrastructure::db;
     use anyhow::Result;
-    use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEST_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    struct TestEnvGuard {
-        original_home: Option<std::ffi::OsString>,
-        _root: PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TestEnvGuard {
-        fn new() -> Result<Self> {
-            let guard = TEST_ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("test env lock poisoned");
-            let root = std::env::temp_dir().join(format!(
-                "rauto-connection-store-test-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-            let original_home = std::env::var_os("RAUTO_HOME");
-            unsafe {
-                std::env::set_var("RAUTO_HOME", &root);
-            }
-            Ok(Self {
-                original_home,
-                _root: root,
-                _guard: guard,
-            })
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original_home {
-                unsafe {
-                    std::env::set_var("RAUTO_HOME", value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var("RAUTO_HOME");
-                }
-            }
-        }
-    }
 
     #[test]
     fn list_connections_by_labels_any_matches_saved_labels() -> Result<()> {
-        let _env_guard = TestEnvGuard::new()?;
+        let _env_guard = db::isolated_test_db();
         db::init_sync()?;
         let left = "conn_store_label_left";
         let right = "conn_store_label_right";
@@ -470,7 +424,7 @@ mod tests {
 
     #[test]
     fn list_connections_by_groups_any_matches_saved_groups() -> Result<()> {
-        let _env_guard = TestEnvGuard::new()?;
+        let _env_guard = db::isolated_test_db();
         db::init_sync()?;
         let left = "conn_store_group_left";
         let right = "conn_store_group_right";

@@ -1,14 +1,13 @@
 use super::*;
 
 pub(super) fn api_error_to_status(err: ApiError) -> Status {
-    match err.status {
-        axum::http::StatusCode::BAD_REQUEST => Status::invalid_argument(err.message),
-        axum::http::StatusCode::UNAUTHORIZED => Status::unauthenticated(err.message),
-        axum::http::StatusCode::FORBIDDEN => Status::permission_denied(err.message),
-        axum::http::StatusCode::NOT_FOUND => Status::not_found(err.message),
-        axum::http::StatusCode::CONFLICT => Status::already_exists(err.message),
-        axum::http::StatusCode::TOO_MANY_REQUESTS => Status::resource_exhausted(err.message),
-        _ => Status::internal(err.message),
+    use crate::application::error::ErrorKind;
+    match err.kind {
+        ErrorKind::InvalidRequest => Status::invalid_argument(err.message),
+        ErrorKind::Unauthorized => Status::unauthenticated(err.message),
+        ErrorKind::NotFound => Status::not_found(err.message),
+        ErrorKind::Conflict => Status::already_exists(err.message),
+        ErrorKind::Unavailable | ErrorKind::Internal => Status::internal(err.message),
     }
 }
 

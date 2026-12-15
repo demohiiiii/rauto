@@ -81,6 +81,7 @@ pub fn list_command_templates() -> Result<Vec<StoredContent>> {
     })
 }
 
+#[cfg(feature = "cli")]
 pub fn list_command_template_names() -> Result<Vec<String>> {
     Ok(list_command_templates()?
         .into_iter()
@@ -278,6 +279,7 @@ pub fn list_interactive_templates() -> Result<Vec<StoredContent>> {
     })
 }
 
+#[cfg(feature = "cli")]
 pub fn list_interactive_template_names() -> Result<Vec<String>> {
     Ok(list_interactive_templates()?
         .into_iter()
@@ -353,6 +355,7 @@ pub fn delete_interactive_template(name: &str) -> Result<bool> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn list_tx_block_templates() -> Result<Vec<StoredContent>> {
     db::run_sync(async {
         let rows = sqlx::query(
@@ -395,6 +398,7 @@ pub fn load_tx_block_template(name: &str) -> Result<Option<StoredContent>> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn create_tx_block_template(name: &str, content: &str) -> Result<bool> {
     let safe_name = name.trim().to_string();
     let body = content.to_string();
@@ -417,6 +421,7 @@ pub fn create_tx_block_template(name: &str, content: &str) -> Result<bool> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn update_tx_block_template(name: &str, content: &str) -> Result<bool> {
     let safe_name = name.trim().to_string();
     let body = content.to_string();
@@ -434,6 +439,7 @@ pub fn update_tx_block_template(name: &str, content: &str) -> Result<bool> {
     })
 }
 
+#[cfg(feature = "server")]
 pub fn delete_tx_block_template(name: &str) -> Result<bool> {
     let safe_name = name.trim().to_string();
     db::run_sync(async move {

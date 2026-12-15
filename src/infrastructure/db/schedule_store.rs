@@ -8,10 +8,13 @@ use sqlx::{Row, Sqlite, Transaction};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(feature = "server", test))]
 const MISFIRE_GRACE_MS: i64 = 60_000;
 
+#[cfg(any(feature = "server", test))]
 #[derive(Debug, Clone)]
 pub struct ClaimedScheduleRun {
+    #[cfg(feature = "server")]
     pub schedule: StoredSchedule,
     pub run: ScheduleRun,
 }
@@ -256,6 +259,7 @@ pub async fn enqueue_manual_run(schedule_id: &str) -> Result<Option<ScheduleRun>
     Ok(Some(run))
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn enqueue_due_runs(now: i64, limit: usize) -> Result<usize> {
     let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     let rows = sqlx::query(
@@ -314,6 +318,7 @@ pub async fn enqueue_due_runs(now: i64, limit: usize) -> Result<usize> {
     Ok(created)
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn claim_pending_runs(
     owner: &str,
     now: i64,
@@ -408,6 +413,7 @@ pub async fn claim_pending_runs(
         .fetch_one(&mut *transaction)
         .await?;
         claimed.push(ClaimedScheduleRun {
+            #[cfg(feature = "server")]
             schedule,
             run: row_to_schedule_run(run_row)?,
         });
@@ -416,6 +422,7 @@ pub async fn claim_pending_runs(
     Ok(claimed)
 }
 
+#[cfg(any(feature = "server", test))]
 pub async fn finish_run(
     run_id: &str,
     owner: &str,
@@ -467,6 +474,7 @@ pub async fn finish_run(
     Ok(true)
 }
 
+#[cfg(feature = "server")]
 pub async fn next_due_at_ms() -> Result<Option<i64>> {
     Ok(sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MIN(next_run_at_ms) FROM schedules WHERE enabled=1 AND (owner_key IS NULL OR EXISTS(SELECT 1 FROM netfact_sinks WHERE id=json_extract(schedules.action_payload_json,'$.sink_id') AND enabled=1))",
@@ -596,6 +604,7 @@ fn row_to_schedule_run(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleRun> {
     })
 }
 
+#[cfg(any(feature = "server", test))]
 fn schedule_next_run_ms(schedule: &StoredSchedule) -> Result<i64> {
     let value = schedule
         .next_run_at

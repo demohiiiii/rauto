@@ -3,21 +3,15 @@ pub mod grpc_client;
 pub mod registration;
 pub mod task_grpc_server;
 
+use crate::application::error::ApiError;
 use crate::config::content_store;
 use crate::config::{connection_store, template_loader};
-use crate::web::error::ApiError;
 use anyhow::Result;
 use serde::Serialize;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, timeout};
 
-pub fn default_agent_name() -> String {
-    hostname::get()
-        .ok()
-        .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "rauto-agent".to_string())
-}
+pub use crate::application::state::default_agent_name;
 
 pub fn list_agent_capabilities() -> Result<Vec<String>, anyhow::Error> {
     template_loader::list_available_profiles()
