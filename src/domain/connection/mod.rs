@@ -60,6 +60,23 @@ impl Error for ConnectionRuleError {}
 
 pub type Result<T> = std::result::Result<T, ConnectionRuleError>;
 
+#[cfg(feature = "server")]
+#[derive(Serialize)]
+pub struct InventoryItem {
+    pub connection_id: String,
+    pub revision: i64,
+    pub name: String,
+    pub protocol: Option<&'static str>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub enabled: bool,
+    pub groups: Vec<String>,
+    pub labels: Vec<String>,
+    pub device_profile: Option<String>,
+    pub device_model: Option<String>,
+    pub software_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InventoryGroup {
     pub name: String,

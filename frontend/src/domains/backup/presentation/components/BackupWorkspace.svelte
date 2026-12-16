@@ -114,15 +114,6 @@
         <GitMergeIcon data-icon="inline-start" aria-hidden="true" />
         <span>{backupDisplay.archiveDisplay.restoreMergeButtonLabel}</span>
       </LoadingButton>
-      <LoadingButton
-        variant="destructive"
-        size="xs"
-        loading={backupRow.replaceLoading}
-        onclick={backupPageWorkspace.restoreBackupRowReplace(backupRowIndex)}
-      >
-        <ArchiveRestoreIcon data-icon="inline-start" aria-hidden="true" />
-        <span>{backupDisplay.archiveDisplay.restoreReplaceButtonLabel}</span>
-      </LoadingButton>
     </span>
   </article>
 {/snippet}
@@ -134,6 +125,9 @@
       icon={ArchiveIcon}
     />
     <Card.Content class="p-3 sm:p-4">
+      <p class="mb-3 text-sm text-muted-foreground">
+        {backupDisplay.archiveDisplay.restoreHint}
+      </p>
       <div class="overflow-hidden rounded-lg border border-border">
         {#if backupDisplay.archiveDisplay.hasBackupRows}
           <div class="divide-y divide-border">

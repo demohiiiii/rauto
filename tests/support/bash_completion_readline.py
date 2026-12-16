@@ -68,6 +68,8 @@ def main():
             ("rauto exec id --device=core_", "rauto exec id --device=core_"),
             ("rauto interactive --vars '$(touch sent", "rauto interactive --vars '$(touch sentinel).json' "),
             ('rauto interactive --vars "dollar ', "rauto interactive --vars 'dollar $(touch sentinel).json' "),
+            ('rauto interactive --vars="literal ', r"rauto interactive --vars='literal $HOME `echo text` \file.json' "),
+            ('rauto interactive --vars "nested path/var', 'rauto interactive --vars "nested path/vars.json" '),
             ("rauto interactive --vars 'single q", 'rauto interactive --vars "single quote\'s.json" '),
             ('rauto interactive --vars "doubleq', 'rauto interactive --vars \'doublequote "name".json\' '),
             ("rauto device sh", "rauto device show "),

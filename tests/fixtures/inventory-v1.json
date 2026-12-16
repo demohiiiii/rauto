@@ -1,0 +1,57 @@
+{
+  "capabilities": {
+    "api_version": 1, "instance_id": "inst_demo", "catalog_epoch": "epoch_demo",
+    "capabilities": ["inventory.read"], "limits": {"max_page_size": 200}
+  },
+  "empty": {
+    "instance_id": "inst_demo", "catalog_epoch": "epoch_demo", "catalog_revision": 0,
+    "scope_id": "web_inventory_v1", "items": [], "next_cursor": null, "complete": true
+  },
+  "initial": {
+    "instance_id": "inst_demo", "catalog_epoch": "epoch_demo", "catalog_revision": 1,
+    "scope_id": "web_inventory_v1",
+    "items": [{
+      "connection_id": "conn_first", "revision": 1, "name": "edge",
+      "protocol": "ssh", "host": "192.0.2.20", "port": 22, "enabled": true,
+      "groups": ["east"], "labels": ["core", "prod"],
+      "device_profile": "huawei", "device_model": null, "software_version": null
+    }],
+    "next_cursor": null, "complete": true
+  },
+  "renamed": {
+    "instance_id": "inst_demo", "catalog_epoch": "epoch_demo", "catalog_revision": 2,
+    "scope_id": "web_inventory_v1",
+    "items": [{
+      "connection_id": "conn_first", "revision": 2, "name": "edge-new",
+      "protocol": "ssh", "host": "192.0.2.21", "port": 22, "enabled": true,
+      "groups": ["east"], "labels": ["core", "prod"],
+      "device_profile": "huawei", "device_model": null, "software_version": null
+    }],
+    "next_cursor": null, "complete": true
+  },
+  "group_only": {
+    "instance_id": "inst_demo", "catalog_epoch": "epoch_demo", "catalog_revision": 3,
+    "scope_id": "web_inventory_v1",
+    "items": [{
+      "connection_id": "conn_first", "revision": 3, "name": "edge-new",
+      "protocol": "ssh", "host": "192.0.2.21", "port": 22, "enabled": true,
+      "groups": ["campus", "east"], "labels": ["core", "prod"],
+      "device_profile": "huawei", "device_model": null, "software_version": null
+    }],
+    "next_cursor": null, "complete": true
+  },
+  "recreated": {
+    "instance_id": "inst_demo", "catalog_epoch": "epoch_demo", "catalog_revision": 5,
+    "scope_id": "web_inventory_v1",
+    "items": [{
+      "connection_id": "conn_second", "revision": 1, "name": "edge-new",
+      "protocol": "ssh", "host": "192.0.2.21", "port": 22, "enabled": true,
+      "groups": ["east"], "labels": ["core", "prod"],
+      "device_profile": "huawei", "device_model": null, "software_version": null
+    }],
+    "next_cursor": null, "complete": true
+  },
+  "pagination_conflict": {
+    "code": "snapshot_changed", "message": "Inventory changed during pagination", "trace_id": "trace_demo"
+  }
+}

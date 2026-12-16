@@ -6,6 +6,8 @@ pub(crate) mod device_facts;
 pub mod dispatch;
 pub mod error;
 pub mod execution;
+#[cfg(feature = "server")]
+pub(crate) mod inventory_sync;
 pub(crate) mod options;
 pub(crate) mod runtime;
 pub mod state;

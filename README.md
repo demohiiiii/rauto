@@ -121,6 +121,7 @@ rauto web --bind 127.0.0.1 --port 3000
 - **Data Backup & Restore**: Backup full `~/.rauto` runtime data and restore when needed.
 - **Async Task Tracking**: Inspect queued/running/completed async jobs, events, artifacts, and recordings in Web UI.
 - **[Reusable timers](docs/en/timers.md)** let scheduled tasks share a cron expression and time zone.
+- **[Read-only inventory sync](docs/en/inventory-sync.md)** lets terminal clients such as Netterm fetch paged snapshots through a Web session and track renames by stable ID.
 - **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
 - **Multi-device Orchestration (Web + CLI)**: Run staged serial/parallel plans across multiple devices, reusing saved connections and current `tx` / `tx-workflow` capabilities.
 - **Command Blacklist**: Block dangerous commands globally before they are sent, with `*` wildcard support.
@@ -1182,7 +1183,7 @@ The latest run and its results are stored in SQLite and appear in the Web consol
 
 ### Backup & Restore
 
-Backup the current `rauto` runtime data store and backup configuration:
+Stop the service and other rauto processes before restoring a database or replacing the data directory. Run `rauto backup restore` with the same `RAUTO_HOME`. Online restore only supports merging archives without SQLite files. Other restores return HTTP 409 before changing live files.
 
 Note: backup archives include `rauto.db`, credential ciphertext, templates, and other runtime files, but do not export the local keyring master key. After restoring on another machine or clean OS account, edit and save the affected credentials again (or import the same master key) before using them.
 

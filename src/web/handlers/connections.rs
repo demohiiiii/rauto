@@ -358,6 +358,22 @@ fn normalize_optional_text(value: Option<String>) -> Option<String> {
     normalize_connection_text(value)
 }
 
+fn connection_write_error(error: anyhow::Error) -> ApiError {
+    use connection_store::RenameError;
+    if let Some(reason) = error.downcast_ref::<RenameError>() {
+        return match reason {
+            RenameError::NotFound => ApiError::not_found(reason.to_string()),
+            RenameError::NameConflict | RenameError::Referenced => {
+                ApiError::conflict(reason.to_string())
+            }
+        };
+    }
+    if let Some(reason) = error.downcast_ref::<ConnectionRuleError>() {
+        return ApiError::bad_request(reason.to_string());
+    }
+    ApiError::internal("Unable to persist saved connection")
+}
+
 pub async fn upsert_connection(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -369,17 +385,13 @@ pub async fn upsert_connection(
     validate_persisted_connect_timeout(c.connect_timeout_secs)?;
     let target_safe = upsert_connection_target_name(&safe, c.connection_name.as_deref())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if target_safe != safe && connection_store::load_connection_raw(&target_safe).is_ok() {
-        return Err(ApiError::bad_request(format!(
-            "saved connection '{}' already exists",
-            target_safe
-        )));
-    }
-    let existing = connection_store::load_connection_raw(&safe).ok();
+    let existing = connection_store::find_connection_raw(&safe)
+        .map_err(|_| ApiError::internal("Unable to read saved connection"))?;
     let credential_id = normalize_optional_text(c.credential_id)
         .ok_or_else(|| ApiError::bad_request("device credential is required"))?;
-    crate::config::device_credential_store::get_credential(&credential_id)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    crate::config::device_credential_store::find_credential(&credential_id)
+        .map_err(|_| ApiError::internal("Unable to read device credential"))?
+        .ok_or_else(|| ApiError::bad_request("Invalid device credential"))?;
     let data = SavedConnection {
         credential_id: Some(credential_id),
         host: c.host,
@@ -403,10 +415,12 @@ pub async fn upsert_connection(
         groups: c.groups,
         vars: c.vars,
     };
-    let path = connection_store::save_connection(&target_safe, &data).map_err(ApiError::from)?;
-    if target_safe != safe && existing.is_some() {
-        connection_store::delete_connection(&safe).map_err(ApiError::from)?;
+    let path = if target_safe != safe {
+        connection_store::rename_connection(&safe, &target_safe, &data)
+    } else {
+        connection_store::save_connection(&target_safe, &data)
     }
+    .map_err(connection_write_error)?;
     state.inventory_changed("connection upsert").await;
 
     Ok(Json(saved_connection_detail_response(

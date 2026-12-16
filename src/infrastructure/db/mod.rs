@@ -25,6 +25,7 @@ pub mod device_config_store;
 pub mod device_credential_store;
 pub mod device_discovery_store;
 pub mod history_store;
+pub mod inventory_catalog;
 pub mod inventory_store;
 pub mod keyring_store;
 pub mod netfact_normalizer_store;
@@ -106,6 +107,7 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const _: &str = include_str!("../../../migrations/202609220001_initial.sql");
 const _: &str = include_str!("../../../migrations/202610160001_remove_template_directory.sql");
 const _: &str = include_str!("../../../migrations/202612140001_netfact_and_timers.sql");
+const _: &str = include_str!("../../../migrations/202612160001_inventory_catalog.sql");
 #[cfg(not(test))]
 static DB_MIGRATED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -113,6 +115,42 @@ static TEST_DB_POOLS: OnceLock<StdMutex<HashMap<PathBuf, &'static SqlitePool>>> 
 #[cfg(test)]
 static TEST_DB_MIGRATED: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
 static DB_MIGRATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn pool_initialized() -> bool {
+    #[cfg(not(test))]
+    return DB_POOL.get().is_some();
+    #[cfg(test)]
+    TEST_DB_POOLS.get().is_some_and(|pools| {
+        pools
+            .lock()
+            .expect("test db pool lock poisoned")
+            .contains_key(&db_path())
+    })
+}
+
+pub fn checkpoint_before_restore(path: &std::path::Path) -> Result<()> {
+    use sqlx::Connection;
+    if !path.is_file() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "backup restore target contains a symbolic link"
+    );
+    run_sync(async {
+        let options = SqliteConnectOptions::new().filename(path);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
+        let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut connection)
+            .await?;
+        anyhow::ensure!(
+            busy == 0,
+            "database is busy, stop other rauto processes before restoring"
+        );
+        connection.close().await?;
+        Ok(())
+    })
+}
 
 fn connect_options(path: &PathBuf) -> SqliteConnectOptions {
     if let Some(parent) = path.parent() {
@@ -432,6 +470,59 @@ mod tests {
                 .is_empty()
         );
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inventory_catalog_upgrade_preserves_existing_assets() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let previous = Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 202612160001)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..Migrator::DEFAULT
+        };
+        previous.run(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
+             VALUES ('credential','lab','test','opaque',1,1);
+             INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms)
+             VALUES ('edge','credential',1,1),('core','credential',1,1);
+             INSERT INTO inventory_groups VALUES ('lab',NULL,1,1);
+             INSERT INTO inventory_group_members VALUES ('lab','edge',1);"
+        ).execute(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+        let query = "SELECT instance_id,catalog_epoch,name,connection_id,revision,credential_id
+                     FROM connections CROSS JOIN inventory_catalog ORDER BY name";
+        let before: Vec<(String, String, String, String, i64, String)> =
+            sqlx::query_as(query).fetch_all(&pool).await?;
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0].3, before[1].3);
+        assert!(
+            before
+                .iter()
+                .all(|row| row.3.starts_with("conn_") && row.4 == 1 && row.5 == "credential")
+        );
+        assert!(
+            sqlx::query("UPDATE connections SET connection_id=NULL")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        MIGRATOR.run(&pool).await?;
+        assert_eq!(before, sqlx::query_as(query).fetch_all(&pool).await?);
+        let member: String = sqlx::query_scalar(
+            "SELECT connection_name FROM inventory_group_members WHERE group_name='lab'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(member, "edge");
         Ok(())
     }
 

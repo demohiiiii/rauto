@@ -11,6 +11,8 @@ mod api_response;
 mod device_config_history;
 mod device_discovery;
 mod execution;
+#[cfg(feature = "server")]
+pub mod integrations;
 mod netfact;
 mod profiles_templates;
 mod replay_interactive;

@@ -61,6 +61,14 @@ async fn run_in_isolated_home() -> anyhow::Result<()> {
             .send()
             .await?;
         assert!(login.status().is_success());
+        if !cancel {
+            let cookie = login.headers()[reqwest::header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .unwrap();
+            check_online_restore(&client, &base, cookie).await?;
+        }
         assert!(root.join("rauto.db").exists());
         assert!(!root.join("config.toml").exists());
         let duplicate = timeout(
@@ -99,6 +107,46 @@ async fn run_in_isolated_home() -> anyhow::Result<()> {
         .await?;
     assert!(enabled);
     database.close().await;
+    Ok(())
+}
+
+async fn check_online_restore(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+) -> anyhow::Result<()> {
+    let read = || async {
+        client
+            .get(format!("{base}/api/integrations/v1/capabilities"))
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await
+    };
+    let before = read().await?;
+    let backup = client
+        .post(format!("{base}/api/backups"))
+        .header(reqwest::header::COOKIE, cookie)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    for replace in [false, true] {
+        let response = client
+            .post(format!("{base}/api/backups/restore"))
+            .header(reqwest::header::COOKIE, cookie)
+            .json(&serde_json::json!({"archive": backup["path"], "replace": replace}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 409);
+        for _ in 0..6 {
+            assert_eq!(read().await?, before);
+        }
+    }
     Ok(())
 }
 

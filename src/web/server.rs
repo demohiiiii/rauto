@@ -213,14 +213,22 @@ pub(crate) async fn run_agent_server(
 }
 
 fn build_web_app(state: Arc<AppState>, password: &str) -> Router {
+    use crate::web::handlers::integrations;
     let auth = Arc::new(WebAuth::new(password));
-    let protected_routes =
-        local_api_routes()
-            .merge(schedule_api_routes())
-            .layer(middleware::from_fn_with_state(
-                auth.clone(),
-                web_auth_middleware,
-            ));
+    let protected_routes = local_api_routes()
+        .merge(schedule_api_routes())
+        .route(
+            "/api/integrations/v1/capabilities",
+            get(integrations::capabilities),
+        )
+        .route(
+            "/api/integrations/v1/connections",
+            get(integrations::connections),
+        )
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            web_auth_middleware,
+        ));
     Router::new()
         .merge(public_web_routes().layer(axum::Extension(auth)))
         .merge(protected_routes)
@@ -708,6 +716,9 @@ async fn disable_cache(req: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
+mod inventory_tests;
+
+#[cfg(test)]
 mod rneter_integration_tests;
 
 #[cfg(test)]
@@ -725,7 +736,7 @@ mod tests {
     };
     use tower::util::ServiceExt;
 
-    fn web_test_defaults() -> ConnectionDefaults {
+    pub(super) fn web_test_defaults() -> ConnectionDefaults {
         ConnectionDefaults {
             engine: crate::Engine::default(),
             host: None,

@@ -1488,8 +1488,9 @@ export const i18nZh = {
   backupCreateBtn: "创建",
   backupRefreshBtn: "刷新",
   backupDownloadBtn: "下载",
-  backupRestoreMergeBtn: "恢复（合并）",
-  backupRestoreReplaceBtn: "恢复（替换）",
+  backupRestoreMergeBtn: "合并文件",
+  backupRestoreHint:
+    "仅不含数据库的归档支持在线合并。恢复数据库时，请先停止服务，再在服务器上运行 rauto backup restore <归档路径>。如需替换全部数据，请加 --replace。",
   tasksTitle: "任务中心",
   tasksFiltersTitle: "筛选",
   tasksListTitle: "任务列表",

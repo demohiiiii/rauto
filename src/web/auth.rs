@@ -156,6 +156,9 @@ pub async fn web_auth_middleware(
     if auth.is_authenticated(request.headers()) {
         return next.run(request).await;
     }
+    if request.uri().path().starts_with("/api/integrations/v1/") {
+        return crate::web::handlers::integrations::unauthorized();
+    }
     unauthorized("Unauthorized: Web login required").into_response()
 }
 

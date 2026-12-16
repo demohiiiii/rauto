@@ -71,7 +71,7 @@ export interface BackupArchiveDisplay {
   metaTimeLabel: string;
   restoreMergeButtonLabel: string;
   restoreMergeLoading: boolean;
-  restoreReplaceButtonLabel: string;
+  restoreHint: string;
   restoreReplaceLoading: boolean;
   selectedMetaText: string;
 }

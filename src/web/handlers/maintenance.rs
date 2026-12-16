@@ -222,7 +222,13 @@ pub async fn restore_backup(
     let archive_name = req.archive.trim();
     let archive = backup::backup_path_by_name(archive_name)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    backup::restore_backup(&archive, req.replace)?;
+    backup::restore_backup(&archive, req.replace, None).map_err(|error| {
+        if let Some(reason) = error.downcast_ref::<backup::OfflineRestoreRequired>() {
+            ApiError::conflict(reason.to_string())
+        } else {
+            ApiError::internal("Unable to restore backup")
+        }
+    })?;
     crate::config::paths::ensure_default_layout().map_err(ApiError::from)?;
     state.inventory_changed("backup restore").await;
     Ok(Json(BackupRestoreResponse {

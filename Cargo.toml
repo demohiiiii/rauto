@@ -56,7 +56,7 @@ cli = [
     "dep:futures-util", "dep:hostname", "dep:ipnet", "dep:keyring", "dep:log",
     "dep:rand", "dep:regex", "dep:reqwest", "dep:rhai", "dep:rust-embed",
     "dep:rust_xlsxwriter", "dep:sha2", "dep:sqlx", "dep:tar", "dep:textfsm-rust",
-    "dep:toml", "dep:tracing",
+    "dep:tempfile", "dep:toml", "dep:tracing",
     "dep:clap", "dep:clap_complete", "dep:crossterm", "dep:indicatif",
     "dep:ratatui", "dep:rpassword", "dep:tracing-log", "dep:tracing-subscriber",
 ]
@@ -66,9 +66,9 @@ server = [
     "dep:futures-util", "dep:hostname", "dep:ipnet", "dep:keyring", "dep:log",
     "dep:rand", "dep:regex", "dep:reqwest", "dep:rhai", "dep:rust-embed",
     "dep:rust_xlsxwriter", "dep:sha2", "dep:sqlx", "dep:tar", "dep:textfsm-rust",
-    "dep:toml", "dep:tracing",
+    "dep:tempfile", "dep:toml", "dep:tracing",
     "dep:axum", "dep:netfact-protocol", "dep:prost", "dep:prost-types",
-    "dep:subtle", "dep:tonic",
+    "dep:hmac", "dep:subtle", "dep:tonic",
 ]
 web = ["cli", "server", "dep:mime_guess"]
 agent = ["cli", "server", "dep:tokio-stream"]
@@ -92,6 +92,7 @@ csv = { version = "1.4.0", optional = true }
 dirs = { version = "7.0.0", optional = true }
 flate2 = { version = "1.1.10", optional = true }
 futures-util = { version = "0.3.34", optional = true }
+hmac = { version = "0.13", optional = true }
 hostname = { version = "0.4.2", optional = true }
 indicatif = { version = "0.18.6", optional = true }
 ipnet = { version = "2.12.2", optional = true }
@@ -115,6 +116,7 @@ sha2 = { version = "0.11.0", optional = true }
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "macros", "migrate"], optional = true }
 subtle = { version = "2.6.1", optional = true }
 tar = { version = "0.4.46", optional = true }
+tempfile = { version = "3", optional = true }
 textfsm-rust = { version = "0.3.1", features = ["serde"], optional = true }
 tokio = { version = "1.53.1", features = ["sync"] }
 toml = { version = "1.1.6", optional = true }

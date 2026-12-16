@@ -756,8 +756,14 @@ pub(crate) fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
 }
 
 pub(crate) fn run_inventory_command(cmd: InventoryCommands) -> Result<()> {
+    use crate::infrastructure::db::{
+        self,
+        inventory_catalog::{CatalogRotation, rotate},
+    };
     match cmd {
         InventoryCommands::Group(cmd) => run_inventory_group_command(cmd),
+        InventoryCommands::ResetInstance => db::run_sync(rotate(CatalogRotation::NewInstance)),
+        InventoryCommands::RotateEpoch => db::run_sync(rotate(CatalogRotation::EpochOnly)),
     }
 }
 

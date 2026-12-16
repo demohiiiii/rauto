@@ -950,6 +950,10 @@ pub enum CredentialCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum InventoryCommands {
+    #[command(about = "Assign a new instance ID and epoch to an independent database copy")]
+    ResetInstance,
+    #[command(about = "Invalidate inventory baselines after restoring a database")]
+    RotateEpoch,
     /// Manage inventory groups
     #[command(subcommand)]
     Group(InventoryGroupCommands),

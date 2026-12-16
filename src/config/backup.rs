@@ -110,7 +110,19 @@ pub fn create_backup(output: Option<&Path>) -> Result<PathBuf> {
     Ok(output_path)
 }
 
-pub fn restore_backup(archive_path: &Path, replace: bool) -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+#[error("Stop the service and use rauto backup restore <archive> for database or full restores")]
+pub struct OfflineRestoreRequired;
+
+pub fn restore_backup(
+    archive_path: &Path,
+    replace: bool,
+    exclusive: Option<&crate::infrastructure::runtime::RuntimeLock>,
+) -> Result<()> {
+    let online = exclusive.is_none() || crate::infrastructure::db::pool_initialized();
+    if online && replace {
+        return Err(OfflineRestoreRequired.into());
+    }
     if !archive_path.exists() {
         return Err(anyhow!(
             "backup archive not found: {}",
@@ -118,16 +130,10 @@ pub fn restore_backup(archive_path: &Path, replace: bool) -> Result<()> {
         ));
     }
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "rauto-restore-{}-{}-{:016x}",
-        std::process::id(),
-        now_epoch_secs(),
-        rand::random::<u64>()
-    ));
-    if temp_dir.exists() {
-        fs::remove_dir_all(&temp_dir)?;
-    }
-    fs::create_dir_all(&temp_dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix("rauto-restore-")
+        .tempdir()?;
+    let temp_dir = staging.path();
 
     let file = File::open(archive_path).with_context(|| {
         format!(
@@ -138,7 +144,7 @@ pub fn restore_backup(archive_path: &Path, replace: bool) -> Result<()> {
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
 
-    unpack_archive(&mut archive, &temp_dir)?;
+    unpack_archive(&mut archive, temp_dir)?;
 
     let extracted_root = {
         let root_a = temp_dir.join("rauto-data");
@@ -148,17 +154,31 @@ pub fn restore_backup(archive_path: &Path, replace: bool) -> Result<()> {
         } else if root_b.exists() {
             root_b
         } else {
-            temp_dir.clone()
+            temp_dir.to_path_buf()
         }
     };
 
+    let database = extracted_root.join("rauto.db");
+    let sidecars = ["rauto.db-wal", "rauto.db-shm", "rauto.db-journal"];
+    let has_sidecars = sidecars
+        .iter()
+        .any(|name| extracted_root.join(name).exists());
+    if online && (database.exists() || has_sidecars) {
+        return Err(OfflineRestoreRequired.into());
+    }
+    anyhow::ensure!(
+        !has_sidecars || database.is_file(),
+        "backup is missing its database"
+    );
+    crate::infrastructure::db::inventory_catalog::prepare_restore(&database)?;
     let target = rauto_home_dir();
     if replace {
         clear_rauto_except_backups(&target)?;
+    } else if database.is_file() {
+        crate::infrastructure::db::checkpoint_before_restore(&target.join("rauto.db"))?;
     }
     fs::create_dir_all(&target)?;
     copy_dir_recursive(&extracted_root, &target)?;
-    let _ = fs::remove_dir_all(&temp_dir);
     Ok(())
 }
 

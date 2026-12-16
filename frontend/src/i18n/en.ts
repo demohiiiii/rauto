@@ -1583,8 +1583,9 @@ export const i18nEn = {
   backupCreateBtn: "Create",
   backupRefreshBtn: "Refresh",
   backupDownloadBtn: "Download",
-  backupRestoreMergeBtn: "Restore (Merge)",
-  backupRestoreReplaceBtn: "Restore (Replace)",
+  backupRestoreMergeBtn: "Merge files",
+  backupRestoreHint:
+    "Only archives without a database can be merged online. To restore a database, stop the service and run rauto backup restore <archive> on the server. Add --replace to replace all data.",
   tasksTitle: "Task Center",
   tasksFiltersTitle: "Filters",
   tasksListTitle: "Tasks",

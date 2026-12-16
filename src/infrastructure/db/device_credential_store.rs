@@ -70,6 +70,10 @@ pub fn list_credentials() -> Result<Vec<DeviceCredentialMeta>> {
 }
 
 pub fn get_credential(id: &str) -> Result<DeviceCredentialMeta> {
+    find_credential(id)?.ok_or_else(|| anyhow!("device credential '{id}' not found"))
+}
+
+pub fn find_credential(id: &str) -> Result<Option<DeviceCredentialMeta>> {
     db::run_sync(async move {
         let row = sqlx::query(
             r#"
@@ -84,9 +88,8 @@ pub fn get_credential(id: &str) -> Result<DeviceCredentialMeta> {
         )
         .bind(id)
         .fetch_optional(db::pool())
-        .await?
-        .ok_or_else(|| anyhow!("device credential '{}' not found", id))?;
-        meta_from_row(row)
+        .await?;
+        row.map(meta_from_row).transpose()
     })
 }
 

@@ -132,6 +132,9 @@ async fn launch(cli: Cli) -> Result<()> {
     {
         match discover(&home).await? {
             ExecutionBackend::Local(lock) => Some(lock),
+            ExecutionBackend::Service(_) if matches!(cli.command, Commands::Backup(_)) => {
+                anyhow::bail!("stop the service before restoring a backup")
+            }
             ExecutionBackend::Service(_) => anyhow::bail!(
                 "this diagnostic command requires exclusive runtime ownership; stop the service first, or use its Web/API diagnostics"
             ),
@@ -141,7 +144,12 @@ async fn launch(cli: Cli) -> Result<()> {
     };
 
     ensure_default_layout().context("Failed to initialize ~/.rauto layout")?;
-    db::init_sync().context("Failed to initialize SQLite database")?;
+    if !matches!(
+        cli.command,
+        Commands::Backup(BackupCommands::Restore { .. })
+    ) {
+        db::init_sync().context("Failed to initialize SQLite database")?;
+    }
     run(cli, runtime_lock).await
 }
 
@@ -228,7 +236,7 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
                 println!("Backup created: {}", path.to_string_lossy());
             }
             BackupCommands::Restore { archive, replace } => {
-                backup::restore_backup(&archive, replace)?;
+                backup::restore_backup(&archive, replace, _runtime_lock.as_ref())?;
                 ensure_default_layout()?;
                 println!(
                     "Backup restored from '{}' (replace={})",

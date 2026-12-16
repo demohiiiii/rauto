@@ -99,14 +99,16 @@ _rauto_completion() {
     _rauto_dequote "$2" "$quote"
     prefix=${current%"$REPLY"}
     _rauto "$1" "$current" "$previous"
+    if [[ -n $quote ]] && (( BASH_VERSINFO[0] >= 4 )); then
+        compopt -o noquote
+    fi
     local -a replies=("${COMPREPLY[@]}")
     COMPREPLY=()
     for candidate in "${replies[@]}"; do
         if [[ $candidate == "$prefix"* ]]; then
             candidate=${candidate#"$prefix"}
             [[ -n $candidate ]] || continue
-            # Bash 3.2 has no compopt, so escape candidates for the current quote.
-            if (( BASH_VERSINFO[0] < 4 )); then
+            if [[ -n $quote ]] || (( BASH_VERSINFO[0] < 4 )); then
                 case "$quote" in
                     "'") candidate=${candidate//\'/\'\\\'\'} ;;
                     '"')

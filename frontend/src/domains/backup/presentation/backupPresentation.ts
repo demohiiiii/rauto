@@ -122,7 +122,7 @@ export function backupPagePresentation(state: BackupState): BackupPageDisplay {
       metaTimeLabel: tr("backupMetaTime", "Time"),
       restoreMergeButtonLabel: tr("backupRestoreMergeBtn"),
       restoreMergeLoading: isBackupLoading(state, "backup-restore-merge"),
-      restoreReplaceButtonLabel: tr("backupRestoreReplaceBtn"),
+      restoreHint: tr("backupRestoreHint"),
       restoreReplaceLoading: isBackupLoading(state, "backup-restore-replace"),
       selectedMetaText: selectedMetaText(state),
     },

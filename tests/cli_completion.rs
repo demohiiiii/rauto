@@ -443,11 +443,14 @@ fn bash_readline_quotes_paths_without_treating_static_candidates_as_files() {
         "vars main.json",
         "$(touch sentinel).json",
         "dollar $(touch sentinel).json",
+        "literal $HOME `echo text` \\file.json",
         "single quote's.json",
         "doublequote \"name\".json",
     ] {
         std::fs::write(fixture.root.join(filename), "{}").unwrap();
     }
+    std::fs::create_dir(fixture.root.join("nested path")).unwrap();
+    std::fs::write(fixture.root.join("nested path/vars.json"), "{}").unwrap();
     let output = fixture
         .command("python3")
         .arg(concat!(

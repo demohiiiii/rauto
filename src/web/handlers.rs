@@ -29,6 +29,7 @@ mod credentials;
 mod device_config_history;
 mod device_discovery;
 mod execute;
+pub(crate) mod integrations;
 pub(crate) mod interactive_templates;
 mod json_templates;
 mod maintenance;
