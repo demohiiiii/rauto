@@ -1,5 +1,15 @@
 use super::*;
 
+pub(crate) fn validated_workflow(value: Value) -> Result<rneter::session::TxWorkflow, ApiError> {
+    let workflow: rneter::session::TxWorkflow = serde_json::from_value(value).map_err(|error| {
+        ApiError::bad_request(format!("rendered transaction workflow is invalid: {error}"))
+    })?;
+    workflow
+        .validate()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(workflow)
+}
+
 #[cfg(feature = "server")]
 pub async fn execute_tx_workflow(
     state: Arc<AppState>,
@@ -106,15 +116,7 @@ async fn execute_tx_workflow_request(
                 connection_for_context.as_ref(),
                 &mut preview_contexts,
             )?;
-            let workflow: rneter::session::TxWorkflow =
-                serde_json::from_value(workflow_value.clone()).map_err(|error| {
-                    ApiError::bad_request(format!(
-                        "rendered transaction workflow is invalid: {error}"
-                    ))
-                })?;
-            workflow
-                .validate()
-                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            let workflow = validated_workflow(workflow_value)?;
             let mut workflow_response_value =
                 serde_json::to_value(&workflow).map_err(ApiError::from)?;
             emit_task_event(

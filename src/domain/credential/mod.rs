@@ -101,6 +101,17 @@ pub struct DeviceCredentialMeta {
     pub connection_count: u64,
 }
 
+#[cfg(feature = "server")]
+#[derive(Serialize)]
+pub struct CredentialInventoryItem {
+    pub credential_id: String,
+    pub revision: i64,
+    pub name: String,
+    pub username: String,
+    pub auth_type: DeviceAuthType,
+    pub has_auth_secret: bool,
+}
+
 pub type Result<T> = std::result::Result<T, CredentialRuleError>;
 
 pub fn normalize_credential_name(raw: &str) -> Result<String> {

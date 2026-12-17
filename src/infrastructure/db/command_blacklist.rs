@@ -2,7 +2,6 @@ use crate::domain::execution::tx_operation::operation_commands;
 use crate::infrastructure::db;
 use anyhow::{Result, anyhow};
 use rneter::session::{RollbackPolicy, TxBlock, TxWorkflow};
-use sqlx::Row;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,15 +17,19 @@ pub fn storage_path() -> PathBuf {
 
 pub fn list_patterns() -> Result<Vec<String>> {
     db::run_sync(async {
-        let rows =
-            sqlx::query("SELECT pattern FROM blacklist_patterns ORDER BY normalized_pattern ASC")
-                .fetch_all(db::pool())
-                .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| row.get::<String, _>("pattern"))
-            .collect())
+        let mut connection = db::pool().acquire().await?;
+        read_patterns(&mut connection).await
     })
+}
+
+pub async fn read_patterns(connection: &mut sqlx::SqliteConnection) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar(
+            "SELECT pattern FROM blacklist_patterns ORDER BY normalized_pattern ASC",
+        )
+        .fetch_all(connection)
+        .await?,
+    )
 }
 
 pub fn add_pattern(pattern: &str) -> Result<(bool, PathBuf)> {
@@ -72,7 +75,11 @@ pub fn find_blocked_command(command: &str) -> Result<Option<BlockedCommand>> {
 }
 
 pub fn ensure_command_allowed(command: &str, context: &str) -> Result<()> {
-    if let Some(blocked) = find_blocked_command(command)? {
+    check_command(command, context, &list_patterns()?)
+}
+
+fn check_command(command: &str, context: &str, patterns: &[String]) -> Result<()> {
+    if let Some(blocked) = match_blocked_command(command, patterns.iter().map(String::as_str)) {
         return Err(anyhow!(
             "{} is blocked by blacklist pattern '{}': {}",
             context,
@@ -94,16 +101,22 @@ pub fn ensure_commands_allowed<'a>(
 }
 
 pub fn ensure_tx_block_allowed(tx_block: &TxBlock, context: &str) -> Result<()> {
+    check_block(tx_block, context, &list_patterns()?)
+}
+
+fn check_block(tx_block: &TxBlock, context: &str, patterns: &[String]) -> Result<()> {
+    let check = |commands: Vec<String>, location: &str| {
+        commands
+            .iter()
+            .try_for_each(|command| check_command(command, location, patterns))
+    };
     for (idx, step) in tx_block.steps.iter().enumerate() {
         let commands = operation_commands(&step.run)?;
-        ensure_commands_allowed(
-            commands.iter().map(String::as_str),
-            &format!("{} step {} command", context, idx),
-        )?;
+        check(commands, &format!("{} step {} command", context, idx))?;
         if let Some(rollback) = &step.rollback {
             let rollback_commands = operation_commands(rollback)?;
-            ensure_commands_allowed(
-                rollback_commands.iter().map(String::as_str),
+            check(
+                rollback_commands,
                 &format!("{} step {} rollback_command", context, idx),
             )?;
         }
@@ -111,8 +124,8 @@ pub fn ensure_tx_block_allowed(tx_block: &TxBlock, context: &str) -> Result<()> 
 
     if let RollbackPolicy::WholeResource { rollback, .. } = &tx_block.rollback_policy {
         let rollback_commands = operation_commands(rollback)?;
-        ensure_commands_allowed(
-            rollback_commands.iter().map(String::as_str),
+        check(
+            rollback_commands,
             &format!("{} whole_resource rollback", context),
         )?;
     }
@@ -121,9 +134,13 @@ pub fn ensure_tx_block_allowed(tx_block: &TxBlock, context: &str) -> Result<()> 
 }
 
 pub fn ensure_tx_workflow_allowed(workflow: &TxWorkflow, context: &str) -> Result<()> {
+    check_workflow(workflow, context, &list_patterns()?)
+}
+
+pub fn check_workflow(workflow: &TxWorkflow, context: &str, patterns: &[String]) -> Result<()> {
     for (idx, block) in workflow.blocks.iter().enumerate() {
         let block_context = format!("{} block {} ({})", context, idx, block.name);
-        ensure_tx_block_allowed(block, &block_context)?;
+        check_block(block, &block_context, patterns)?;
     }
     Ok(())
 }

@@ -46,6 +46,7 @@ async fn initial_schema_stores_authentication_only_in_device_credentials() -> Re
             "enable_enabled",
             "auth_type",
             "auth_metadata_json",
+            "revision",
         ]
     );
     assert!(connection_columns.contains(&"credential_id".to_string()));

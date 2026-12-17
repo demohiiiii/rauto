@@ -1,3 +1,4 @@
+use crate::application::inventory_sync::InventoryAccess;
 use crate::web::error::ApiError;
 #[cfg(feature = "agent")]
 use crate::web::state::AppState;
@@ -26,7 +27,13 @@ const WEB_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 #[derive(Debug)]
 pub struct WebAuth {
     password_digest: [u8; 32],
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, WebSession>>,
+}
+
+#[derive(Debug)]
+struct WebSession {
+    expires: Instant,
+    inventory_access: InventoryAccess,
 }
 
 impl WebAuth {
@@ -48,17 +55,30 @@ impl WebAuth {
         let token = URL_SAFE_NO_PAD.encode(bytes);
         let mut sessions = self.sessions();
         remove_expired_sessions(&mut sessions);
-        sessions.insert(token.clone(), Instant::now() + WEB_SESSION_TTL);
+        sessions.insert(
+            token.clone(),
+            WebSession {
+                expires: Instant::now() + WEB_SESSION_TTL,
+                inventory_access: InventoryAccess::WebManager,
+            },
+        );
         token
     }
 
     fn is_authenticated(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = session_cookie(headers) else {
-            return false;
-        };
+        self.inventory_access(headers).is_some()
+    }
+
+    fn inventory_access(&self, headers: &HeaderMap) -> Option<InventoryAccess> {
+        let token = session_cookie(headers)?;
         let mut sessions = self.sessions();
         remove_expired_sessions(&mut sessions);
-        sessions.contains_key(token)
+        sessions.get(token).map(|session| session.inventory_access)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restrict_inventory(&self, token: &str) {
+        self.sessions().get_mut(token).unwrap().inventory_access = InventoryAccess::InventoryOnly;
     }
 
     fn revoke_session(&self, headers: &HeaderMap) {
@@ -67,7 +87,7 @@ impl WebAuth {
         }
     }
 
-    fn sessions(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<String, WebSession>> {
         self.sessions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -150,17 +170,25 @@ pub async fn web_logout(
 
 pub async fn web_auth_middleware(
     State(auth): State<Arc<WebAuth>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if auth.is_authenticated(request.headers()) {
+    if let Some(access) = auth.inventory_access(request.headers()) {
+        request.extensions_mut().insert(access);
+        if let Some(token) = session_cookie(request.headers()) {
+            let subject = WebSubject(Sha256::digest(token.as_bytes()).into());
+            request.extensions_mut().insert(subject);
+        }
         return next.run(request).await;
     }
     if request.uri().path().starts_with("/api/integrations/v1/") {
-        return crate::web::handlers::integrations::unauthorized();
+        return crate::web::handlers::integrations::unauthorized(request.uri().path());
     }
     unauthorized("Unauthorized: Web login required").into_response()
 }
+
+#[derive(Clone)]
+pub(crate) struct WebSubject(pub [u8; 32]);
 
 #[cfg(feature = "agent")]
 pub async fn auth_middleware(
@@ -209,9 +237,9 @@ fn session_cookie(headers: &HeaderMap) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-fn remove_expired_sessions(sessions: &mut HashMap<String, Instant>) {
+fn remove_expired_sessions(sessions: &mut HashMap<String, WebSession>) {
     let now = Instant::now();
-    sessions.retain(|_, expires_at| *expires_at > now);
+    sessions.retain(|_, session| session.expires > now);
 }
 
 #[cfg(any(feature = "agent", test))]

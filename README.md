@@ -121,7 +121,9 @@ rauto web --bind 127.0.0.1 --port 3000
 - **Data Backup & Restore**: Backup full `~/.rauto` runtime data and restore when needed.
 - **Async Task Tracking**: Inspect queued/running/completed async jobs, events, artifacts, and recordings in Web UI.
 - **[Reusable timers](docs/en/timers.md)** let scheduled tasks share a cron expression and time zone.
-- **[Read-only inventory sync](docs/en/inventory-sync.md)** lets terminal clients such as Netterm fetch paged snapshots through a Web session and track renames by stable ID.
+- **[Read-only inventory sync](docs/en/inventory-sync.md)** lets terminal clients such as Netterm track connections by stable ID and optionally fetch credential bindings and SSH usernames, never authentication secrets.
+- **[Read-only gRPC preview](docs/en/integration-grpc.md)** optionally exposes three inventory RPCs on the same port as `serve` or `web`, using independent expiring tokens.
+- **[Terminal workflows](docs/en/workflow-plans.md)** support server-side previews for one saved target. For workflows enabled by an administrator, clients can submit plans, recover receipts, poll progress and request cancellation.
 - **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
 - **Multi-device Orchestration (Web + CLI)**: Run staged serial/parallel plans across multiple devices, reusing saved connections and current `tx` / `tx-workflow` capabilities.
 - **Command Blacklist**: Block dangerous commands globally before they are sent, with `*` wildcard support.

@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 const MAX_DEPTH: usize = 16;
 const MAX_EXPANSIONS: usize = 1_000;
 
+#[cfg(any(feature = "cli", all(test, feature = "server")))]
+#[path = "workflow_validation.rs"]
+pub(crate) mod validation;
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WorkflowControl {
@@ -47,13 +51,15 @@ enum ChoiceSelection {
     LegacyElse(Vec<Value>),
 }
 
+struct CheckedChoice {
+    name: String,
+    legacy: bool,
+    branches: Vec<WorkflowChoiceBranch>,
+    otherwise: Vec<Value>,
+}
+
 impl WorkflowChoice {
-    fn select(
-        self,
-        context: &Value,
-        renderer: &Renderer<'_>,
-        expansions: &mut usize,
-    ) -> Result<ChoiceSelection> {
+    fn checked(self) -> Result<CheckedChoice> {
         let WorkflowChoice {
             name,
             branches,
@@ -87,6 +93,26 @@ impl WorkflowChoice {
                 .all(|branch| !branch.condition.trim().is_empty()),
             "choice conditions cannot be empty"
         );
+        Ok(CheckedChoice {
+            name,
+            legacy,
+            branches,
+            otherwise,
+        })
+    }
+
+    fn select(
+        self,
+        context: &Value,
+        renderer: &Renderer<'_>,
+        expansions: &mut usize,
+    ) -> Result<ChoiceSelection> {
+        let CheckedChoice {
+            name,
+            legacy,
+            branches,
+            otherwise,
+        } = self.checked()?;
         for (index, branch) in branches.into_iter().enumerate() {
             *expansions += 1;
             ensure!(
@@ -160,6 +186,32 @@ pub fn has_workflow_controls(value: &Value) -> bool {
 #[error(transparent)]
 pub struct WorkflowError(anyhow::Error);
 
+#[derive(Debug, thiserror::Error)]
+enum TemplateFailure {
+    #[error("{0}")]
+    Missing(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[cfg(feature = "server")]
+pub(crate) enum WorkflowFailureKind {
+    MissingVariable,
+    Template,
+    Control,
+}
+
+#[cfg(feature = "server")]
+impl WorkflowError {
+    pub(crate) fn kind(&self) -> WorkflowFailureKind {
+        match self.0.downcast_ref::<TemplateFailure>() {
+            Some(TemplateFailure::Missing(_)) => WorkflowFailureKind::MissingVariable,
+            Some(TemplateFailure::Invalid(_)) => WorkflowFailureKind::Template,
+            None => WorkflowFailureKind::Control,
+        }
+    }
+}
+
 /// Render nested JSON with workflow control expansion.
 ///
 /// # Errors
@@ -180,10 +232,14 @@ fn expression_error(
     error: crate::RenderError,
 ) -> anyhow::Error {
     match renderer.missing_expression_variables(expression, context) {
-        Ok(missing) if !missing.is_empty() => anyhow!(
+        Ok(missing) if !missing.is_empty() => TemplateFailure::Missing(format!(
             "{prefix}: missing variable(s) {}; provide them in runtime variables",
             missing.join(", ")
-        ),
+        ))
+        .into(),
+        _ if matches!(error, crate::RenderError::Undefined) => {
+            TemplateFailure::Missing(format!("{prefix}: {error}")).into()
+        }
         _ => anyhow!("{prefix}: {error}"),
     }
 }
@@ -286,15 +342,14 @@ fn render_value(
                 let missing = renderer
                     .missing_variables(text, context)
                     .unwrap_or_default();
-                let detail = if missing.is_empty() {
-                    format!("template rendering failed at {path}: {error}")
+                if missing.is_empty() {
+                    TemplateFailure::Invalid(format!("template rendering failed at {path}: {error}"))
                 } else {
-                    format!(
+                    TemplateFailure::Missing(format!(
                         "missing template variable(s) at {path}: {}; provide them in runtime variables",
                         missing.join(", ")
-                    )
-                };
-                anyhow!(detail)
+                    ))
+                }
             })?;
             Ok(serde_json::from_str(rendered.trim()).unwrap_or(Value::String(rendered)))
         }

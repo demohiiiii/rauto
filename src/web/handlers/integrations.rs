@@ -1,93 +1,279 @@
-use crate::application::inventory_sync::{self, SyncError};
+use crate::application::inventory_sync::{self, InventoryAccess, Listing, Resource, SyncError};
+use crate::application::state::AppState;
+use crate::application::workflow_plans::{self, PlanError};
+use crate::application::workflow_runs::{self, RunError};
+use crate::domain::task::workflow::WorkflowStatus;
 use crate::infrastructure::db::inventory_catalog::InventoryReadIssue;
 use crate::interfaces::api::models::integrations::{
-    Capabilities, IntegrationError, InventoryPage, PageQuery,
+    CapabilityQuery, ConnectionQuery, IntegrationError, PageQuery, PlanRequest, SubmitRequest,
+    TaskQuery, WorkflowDetail, WorkflowSummary,
 };
+use crate::web::auth::WebSubject;
 use axum::{
-    Json,
-    extract::{Query, rejection::QueryRejection},
-    http::StatusCode,
+    Extension, Json,
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use std::sync::Arc;
 
-fn error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+fn error(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
     let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
-    tracing::info!(%trace_id, code, "inventory integration request failed");
+    tracing::info!(%trace_id, code, "integration request failed");
     error_response(status, code, message, trace_id)
 }
 
 fn error_response(
     status: StatusCode,
     code: &'static str,
-    message: &'static str,
+    message: impl Into<String>,
     trace_id: String,
 ) -> Response {
     (
         status,
         Json(IntegrationError {
             code,
-            message,
+            message: message.into(),
             trace_id,
         }),
     )
         .into_response()
 }
 
-pub fn unauthorized() -> Response {
-    error(
+pub fn unauthorized(path: &str) -> Response {
+    let resource = match path {
+        "/api/integrations/v1/capabilities" => "capabilities",
+        "/api/integrations/v1/connections" => "connections",
+        "/api/integrations/v1/credentials" => "credentials",
+        _ => "workflows",
+    };
+    let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
+    tracing::info!(%trace_id, resource, code = "unauthorized", "integration request failed");
+    error_response(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "Web login required",
+        trace_id,
     )
 }
 
-impl IntoResponse for SyncError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::InvalidLimit => error(
-                StatusCode::BAD_REQUEST,
-                "invalid_limit",
-                "Invalid inventory page limit",
-            ),
-            Self::InvalidCursor => error(
-                StatusCode::BAD_REQUEST,
-                "invalid_cursor",
-                "Invalid inventory cursor",
-            ),
-            Self::SnapshotChanged => error(
-                StatusCode::CONFLICT,
-                "snapshot_changed",
-                "Inventory changed during pagination",
-            ),
-            Self::Read(source) => {
-                let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
-                let code = "inventory_read_failed";
-                tracing::error!(%trace_id, code, error_kind = %InventoryReadIssue::classify(&source), "inventory snapshot read failed");
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    code,
-                    "Cannot read inventory",
-                    trace_id,
-                )
-            }
+fn sync_response<Payload: serde::Serialize>(
+    resource: &'static str,
+    result: Result<Payload, SyncError>,
+) -> Response {
+    let error = match result {
+        Ok(payload) => return Json(payload).into_response(),
+        Err(error) => error,
+    };
+    let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
+    let (status, code) = match &error {
+        SyncError::InvalidQuery => (StatusCode::BAD_REQUEST, "invalid_query"),
+        SyncError::InvalidLimit => (StatusCode::BAD_REQUEST, "invalid_limit"),
+        SyncError::InvalidCursor => (StatusCode::BAD_REQUEST, "invalid_cursor"),
+        SyncError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+        SyncError::SnapshotChanged => (StatusCode::CONFLICT, "snapshot_changed"),
+        SyncError::Read(source) => {
+            let (code, message) = if resource == "credentials" {
+                ("credential_read_failed", "Cannot read credential metadata")
+            } else {
+                ("inventory_read_failed", "Cannot read inventory")
+            };
+            tracing::error!(%trace_id, resource, code, error_kind = %InventoryReadIssue::classify(source), "inventory snapshot read failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, code, message, trace_id);
         }
+    };
+    tracing::info!(%trace_id, resource, code, "integration request failed");
+    error_response(status, code, error.to_string(), trace_id)
+}
+
+pub async fn capabilities(
+    Extension(access): Extension<InventoryAccess>,
+    query: Result<Query<CapabilityQuery>, QueryRejection>,
+) -> Response {
+    let result = match query {
+        Ok(Query(query)) => inventory_sync::capabilities(access, query.include).await,
+        Err(_) => Err(SyncError::InvalidQuery),
+    };
+    sync_response("capabilities", result)
+}
+
+pub async fn connections(
+    Extension(access): Extension<InventoryAccess>,
+    query: Result<Query<ConnectionQuery>, QueryRejection>,
+) -> Response {
+    let result = match query {
+        Ok(Query(ConnectionQuery {
+            include,
+            limit,
+            cursor,
+        })) => {
+            let listing = if include.is_some() {
+                Listing::Extended(Resource::Connections)
+            } else {
+                Listing::Inventory
+            };
+            inventory_sync::page(access, listing, PageQuery { limit, cursor }).await
+        }
+        Err(_) => Err(SyncError::InvalidQuery),
+    };
+    sync_response("connections", result)
+}
+
+pub async fn credentials(
+    Extension(access): Extension<InventoryAccess>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Response {
+    let result = match query {
+        Ok(Query(query)) => {
+            inventory_sync::page(access, Listing::Extended(Resource::Credentials), query).await
+        }
+        Err(_) => Err(SyncError::InvalidQuery),
+    };
+    sync_response("credentials", result)
+}
+
+impl IntoResponse for PlanError {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::Missing => (StatusCode::NOT_FOUND, "workflow_not_found"),
+            Self::TargetMissing => (StatusCode::NOT_FOUND, "target_not_found"),
+            Self::Targets => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_targets"),
+            Self::Parameters(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_parameters"),
+            Self::Stale => (StatusCode::CONFLICT, "plan_stale"),
+            Self::Read(ref source) => {
+                let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
+                tracing::error!(%trace_id, error_kind = %InventoryReadIssue::classify(source), "workflow catalog read failed");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "workflow_read_failed",
+                    self.to_string(),
+                    trace_id,
+                );
+            }
+        };
+        error(status, code, self.to_string())
     }
 }
 
-pub async fn capabilities() -> Result<Json<Capabilities>, SyncError> {
-    inventory_sync::capabilities().await.map(Json)
+pub async fn workflows() -> Result<Json<Vec<WorkflowSummary>>, PlanError> {
+    workflow_plans::list().await.map(Json)
 }
 
-pub async fn connections(query: Result<Query<PageQuery>, QueryRejection>) -> Response {
-    let Ok(Query(query)) = query else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_query",
-            "Invalid inventory query",
-        );
+pub async fn workflow(Path(id): Path<String>) -> Result<Json<WorkflowDetail>, PlanError> {
+    workflow_plans::detail(&id).await.map(Json)
+}
+
+pub async fn plan(
+    State(state): State<Arc<AppState>>,
+    Extension(subject): Extension<WebSubject>,
+    body: Result<Json<PlanRequest>, JsonRejection>,
+) -> Response {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            return error(
+                rejection.status(),
+                "invalid_request",
+                "Invalid workflow plan request",
+            );
+        }
     };
-    inventory_sync::page(query)
+    match workflow_plans::preview(&state.defaults, subject.0, request).await {
+        Ok(mut plan) => {
+            if !plan.blockers.is_empty() {
+                let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
+                tracing::info!(%trace_id, blockers = ?plan.blockers, "workflow preview blocked");
+                plan.trace_id = Some(trace_id);
+            }
+            Json(plan).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+impl IntoResponse for RunError {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::Key => (StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
+            Self::Missing => (StatusCode::NOT_FOUND, "request_not_found"),
+            Self::TaskMissing => (StatusCode::NOT_FOUND, "task_not_found"),
+            Self::InvalidSequence => (StatusCode::BAD_REQUEST, "invalid_query"),
+            Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
+            Self::Stale => (StatusCode::CONFLICT, "plan_stale"),
+            Self::Storage(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "workflow_queue_unavailable",
+            ),
+        };
+        error(status, code, self.to_string())
+    }
+}
+
+pub async fn submit(
+    State(state): State<Arc<AppState>>,
+    Extension(subject): Extension<WebSubject>,
+    headers: HeaderMap,
+    body: Result<Json<SubmitRequest>, JsonRejection>,
+) -> Response {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let (Some(key), None) = (
+        keys.next().and_then(|value| value.to_str().ok()),
+        keys.next(),
+    ) else {
+        return RunError::Key.into_response();
+    };
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            return error(
+                rejection.status(),
+                "invalid_request",
+                "Expected a plan_id only",
+            );
+        }
+    };
+    workflow_runs::submit(&state.defaults, &subject.0, key, &request.plan_id)
         .await
-        .map(Json::<InventoryPage>)
+        .map(|receipt| {
+            state.workflow_queue().notify_one();
+            (StatusCode::ACCEPTED, Json(receipt))
+        })
         .into_response()
+}
+
+pub async fn receipt(Path(key): Path<String>) -> Response {
+    workflow_runs::lookup(&key).await.map(Json).into_response()
+}
+
+pub async fn task(
+    Path(task_id): Path<String>,
+    query: Result<Query<TaskQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return RunError::InvalidSequence.into_response();
+    };
+    workflow_runs::task(task_id, query.after_seq)
+        .await
+        .map(Json)
+        .into_response()
+}
+
+pub async fn cancel(State(state): State<Arc<AppState>>, Path(task_id): Path<String>) -> Response {
+    match workflow_runs::cancel(task_id).await {
+        Ok(result) => {
+            let status = match result.status {
+                WorkflowStatus::Cancelling => StatusCode::ACCEPTED,
+                WorkflowStatus::Cancelled => {
+                    state.workflow_queue().notify_one();
+                    StatusCode::OK
+                }
+                _ => StatusCode::OK,
+            };
+            (status, Json(result)).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
 }

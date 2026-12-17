@@ -1,9 +1,50 @@
+use netfact_protocol::agent::v1::{
+    AgentInfoRequest, ListConnectionsRequest, ListCredentialsRequest,
+    agent_task_service_client::AgentTaskServiceClient,
+};
+use sha2::{Digest, Sha256};
 use std::future::pending;
 use std::process::Command;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+
+const INTEGRATION_TOKEN: &str = "embedded-test-only";
+
+fn integration_config() -> Vec<u8> {
+    serde_json::json!({"clients":[{
+        "id":"embedded", "token_sha256":hex::encode(Sha256::digest(INTEGRATION_TOKEN)),
+        "scopes":["inventory.read", "credentials.metadata.read"], "expires_at":"2099-01-01T00:00:00Z"
+    }]})
+    .to_string()
+    .into_bytes()
+}
+
+fn authorized<Input>(input: Input) -> anyhow::Result<tonic::Request<Input>> {
+    let mut request = tonic::Request::new(input);
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {INTEGRATION_TOKEN}").parse()?,
+    );
+    Ok(request)
+}
+
+async fn check_grpc_access(base: &str, enabled: bool) -> anyhow::Result<()> {
+    let mut client = AgentTaskServiceClient::connect(base.to_owned()).await?;
+    let result = client
+        .get_agent_info(authorized(AgentInfoRequest {})?)
+        .await;
+    if enabled {
+        assert_eq!(
+            result?.into_inner().capabilities,
+            ["inventory.read", "credentials.metadata.read"]
+        );
+    } else {
+        assert!(result.is_err());
+    }
+    Ok(())
+}
 
 #[test]
 fn embedded_service_lifecycle() -> anyhow::Result<()> {
@@ -15,6 +56,7 @@ fn embedded_service_lifecycle() -> anyhow::Result<()> {
     let status = Command::new(std::env::current_exe()?)
         .args(["--exact", "embedded_service_lifecycle"])
         .env("RAUTO_HOME", &root)
+        .env_remove("RAUTO_INTEGRATION_GRPC_CONFIG")
         .env("RAUTO_EMBEDDED_TEST_DIR", &root)
         .status()?;
     std::fs::remove_dir_all(&root)?;
@@ -40,13 +82,28 @@ async fn run_in_isolated_home() -> anyhow::Result<()> {
         let listener = bind().await?;
         let base = format!("http://{}", listener.local_addr()?);
         let (stop, stopped) = oneshot::channel::<()>();
-        let service = tokio::spawn(rauto::serve(listener, password.clone(), async {
+        let shutdown = async {
             let _ = stopped.await;
-        }));
+        };
+        let service = if cancel {
+            let mut options = rauto::ServeOptions::default();
+            options.integration_grpc = Some(rauto::IntegrationGrpcConfig::from_json(
+                &integration_config(),
+            )?);
+            tokio::spawn(rauto::serve_with_options(
+                listener,
+                password.clone(),
+                options,
+                shutdown,
+            ))
+        } else {
+            tokio::spawn(rauto::serve(listener, password.clone(), shutdown))
+        };
         assert_eq!(
             client.get(format!("{base}/health")).send().await?.status(),
             200
         );
+        check_grpc_access(&base, cancel).await?;
         assert_eq!(
             client
                 .get(format!("{base}/api/templates"))
@@ -61,12 +118,14 @@ async fn run_in_isolated_home() -> anyhow::Result<()> {
             .send()
             .await?;
         assert!(login.status().is_success());
-        if !cancel {
-            let cookie = login.headers()[reqwest::header::SET_COOKIE]
-                .to_str()?
-                .split(';')
-                .next()
-                .unwrap();
+        let cookie = login.headers()[reqwest::header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap();
+        if cancel {
+            check_credential_metadata(&client, &base, cookie).await?;
+        } else {
             check_online_restore(&client, &base, cookie).await?;
         }
         assert!(root.join("rauto.db").exists());
@@ -107,6 +166,143 @@ async fn run_in_isolated_home() -> anyhow::Result<()> {
         .await?;
     assert!(enabled);
     database.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[tokio::test]
+async fn integration_grpc_cli_starts_with_explicit_config_only() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    for command in ["serve", "web"] {
+        if command == "web" && !cfg!(feature = "web") {
+            continue;
+        }
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("redact-config.json");
+        std::fs::write(
+            root.path().join("config.toml"),
+            "[web]\npassword = 'integration-test'\n",
+        )?;
+        let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_rauto"));
+        let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        process
+            .env("RAUTO_HOME", root.path())
+            .env_remove("RAUTO_INTEGRATION_GRPC_CONFIG")
+            .args([command, "--port", &address.port().to_string()])
+            .kill_on_drop(true);
+        if command == "serve" {
+            process.arg("--integration-grpc-config").arg(&path);
+        } else {
+            process.env("RAUTO_INTEGRATION_GRPC_CONFIG", &path);
+        }
+        std::fs::write(&path, "{\"clients\":[\"redact-invalid\"]}")?;
+        let failure = timeout(Duration::from_secs(15), process.output()).await??;
+        assert!(!failure.status.success());
+        let logs = [failure.stdout, failure.stderr].concat();
+        let logs = String::from_utf8_lossy(&logs);
+        assert!(logs.contains("integration-grpc-config"));
+        assert!(!logs.contains("redact-"));
+        std::fs::write(&path, integration_config())?;
+        let mut child = process
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let base = format!("http://{address}");
+        let http = reqwest::Client::builder().no_proxy().http1_only().build()?;
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if child.try_wait()?.is_some() {
+                    anyhow::bail!("service exited during startup");
+                }
+                if let Ok(response) = http.get(format!("{base}/health")).send().await {
+                    response.error_for_status()?;
+                    return check_grpc_access(&base, true).await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+async fn check_credential_metadata(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+) -> anyhow::Result<()> {
+    use reqwest::header::COOKIE;
+    use serde_json::{Value, json};
+    let created = client
+        .post(format!("{base}/api/credentials"))
+        .header(COOKIE, cookie)
+        .json(&json!({"name":"local-agent", "username":"Demo", "auth_type":"agent"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    for (port, expected) in [(22, 200), (0, 400)] {
+        let response = client
+            .put(format!("{base}/api/connections/demo"))
+            .header(COOKIE, cookie)
+            .json(&json!({"connection":{"connection_name":"demo","host":"192.0.2.10","port":port,"credential_id":created["id"]}}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let mut grpc = AgentTaskServiceClient::connect(base.to_owned()).await?;
+    let endpoints = grpc
+        .list_connections(authorized(ListConnectionsRequest {})?)
+        .await?
+        .into_inner()
+        .connections;
+    let accounts = grpc
+        .list_credentials(authorized(ListCredentialsRequest {})?)
+        .await?
+        .into_inner()
+        .credentials;
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(endpoints[0].port, 22);
+    assert_eq!(endpoints[0].credential_id, accounts[0].id);
+    assert_eq!(accounts[0].id, created["id"]);
+    let read = async |resource: &str| {
+        client
+            .get(format!("{base}/api/integrations/v1/{resource}"))
+            .header(COOKIE, cookie)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let caps = read("capabilities?include=credentials").await?;
+    assert_eq!(
+        caps["capabilities"],
+        json!(["inventory.read", "credentials.metadata.read"])
+    );
+    let bindings = read("connections?include=credentials").await?;
+    let credentials = read("credentials").await?;
+    assert_eq!(bindings["items"][0]["credential_id"], created["id"]);
+    assert_eq!(
+        credentials["items"],
+        json!([{
+            "credential_id":created["id"], "revision":1, "name":"local-agent", "username":"Demo",
+            "auth_type":"agent", "has_auth_secret":false
+        }])
+    );
+    for field in [
+        "instance_id",
+        "catalog_epoch",
+        "scope_id",
+        "catalog_revision",
+        "credential_catalog_revision",
+    ] {
+        assert_eq!(bindings[field], credentials[field]);
+    }
+    assert_eq!(bindings["credential_catalog_revision"], 2);
     Ok(())
 }
 

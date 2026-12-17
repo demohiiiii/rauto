@@ -1,16 +1,65 @@
 use crate::cli::JsonTemplateCommands;
 use crate::config::content_store;
+use crate::domain::template::workflow_publication::Publication;
 use crate::tx_operation::command_timeout_secs;
 use anyhow::Result;
 use rneter::session::{RollbackPolicy, SessionOperation, TxBlock, TxWorkflowResult};
 use std::fmt::Write as _;
+use std::io::Read;
 use std::path::PathBuf;
+
+fn read_publication(reader: impl Read) -> Result<Publication> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    let size = reader
+        .take(u64::try_from(LIMIT + 1)?)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(size <= LIMIT, "publication file exceeds 64 KiB");
+    serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid publication JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+pub(crate) async fn set_publication(name: &str, file: Option<PathBuf>) -> Result<()> {
+    use crate::infrastructure::db::workflow_catalog;
+    let name = crate::cli::json_templates::safe_json_template_name(name)?;
+    let publication = file
+        .map(|path| read_publication(std::fs::File::open(path)?))
+        .transpose()?;
+    let (id, revision) = workflow_catalog::set_publication(&name, publication.as_ref()).await?;
+    let action = if publication.is_some() {
+        "Published"
+    } else {
+        "Unpublished"
+    };
+    println!("{action} '{name}' ({id}, revision {revision})");
+    Ok(())
+}
 
 pub(crate) fn run_tx_workflow_template_command(cmd: JsonTemplateCommands) -> Result<()> {
     run_json_template_command(
         crate::cli::json_templates::JsonTemplateKind::TxWorkflow,
         cmd,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_publication_stops_at_the_first_excess_byte() -> Result<()> {
+    let mut bytes = include_bytes!("../../tests/fixtures/workflow-publication-v1.json").to_vec();
+    bytes.resize(65_536, b' ');
+    read_publication(bytes.as_slice())?.validate()?;
+    let mut oversized = std::io::repeat(b' ').take(65_536 + 1024);
+    let Err(error) = read_publication(&mut oversized) else {
+        panic!("oversized publication was accepted");
+    };
+    assert_eq!(error.to_string(), "publication file exceeds 64 KiB");
+    assert_eq!(oversized.limit(), 1023);
+    Ok(())
 }
 
 fn run_json_template_command(

@@ -209,6 +209,12 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
             cli::config_fetch::run_config_command(cmd, &cli.global_opts).await?;
         }
         Commands::TxWorkflow(cmd) => match cmd.command {
+            Some(TxWorkflowSubcommand::Publish { name, file }) => {
+                cli::tx_workflow::set_publication(&name, Some(file)).await?;
+            }
+            Some(TxWorkflowSubcommand::Unpublish { name }) => {
+                cli::tx_workflow::set_publication(&name, None).await?;
+            }
             Some(TxWorkflowSubcommand::Template { command }) => {
                 cli::tx_workflow::run_tx_workflow_template_command(command)?;
             }
@@ -349,6 +355,11 @@ async fn start_service(
     defaults: application::options::ConnectionDefaults,
     lock: infrastructure::runtime::RuntimeLock,
 ) -> Result<()> {
+    let integration_grpc = args
+        .integration_grpc_config
+        .as_deref()
+        .map(crate::IntegrationGrpcConfig::from_file)
+        .transpose()?;
     let sink = args.netfact.build_sink()?;
     let password = config::app_config::load_or_create_web_password()?;
     if password.generated {
@@ -357,7 +368,16 @@ async fn start_service(
     }
     let listener = tokio::net::TcpListener::bind((args.bind.as_str(), args.port)).await?;
     web::supervise(stop_on_interrupt(), |stopped| async move {
-        web::run_web_server(listener, password.password, defaults, sink, &lock, stopped).await
+        web::run_web_server(
+            listener,
+            password.password,
+            defaults,
+            sink,
+            integration_grpc,
+            &lock,
+            stopped,
+        )
+        .await
     })
     .await?
 }

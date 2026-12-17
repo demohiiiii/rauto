@@ -107,6 +107,8 @@ pub use standard::{exec_command, execute_exec_batch, execute_show, execute_show_
 pub(crate) use tx_workflow::execute_scheduled_tx_workflow;
 #[cfg(feature = "server")]
 pub use tx_workflow::execute_tx_workflow;
+#[cfg(feature = "server")]
+pub(crate) use tx_workflow::validated_workflow;
 
 /// Stage and message prefix used for the terminal "failed" task event.
 struct TaskFailureEvent {

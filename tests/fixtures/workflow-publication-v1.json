@@ -1,0 +1,9 @@
+{
+  "description": "Preview a device inventory report",
+  "risk": "read_only",
+  "parameters": {
+    "section": {"type": "string", "required": true, "enum": ["system", "model"], "max_length": 12},
+    "include_model": {"type": "boolean", "default": true},
+    "count": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1}
+  }
+}

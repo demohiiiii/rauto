@@ -15,4 +15,4 @@ pub(crate) use server::run_web_server;
 mod embedded;
 #[cfg(feature = "cli")]
 pub(crate) use embedded::supervise;
-pub use embedded::{ServeError, serve};
+pub use embedded::{ServeError, ServeOptions, serve, serve_with_options};

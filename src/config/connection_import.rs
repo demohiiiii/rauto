@@ -303,6 +303,21 @@ mod tests {
     }
 
     #[test]
+    fn import_rejects_zero_ports_but_allows_missing_ports() -> anyhow::Result<()> {
+        let parsed = super::parse_csv(
+            "devices.csv",
+            b"name,port\nwrong,0\nmissing,\nvalid,65535\n",
+        )?;
+        assert_eq!(parsed.failures.len(), 1);
+        assert_eq!(parsed.failures[0].row, 2);
+        assert!(parsed.failures[0].message.contains("invalid port"));
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0].connection.port, None);
+        assert_eq!(parsed.rows[1].connection.port, Some(u16::MAX));
+        Ok(())
+    }
+
+    #[test]
     fn zero_connection_timeout_is_rejected() {
         let mapping =
             build_header_mapping(&["host".to_string(), "connect_timeout_secs".to_string()])

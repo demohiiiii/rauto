@@ -4,11 +4,12 @@ use sqlx::Row;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod helpers;
+pub(super) mod helpers;
 use self::helpers::{parse_device_encoding, parse_linux_shell_flavor, parse_ssh_security_profile};
 use crate::domain::connection::{
     SshSecurityProfile, normalize_labels_json, normalize_name_list, normalize_vars_json,
     parse_labels_json, parse_vars_json, validate_persisted_connect_timeout,
+    validate_persisted_port,
 };
 use crate::domain::device::{DeviceEncoding, LinuxShellFlavor};
 
@@ -215,17 +216,20 @@ pub fn delete_connection(name: &str) -> Result<bool> {
     let safe = safe_connection_name(name)?;
     db::run_sync(async move {
         let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-        let deleted = sqlx::query("DELETE FROM connections WHERE name = ?")
-            .bind(&safe)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected()
-            > 0;
-        if deleted {
+        let deleted = sqlx::query_scalar::<_, bool>(
+            "DELETE FROM connections WHERE name = ? RETURNING credential_id IS NOT NULL",
+        )
+        .bind(&safe)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(was_bound) = deleted {
             db::inventory_catalog::advance(&mut transaction).await?;
+            if was_bound {
+                db::inventory_catalog::advance_credentials(&mut transaction).await?;
+            }
         }
         transaction.commit().await?;
-        Ok(deleted)
+        Ok(deleted.is_some())
     })
 }
 
@@ -258,17 +262,19 @@ pub enum RenameError {
 }
 
 fn persist_connection(source: &str, name: &str, data: &SavedConnection) -> Result<()> {
+    validate_persisted_port(data.port)?;
     validate_persisted_connect_timeout(data.connect_timeout_secs)?;
     let groups = normalize_name_list(&data.groups)?;
 
     let timestamp = now_ms()?;
     db::run_sync(async move {
         let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-        let previous =
-            sqlx::query_scalar::<_, i64>("SELECT revision FROM connections WHERE name = ?")
-                .bind(source)
-                .fetch_optional(&mut *transaction)
-                .await?;
+        let previous = sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT revision, credential_id FROM connections WHERE name = ?",
+        )
+        .bind(source)
+        .fetch_optional(&mut *transaction)
+        .await?;
         let renamed = source != name;
         if renamed {
             anyhow::ensure!(previous.is_some(), RenameError::NotFound);
@@ -297,8 +303,11 @@ fn persist_connection(source: &str, name: &str, data: &SavedConnection) -> Resul
         if rewrite_groups {
             insert_memberships(&mut transaction, name, &groups, timestamp).await?;
         }
-        if previous != Some(revision) {
+        if previous.as_ref().map(|(revision, _)| *revision) != Some(revision) {
             db::inventory_catalog::advance(&mut transaction).await?;
+        }
+        if previous.and_then(|(_, binding)| binding) != data.credential_id {
+            db::inventory_catalog::advance_credentials(&mut transaction).await?;
         }
         transaction.commit().await?;
         Ok(())

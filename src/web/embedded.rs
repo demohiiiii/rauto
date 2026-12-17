@@ -7,6 +7,12 @@ use tokio::net::TcpListener;
 use tokio::runtime::RuntimeFlavor;
 use tokio::sync::oneshot;
 
+#[derive(Default)]
+#[non_exhaustive]
+pub struct ServeOptions {
+    pub integration_grpc: Option<crate::IntegrationGrpcConfig>,
+}
+
 /// Startup and runtime failures of the embedded API service.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -43,6 +49,19 @@ pub async fn serve(
     password: String,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
+    serve_with_options(listener, password, ServeOptions::default(), shutdown).await
+}
+
+/// Serves the authenticated API with optional integration endpoints.
+///
+/// # Errors
+/// Returns [`ServeError`] if prerequisites, initialization, or service execution fail.
+pub async fn serve_with_options(
+    listener: TcpListener,
+    password: String,
+    options: ServeOptions,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), ServeError> {
     if password.trim().is_empty() {
         return Err(ServeError::EmptyPassword);
     }
@@ -72,6 +91,7 @@ pub async fn serve(
             password,
             ConnectionDefaults::default(),
             None,
+            options.integration_grpc,
             &lock,
             stopped,
         )

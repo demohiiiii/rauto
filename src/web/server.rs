@@ -91,11 +91,13 @@ pub(crate) async fn run_web_server(
     password: String,
     defaults: ConnectionDefaults,
     netfact_sink: Option<Sink>,
+    integration_grpc: Option<crate::IntegrationGrpcConfig>,
     runtime_lock: &RuntimeLock,
     shutdown: impl Future + Send + 'static,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
     let state = AppState::new(defaults);
+    crate::application::workflow_runs::recover().await?;
     let delivery =
         crate::application::netfact::start_with_sink(state.clone(), netfact_sink).await?;
     let control =
@@ -107,10 +109,14 @@ pub(crate) async fn run_web_server(
                 return Err(error);
             }
         };
-    let app = build_web_app(state.clone(), &password);
+    let app = build_web_app(state.clone(), &password, integration_grpc);
     let scheduler = spawn_scheduler(state.clone());
+    let worker = tokio::spawn(crate::application::workflow_runs::run(state.clone()));
     let result = serve_app(listener, addr, app, state.clone(), shutdown).await;
     state.begin_shutdown();
+    if worker.await.is_err() {
+        tracing::error!("workflow worker failed to join");
+    }
     if let Err(error) = scheduler.await {
         tracing::warn!("cron scheduler failed to join: {error}");
     }
@@ -212,9 +218,20 @@ pub(crate) async fn run_agent_server(
     Ok(())
 }
 
-fn build_web_app(state: Arc<AppState>, password: &str) -> Router {
+fn build_web_app(
+    state: Arc<AppState>,
+    password: &str,
+    integration_grpc: Option<crate::IntegrationGrpcConfig>,
+) -> Router {
+    let app = web_routes(state, Arc::new(WebAuth::new(password)));
+    match integration_grpc {
+        Some(config) => app.merge(crate::interfaces::grpc::routes(config)),
+        None => app,
+    }
+}
+
+fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
     use crate::web::handlers::integrations;
-    let auth = Arc::new(WebAuth::new(password));
     let protected_routes = local_api_routes()
         .merge(schedule_api_routes())
         .route(
@@ -224,6 +241,38 @@ fn build_web_app(state: Arc<AppState>, password: &str) -> Router {
         .route(
             "/api/integrations/v1/connections",
             get(integrations::connections),
+        )
+        .route(
+            "/api/integrations/v1/credentials",
+            get(integrations::credentials),
+        )
+        .route(
+            "/api/integrations/v1/workflows",
+            get(integrations::workflows),
+        )
+        .route(
+            "/api/integrations/v1/workflows/{id}",
+            get(integrations::workflow),
+        )
+        .route(
+            "/api/integrations/v1/workflow-plans",
+            post(integrations::plan).layer(axum::extract::DefaultBodyLimit::max(65536)),
+        )
+        .route(
+            "/api/integrations/v1/workflow-runs",
+            post(integrations::submit).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/integrations/v1/workflow-runs/by-request/{request_id}",
+            get(integrations::receipt),
+        )
+        .route(
+            "/api/integrations/v1/tasks/{task_id}",
+            get(integrations::task),
+        )
+        .route(
+            "/api/integrations/v1/tasks/{task_id}/cancel",
+            post(integrations::cancel),
         )
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -716,7 +765,12 @@ async fn disable_cache(req: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
+mod integration_grpc_tests;
+#[cfg(test)]
 mod inventory_tests;
+
+#[cfg(test)]
+mod workflow_plan_tests;
 
 #[cfg(test)]
 mod rneter_integration_tests;
@@ -765,7 +819,7 @@ mod tests {
     #[cfg(not(feature = "web"))]
     #[tokio::test]
     async fn headless_service_keeps_health_but_has_no_ui_routes() {
-        let app = super::build_web_app(AppState::new(web_test_defaults()), "test-password");
+        let app = super::build_web_app(AppState::new(web_test_defaults()), "test-password", None);
         for (path, expected) in [
             ("/health", StatusCode::OK),
             ("/", StatusCode::NOT_FOUND),
@@ -1213,7 +1267,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_api_requires_a_valid_web_session() {
-        let app = super::build_web_app(AppState::new(web_test_defaults()), "test-password");
+        let app = super::build_web_app(AppState::new(web_test_defaults()), "test-password", None);
 
         let unauthorized_response = app
             .clone()

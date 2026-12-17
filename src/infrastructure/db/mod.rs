@@ -35,6 +35,7 @@ mod profile;
 pub mod schedule_store;
 pub mod task_store;
 pub mod timer_store;
+pub mod workflow_catalog;
 
 #[cfg(test)]
 mod initial_schema;
@@ -108,6 +109,7 @@ const _: &str = include_str!("../../../migrations/202609220001_initial.sql");
 const _: &str = include_str!("../../../migrations/202610160001_remove_template_directory.sql");
 const _: &str = include_str!("../../../migrations/202612140001_netfact_and_timers.sql");
 const _: &str = include_str!("../../../migrations/202612160001_inventory_catalog.sql");
+const _: &str = include_str!("../../../migrations/202612170001_workflow_publication.sql");
 #[cfg(not(test))]
 static DB_MIGRATED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -470,6 +472,111 @@ mod tests {
                 .is_empty()
         );
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workflow_upgrade_preserves_private_templates_and_assigns_stable_ids() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let previous = Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 202612170001)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..Migrator::DEFAULT
+        };
+        previous.run(&pool).await?;
+        sqlx::query("INSERT INTO tx_workflow_templates VALUES ('demo', 'original', 1, 2)")
+            .execute(&pool)
+            .await?;
+        MIGRATOR.run(&pool).await?;
+        let select = "SELECT workflow_id, workflow_revision, publication_json, content FROM tx_workflow_templates";
+        let before: (String, i64, Option<String>, String) =
+            sqlx::query_as(select).fetch_one(&pool).await?;
+        assert!(before.0.starts_with("wf_"));
+        assert_eq!(before, (before.0.clone(), 1, None, "original".into()));
+        MIGRATOR.run(&pool).await?;
+        assert_eq!(before, sqlx::query_as(select).fetch_one(&pool).await?);
+        assert!(
+            sqlx::query("UPDATE tx_workflow_templates SET workflow_id = 'other'")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        sqlx::raw_sql("DELETE FROM tx_workflow_templates; INSERT INTO tx_workflow_templates(name,content,created_at_ms,updated_at_ms) VALUES ('demo','original',1,2);")
+            .execute(&pool).await?;
+        let next: String = sqlx::query_scalar("SELECT workflow_id FROM tx_workflow_templates")
+            .fetch_one(&pool)
+            .await?;
+        assert_ne!(next, before.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inventory_credential_upgrade_preserves_bindings_and_revisions_on_reopen() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("upgrade.db");
+        let open = || {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(connect_options(&path))
+        };
+        let pool = open().await?;
+        let previous = Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|migration| migration.version <= 202612160001)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..Migrator::DEFAULT
+        };
+        previous.run(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
+             VALUES ('existing','ops','Admin','unreadable',1,1);
+             INSERT INTO connections(name,credential_id,revision,created_at_ms,updated_at_ms)
+             VALUES ('edge','existing',7,1,1);
+             INSERT INTO inventory_groups VALUES ('lab',NULL,1,1);
+             INSERT INTO inventory_group_members VALUES ('lab','edge',1);
+             UPDATE inventory_catalog SET catalog_revision=105;",
+        ).execute(&pool).await?;
+        let identity = "SELECT instance_id,catalog_epoch,connection_id,c.revision,catalog_revision
+                        FROM connections c CROSS JOIN inventory_catalog";
+        let before: (String, String, String, i64, i64) =
+            sqlx::query_as(identity).fetch_one(&pool).await?;
+        assert_eq!((before.3, before.4), (7, 105));
+        pool.close().await;
+        for _ in 0..2 {
+            let pool = open().await?;
+            MIGRATOR.run(&pool).await?;
+            assert_eq!(before, sqlx::query_as(identity).fetch_one(&pool).await?);
+            let binding: (String, i64, String, i64) = sqlx::query_as(
+                "SELECT d.id,d.revision,m.group_name,credential_catalog_revision
+                 FROM connections c JOIN device_credentials d ON d.id=c.credential_id
+                 JOIN inventory_group_members m ON m.connection_name=c.name CROSS JOIN inventory_catalog",
+            ).fetch_one(&pool).await?;
+            assert_eq!(binding, ("existing".into(), 1, "lab".into(), 0));
+            assert!(
+                sqlx::query("PRAGMA foreign_key_check")
+                    .fetch_all(&pool)
+                    .await?
+                    .is_empty()
+            );
+            assert!(
+                sqlx::query("DELETE FROM device_credentials WHERE id='existing'")
+                    .execute(&pool)
+                    .await
+                    .is_err()
+            );
+            pool.close().await;
+        }
         Ok(())
     }
 

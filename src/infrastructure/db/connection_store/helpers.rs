@@ -1,6 +1,8 @@
 use super::*;
 
-pub(super) fn parse_ssh_security_profile(value: &str) -> Result<SshSecurityProfile> {
+pub(in crate::infrastructure::db) fn parse_ssh_security_profile(
+    value: &str,
+) -> Result<SshSecurityProfile> {
     match value.trim() {
         "secure" => Ok(SshSecurityProfile::Secure),
         "balanced" => Ok(SshSecurityProfile::Balanced),

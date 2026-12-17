@@ -1220,6 +1220,7 @@ fn service_shutdown_closes_only_its_own_pool() {
             "test".into(),
             defaults,
             None,
+            None,
             &lock,
             std::future::ready(()),
         )
@@ -2811,6 +2812,260 @@ fn http_block_local_controls_preview_and_rollback_inside_one_transaction() {
         assert_eq!(
             preview["workflow"]["blocks"][0]["steps"][1]["run"]["command"],
             "show inventory"
+        );
+    });
+}
+
+fn integration_block(command: &str) -> Value {
+    json!({"name":"read", "fail_fast":true, "rollback_policy":"none",
+        "steps":[{"run":{"kind":"command","mode":"Enable","command":command,"timeout":10}}]})
+}
+
+async fn submit_workflow(
+    client: &super::inventory_tests::Client,
+    blocks: Vec<Value>,
+) -> (Value, Value) {
+    let workflow = json!({"name":"test", "fail_fast":true, "blocks":blocks});
+    db::content_store::create_tx_workflow_template("test", &workflow.to_string()).unwrap();
+    let publication = serde_json::from_value(json!({
+        "description":"Test", "risk":"read_only", "allow_submit":true,"parameters":{}
+    }))
+    .unwrap();
+    let (id, revision) = db::workflow_catalog::set_publication("test", Some(&publication))
+        .await
+        .unwrap();
+    let inventory = client.get("/api/integrations/v1/connections").await;
+    let target = &inventory["items"][0];
+    let plan = client
+        .call(
+            "POST",
+            "/api/integrations/v1/workflow-plans",
+            json!({
+                "workflow_id":id,"workflow_revision":revision,
+                "targets":[{"connection_id":target["connection_id"],"revision":target["revision"]}]
+            }),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(plan["can_submit"], true, "{plan}");
+    let body = json!({"plan_id":plan["plan_id"]});
+    let receipt = client
+        .submit("terminal", body.clone(), StatusCode::ACCEPTED)
+        .await;
+    (body, receipt)
+}
+
+#[test]
+fn workflow_run_resumes_accepted_snapshot_once_without_client_or_raw_results() {
+    use super::inventory_tests::Client;
+    use crate::application::workflow_runs;
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_cisco("workflow-target", FaultInjection::new())
+            .await;
+        let client = Client::login().await;
+        let (body, receipt) = submit_workflow(&client, vec![integration_block("show clock")]).await;
+        drop(client);
+        let mut cursor = 0;
+        assert_next_commands(&device.handle, &mut cursor, &[]);
+        sqlx::query("UPDATE workflow_plans SET expires_at = 0")
+            .execute(db::pool())
+            .await
+            .unwrap();
+        workflow_runs::recover().await.unwrap();
+        let (first, second) = tokio::join!(
+            workflow_runs::process_next(&context.state),
+            workflow_runs::process_next(&context.state)
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        let client = Client::login().await;
+        let detail = client
+            .get(&format!(
+                "/api/tasks/{}",
+                receipt["task_id"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(detail["status"], "success", "{detail}");
+        assert_eq!(detail["result_summary"]["counts"]["succeeded"], 1);
+        assert_eq!(detail["events"][2]["seq"], 3);
+        assert!(!detail.to_string().contains("show clock"));
+        let path = format!(
+            "/api/integrations/v1/tasks/{}",
+            receipt["task_id"].as_str().unwrap()
+        );
+        let completed = client.get(&path).await;
+        assert_eq!(completed["targets"][0]["counts"]["succeeded"], 1);
+        assert_eq!(
+            completed["events"][2]["progress"]["steps"][0]["execution"],
+            "succeeded"
+        );
+        assert_eq!(completed["events"][3]["stage"], "success");
+        let late = client
+            .call(
+                "POST",
+                &format!("{path}/cancel"),
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(late["status"], "success");
+        assert_eq!(completed, client.get(&path).await);
+        assert_eq!(
+            client.submit("terminal", body, StatusCode::ACCEPTED).await,
+            receipt
+        );
+        workflow_runs::recover().await.unwrap();
+        assert!(!workflow_runs::process_next(&context.state).await.unwrap());
+        assert_next_commands(&device.handle, &mut cursor, &["show clock"]);
+        let cleared: bool = sqlx::query_scalar("SELECT snapshot IS NULL FROM workflow_plans")
+            .fetch_one(db::pool())
+            .await
+            .unwrap();
+        assert!(cleared);
+    });
+}
+
+#[test]
+fn workflow_task_cancels_at_block_boundary_and_reports_completed_steps() {
+    use super::inventory_tests::Client;
+    use crate::application::workflow_runs;
+    use std::time::Duration;
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_cisco(
+                "workflow-target",
+                FaultInjection::new().with_command_delay(Duration::from_millis(300)),
+            )
+            .await;
+        let client = Client::login().await;
+        let (_, receipt) = submit_workflow(
+            &client,
+            vec![
+                integration_block("show clock"),
+                integration_block("show inventory"),
+            ],
+        )
+        .await;
+        let path = format!(
+            "/api/integrations/v1/tasks/{}",
+            receipt["task_id"].as_str().unwrap()
+        );
+        let cancel = format!("{path}/cancel");
+        let worker = workflow_runs::process_next(&context.state);
+        tokio::pin!(worker);
+        tokio::select! {
+            result = &mut worker => panic!("worker finished before cancellation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("first block did not start"),
+            _ = async {
+                while command_attempts(&device.handle, "show clock") == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => (),
+        }
+        for _ in 0..2 {
+            let result = client
+                .call("POST", &cancel, Value::Null, StatusCode::ACCEPTED)
+                .await;
+            assert_eq!(result["status"], "cancelling");
+        }
+        let pending = client.get(&path).await;
+        assert_eq!(pending["status"], "cancelling");
+        assert_eq!(pending["next_seq"], 3);
+        assert!(worker.await.unwrap());
+        let result = client.get(&format!("{path}?after_seq=3")).await;
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(result["outcome"], "partial_success");
+        assert_eq!(
+            result["targets"][0]["counts"],
+            json!({
+                "total":2, "succeeded":1, "failed":0, "skipped":1, "pending":0, "unknown":0
+            })
+        );
+        assert_eq!(result["events"][0]["progress"]["block"], 1);
+        assert_eq!(
+            result["events"][0]["progress"]["steps"][0]["execution"],
+            "succeeded"
+        );
+        assert_eq!(result["events"][1]["stage"], "cancelled");
+        assert_eq!(command_attempts(&device.handle, "show clock"), 1);
+        assert_eq!(command_attempts(&device.handle, "show inventory"), 0);
+        assert!(!result.to_string().contains("show clock"));
+    });
+}
+
+#[test]
+fn workflow_task_reports_partial_failure_and_skips_remaining_blocks() {
+    use super::inventory_tests::Client;
+    use crate::application::workflow_runs;
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_cisco("workflow-target", FaultInjection::new())
+            .await;
+        let client = Client::login().await;
+        let (_, receipt) = submit_workflow(
+            &client,
+            vec![
+                integration_block("show clock"),
+                integration_block("make-error"),
+                integration_block("show inventory"),
+            ],
+        )
+        .await;
+        assert!(workflow_runs::process_next(&context.state).await.unwrap());
+        let path = format!(
+            "/api/integrations/v1/tasks/{}",
+            receipt["task_id"].as_str().unwrap()
+        );
+        let result = client.get(&path).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["outcome"], "partial_success");
+        assert_eq!(result["targets"][0]["reason"], "block_failed");
+        assert_eq!(
+            result["targets"][0]["counts"],
+            json!({
+                "total":3, "succeeded":1, "failed":1, "skipped":1, "pending":0, "unknown":0
+            })
+        );
+        assert_eq!(
+            result["events"][3]["progress"]["steps"][0]["execution"],
+            "failed"
+        );
+        assert!(!result.to_string().contains("make-error"));
+        assert_next_commands(&device.handle, &mut 0, &["show clock", "make-error"]);
+    });
+}
+
+#[test]
+fn workflow_task_preserves_cross_block_rollback() {
+    use super::inventory_tests::Client;
+    use crate::application::workflow_runs;
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_cisco("workflow-target", FaultInjection::new())
+            .await;
+        let client = Client::login().await;
+        let mut first = integration_block("show clock");
+        first["rollback_policy"] = json!("per_step");
+        first["steps"][0]["rollback"] =
+            json!({"kind":"command","mode":"Enable","command":"show version"});
+        let (_, receipt) =
+            submit_workflow(&client, vec![first, integration_block("make-error")]).await;
+        assert!(workflow_runs::process_next(&context.state).await.unwrap());
+        let path = format!(
+            "/api/integrations/v1/tasks/{}",
+            receipt["task_id"].as_str().unwrap()
+        );
+        let result = client.get(&path).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(
+            result["events"][2]["progress"]["steps"][0]["rollback"],
+            "succeeded"
+        );
+        assert!(!result.to_string().contains("show version"));
+        assert_next_commands(
+            &device.handle,
+            &mut 0,
+            &["show clock", "make-error", "show version"],
         );
     });
 }

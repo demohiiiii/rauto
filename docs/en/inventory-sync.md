@@ -2,7 +2,7 @@
 
 [English](inventory-sync.md) | [简体中文](../zh-CN/inventory-sync.md)
 
-Use the ordinary `rauto serve`, `rauto web` or embedded HTTP service. The Agent management port does not expose these routes. The existing `/api/connections` contract remains unchanged.
+Use the ordinary `rauto serve`, `rauto web` or embedded HTTP service to fetch connections and, optionally, credential metadata. The Agent management port does not expose these routes. The [optional gRPC interface](integration-grpc.md) supports account previews, not versioned snapshots. The existing `/api/connections` and `/api/credentials` management contracts remain unchanged.
 
 ## Refresh
 
@@ -28,9 +28,33 @@ The [shared JSON fixtures](../../tests/fixtures/inventory-v1.json) cover capabil
 | `groups`, `labels` | Sorted, distinct arrays, empty when absent |
 | `device_profile`, `device_model`, `software_version` | Nullable device metadata |
 
-Revisions are bounded by `9007199254740991`. Credentials, usernames, variables, paths and raw output are excluded. Credential-only or variable-only changes leave revisions unchanged. Direct SQLite edits bypass revision tracking.
+Revisions are bounded by `9007199254740991`. The ordinary listing excludes credentials, usernames, variables, paths and raw output. Changes to credentials, bindings or variables alone leave asset revisions and ordinary cursors valid. Direct SQLite edits bypass revision tracking.
 
 Remove explicit references to either name from schedules, device bindings and static orchestration targets before renaming. Dynamic group and label rules follow membership. History keeps the original name. Review targets rendered from variables separately.
+
+## Optional credential metadata and bindings
+
+Use `GET` under `/api/integrations/v1`. The shared Web login can manage device credentials and therefore read their metadata. It is not a separate read-only account. `include` selects a representation, not permissions. Every page checks the session and permission again and disallows caching. Plain `capabilities` still advertises only `inventory.read` for older template previews. Negotiate [workflows](workflow-plans.md) separately with `capabilities?include=workflows`.
+
+1. Request `capabilities?include=credentials`. Check the instance, epoch and both `inventory.read` and `credentials.metadata.read`. Older servers may ignore the parameter. Without the latter capability, use only the ordinary inventory and never interpret missing fields as removal of a binding.
+2. Fetch all pages of `connections?include=credentials&limit=100`, retaining `include=credentials` on subsequent pages. Every item has `credential_id`: a string for a binding or explicit `null` for an unbound connection. Disabled connections are included.
+3. Fetch all pages of `credentials?limit=100`. Only `limit` and `cursor` are accepted. Items are in strictly increasing `credential_id` order. Only referenced credentials appear, once each. The two listings and the ordinary inventory have separate signed cursors. All use page sizes 1–200, default 100.
+4. Require matching `instance_id`, `catalog_epoch`, `scope_id` (`web_inventory_credentials_v1`), `catalog_revision` and `credential_catalog_revision` on every page. A write between the two first pages can yield two successful but incompatible responses. On mismatch or `409`, discard both temporary results and restart from the first extended connection page. Retry automatically at most once.
+5. Require complete final pages, unique increasing IDs and a credential ID set equal to the set of non-null bindings. Keep the last confirmed snapshot on missing fields, dangling references, duplicate cursors, truncation or limits exceeded. Suggested Netterm limits per listing: 8 MiB total and 1024 continuation cursors.
+
+The [paired examples](../../tests/fixtures/credential-sync-v1.json) include both empty pages, two devices sharing one credential and one unbound device. Credential items contain exactly six fields:
+
+| Field | Meaning |
+| --- | --- |
+| `credential_id` | Source key: `(instance_id, credential_id)`. Stable across renames, new on recreation |
+| `revision` | Starts at 1. Every successful save, even password-only or identical, increments it independently of the local credential version |
+| `name`, `username` | Required, trimmed and case-preserving. Prefill the SSH username from `username` |
+| `auth_type` | `password`, `private_key`, `private_key_file` or `agent` |
+| `has_auth_secret` | Only indicates a nonempty server-side authentication reference. May be false for Agent or a key file without a passphrase. It does not imply local configuration or usable authentication |
+
+The credential catalog starts at 0. Creating, saving or deleting credentials, adding or deleting bound connections, and setting, switching or removing bindings each advance it once per transaction. Unreferenced changes can cause gaps. Address, group or enabled changes alone advance only asset revisions. Changing the address and binding together advances both catalogs once. Overflow or write failure rolls everything back. CLI, Web and imports share these rules; imports commit per successful row.
+
+Match devices by `connection_id` and check bindings, usernames and credential revisions even if the asset revision is unchanged. Deduplicate using the final username. Use a default username only with a legacy service or an explicitly unbound device. Mark new mappings unconfigured; confirm the endpoint, matching username and selected devices before applying a local password, key file or Agent. Retain local credentials when a source disappears. Sync never resolves or transmits passwords, keys, passphrases, Enable settings, tokens, ciphertext, storage references, file paths or connection variables. Workflows still resolve authentication on the server.
 
 ## Errors and maintenance
 
@@ -39,8 +63,9 @@ Errors include `code`, `message` and a per-request `trace_id`.
 | HTTP | Code | Action |
 | --- | --- | --- |
 | 400 | `invalid_query`, `invalid_limit`, `invalid_cursor` | Correct parameters or discard the invalid cursor |
-| 401 | `unauthorized` | Log in again |
-| 409 | `snapshot_changed` | Restart at the first page |
-| 500 | `inventory_read_failed` | Keep the baseline and report the trace ID |
+| 401 | `unauthorized` | Log in again, recheck capabilities and restart |
+| 403 | `forbidden` | Stop extended sync and keep confirmed bindings |
+| 409 | `snapshot_changed` | Restart at the first page, fetching both listings for extended sync |
+| 500 | `inventory_read_failed`, `credential_read_failed` | Corrupt data, dangling binding or read failure. Keep the baseline and report the trace ID |
 
 Use the intended `RAUTO_HOME`. Run `rauto inventory reset-instance` before exposing an independent clone to assign a new instance, epoch and cursor signing key. Stop the service and other rauto processes before running `rauto backup restore <archive>`, which rotates the archived database's epoch. After an external rollback, run `rauto inventory rotate-epoch` to retain the instance and invalidate old baselines. Start the service after restoring database files. Ordinary restarts, upgrades and domain changes preserve identity.

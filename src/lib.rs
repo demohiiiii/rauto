@@ -58,7 +58,9 @@ mod agent;
 #[cfg(feature = "server")]
 mod web;
 #[cfg(feature = "server")]
-pub use web::{ServeError, serve};
+pub use interfaces::grpc::{IntegrationGrpcConfig, IntegrationGrpcConfigError};
+#[cfg(feature = "server")]
+pub use web::{ServeError, ServeOptions, serve, serve_with_options};
 #[cfg(any(feature = "cli", feature = "server"))]
 mod application;
 #[cfg(any(feature = "cli", feature = "server"))]

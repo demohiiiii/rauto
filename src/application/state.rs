@@ -47,6 +47,8 @@ struct RuntimeState {
     discovery_tasks: Mutex<HashMap<String, DiscoveryTask>>,
     #[cfg(feature = "server")]
     schedule_changed: Notify,
+    #[cfg(feature = "server")]
+    workflow_queue: Notify,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -97,6 +99,8 @@ impl AppState {
                 discovery_tasks: Mutex::new(HashMap::new()),
                 #[cfg(feature = "server")]
                 schedule_changed: Notify::new(),
+                #[cfg(feature = "server")]
+                workflow_queue: Notify::new(),
                 shutdown_tx,
             }),
         }
@@ -221,6 +225,11 @@ impl AppState {
     #[cfg(feature = "server")]
     pub fn notify_schedule_changed(&self) {
         self.runtime.schedule_changed.notify_one();
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn workflow_queue(&self) -> &Notify {
+        &self.runtime.workflow_queue
     }
 
     #[cfg(feature = "server")]

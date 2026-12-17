@@ -22,6 +22,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rauto"));
         command
             .env("RAUTO_HOME", &self.root)
+            .env_remove("RAUTO_INTEGRATION_GRPC_CONFIG")
             .env_remove("RAUTO_SESSION_RETRIES")
             .env_remove("RAUTO_RETRY_AUTHENTICATION_ERRORS")
             .env_remove("RAUTO_RETRY_INITIAL_BACKOFF_MS")

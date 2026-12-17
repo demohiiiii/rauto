@@ -26,6 +26,7 @@ pub enum ConnectionRuleError {
     InvalidVarsJson(String),
     VarsMustBeObject,
     SerializeJson(String),
+    InvalidPort,
     InvalidConnectTimeout,
 }
 
@@ -49,6 +50,7 @@ impl fmt::Display for ConnectionRuleError {
             Self::InvalidVarsJson(err) => write!(f, "failed to parse stored vars json: {}", err),
             Self::VarsMustBeObject => f.write_str("vars must be a JSON object"),
             Self::SerializeJson(err) => f.write_str(err),
+            Self::InvalidPort => f.write_str("port must be between 1 and 65535"),
             Self::InvalidConnectTimeout => {
                 write!(f, "connect_timeout_secs must be between 1 and {}", i64::MAX)
             }
@@ -143,6 +145,13 @@ pub fn normalize_optional_text(value: Option<String>) -> Option<String> {
     value
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
+}
+
+pub(crate) fn validate_persisted_port(port: Option<u16>) -> Result<()> {
+    if port == Some(0) {
+        return Err(ConnectionRuleError::InvalidPort);
+    }
+    Ok(())
 }
 
 pub fn validate_persisted_connect_timeout(connect_timeout_secs: Option<u64>) -> Result<()> {

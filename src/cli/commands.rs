@@ -399,6 +399,20 @@ pub struct TxWorkflowCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum TxWorkflowSubcommand {
+    #[command(
+        about = "Publish a saved workflow for integration previews (allow_submit opts into execution)"
+    )]
+    Publish {
+        name: String,
+        #[arg(
+            long,
+            short = 'f',
+            help = "Public description, risk and parameter schema (JSON)"
+        )]
+        file: PathBuf,
+    },
+    #[command(about = "Withdraw a workflow from the integration catalog")]
+    Unpublish { name: String },
     /// Manage saved transaction workflow JSON templates
     Template {
         #[command(subcommand)]

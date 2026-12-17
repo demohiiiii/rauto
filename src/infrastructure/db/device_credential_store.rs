@@ -31,6 +31,29 @@ struct AuthMetadata {
     has_passphrase: bool,
 }
 
+#[cfg(feature = "server")]
+pub(super) fn configured_for_plan(row: &sqlx::sqlite::SqliteRow) -> Result<bool> {
+    if row.try_get::<Option<bool>, _>("has_user")? != Some(true) {
+        return Ok(false);
+    }
+    let auth = row
+        .try_get::<Option<&str>, _>("auth_type")?
+        .and_then(|kind| kind.parse().ok());
+    let has_secret = row.try_get::<bool, _>("has_secret")?;
+    Ok(match auth {
+        Some(DeviceAuthType::Agent) => !cfg!(windows),
+        Some(DeviceAuthType::Password | DeviceAuthType::PrivateKey) => has_secret,
+        Some(DeviceAuthType::PrivateKeyFile) => {
+            let metadata = parse_auth_metadata(row.try_get("auth_metadata_json")?)?;
+            metadata
+                .private_key_path
+                .is_some_and(|path| !path.trim().is_empty())
+                && (!metadata.has_passphrase || has_secret)
+        }
+        None => false,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StoredAuthSecret {
@@ -75,8 +98,17 @@ pub fn get_credential(id: &str) -> Result<DeviceCredentialMeta> {
 
 pub fn find_credential(id: &str) -> Result<Option<DeviceCredentialMeta>> {
     db::run_sync(async move {
-        let row = sqlx::query(
-            r#"
+        let mut connection = db::pool().acquire().await?;
+        find_credential_on(&mut connection, id).await
+    })
+}
+
+async fn find_credential_on(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<Option<DeviceCredentialMeta>> {
+    let row = sqlx::query(
+        r#"
             SELECT d.id, d.name, d.username, d.password_ref, d.enable_password_ref,
                    d.enable_enabled, d.auth_type, d.auth_metadata_json,
                    COUNT(c.name) AS connection_count
@@ -85,12 +117,11 @@ pub fn find_credential(id: &str) -> Result<Option<DeviceCredentialMeta>> {
             WHERE d.id = ?
             GROUP BY d.id
             "#,
-        )
-        .bind(id)
-        .fetch_optional(db::pool())
-        .await?;
-        row.map(meta_from_row).transpose()
-    })
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await?;
+    row.map(meta_from_row).transpose()
 }
 
 pub fn find_credential_by_name(name: &str) -> Result<DeviceCredentialMeta> {
@@ -116,36 +147,42 @@ pub fn find_credential_by_name(name: &str) -> Result<DeviceCredentialMeta> {
 }
 
 pub fn resolve_credential(id: &str) -> Result<ResolvedDeviceCredential> {
-    let id = id.trim().to_string();
-    db::run_sync(async move {
-        let row = sqlx::query(
+    db::run_sync(async {
+        let mut connection = db::pool().acquire().await?;
+        resolve_credential_on(&mut connection, id.trim()).await
+    })
+}
+
+pub(crate) async fn resolve_credential_on(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<ResolvedDeviceCredential> {
+    let row = sqlx::query(
             "SELECT id, name, username, password_ref, enable_password_ref, enable_enabled, auth_type, auth_metadata_json FROM device_credentials WHERE id = ?",
         )
-        .bind(&id)
-        .fetch_optional(db::pool())
+        .bind(id)
+        .fetch_optional(connection)
         .await?
         .ok_or_else(|| anyhow!("device credential '{}' not found", id))?;
-        let auth_type = DeviceAuthType::from_str(&row.get::<String, _>("auth_type"))?;
-        let metadata = parse_auth_metadata(&row.get::<String, _>("auth_metadata_json"))?;
-        let secret_ref = row.get::<String, _>("password_ref");
-        let stored_secret = keyring_store::load_secret(Some(&secret_ref))?;
-        let (auth, password) =
-            resolve_auth_method(auth_type, &metadata, stored_secret.as_deref(), &id)?;
-        let enable_password = row
-            .get::<Option<String>, _>("enable_password_ref")
-            .map(|reference| keyring_store::load_secret(Some(&reference)))
-            .transpose()?
-            .flatten()
-            .filter(|value| !value.is_empty());
-        Ok(ResolvedDeviceCredential {
-            id: row.get("id"),
-            name: row.get("name"),
-            username: row.get("username"),
-            auth,
-            password,
-            enable_password,
-            enable_enabled: row.get::<Option<i64>, _>("enable_enabled").unwrap_or(0) != 0,
-        })
+    let auth_type = DeviceAuthType::from_str(&row.get::<String, _>("auth_type"))?;
+    let metadata = parse_auth_metadata(&row.get::<String, _>("auth_metadata_json"))?;
+    let secret_ref = row.get::<String, _>("password_ref");
+    let stored_secret = keyring_store::load_secret(Some(&secret_ref))?;
+    let (auth, password) = resolve_auth_method(auth_type, &metadata, stored_secret.as_deref(), id)?;
+    let enable_password = row
+        .get::<Option<String>, _>("enable_password_ref")
+        .map(|reference| keyring_store::load_secret(Some(&reference)))
+        .transpose()?
+        .flatten()
+        .filter(|value| !value.is_empty());
+    Ok(ResolvedDeviceCredential {
+        id: row.get("id"),
+        name: row.get("name"),
+        username: row.get("username"),
+        auth,
+        password,
+        enable_password,
+        enable_enabled: row.get::<Option<i64>, _>("enable_enabled").unwrap_or(0) != 0,
     })
 }
 
@@ -160,11 +197,12 @@ pub fn create_credential(input: &DeviceCredentialInput) -> Result<DeviceCredenti
     };
     let id = new_id();
     let now = now_ms();
-    let result = db::run_sync(async {
+    db::run_sync(async {
+        let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate =
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM device_credentials WHERE name = ?")
                 .bind(&name)
-                .fetch_one(db::pool())
+                .fetch_one(&mut *transaction)
                 .await?;
         if duplicate > 0 {
             return Err(anyhow!("device credential '{}' already exists", name));
@@ -187,36 +225,34 @@ pub fn create_credential(input: &DeviceCredentialInput) -> Result<DeviceCredenti
         .bind(&prepared_auth.metadata_json)
         .bind(now as i64)
         .bind(now as i64)
-        .execute(db::pool())
+        .execute(&mut *transaction)
         .await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    result?;
-    get_credential(&id)
+        finish_save(transaction, &id).await
+    })
 }
 
 pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<DeviceCredentialMeta> {
-    let existing = credential_secret_refs(id)?;
     let name = normalize_name(&input.name)?;
     let username = normalize_username(&input.username)?;
-    let prepared_auth = prepare_auth(input, Some(&existing))?;
     let enable_password_ref = if input.enable_enabled {
         store_optional_password(input.enable_password.as_deref())?
     } else {
         None
     };
-    let now = now_ms();
     db::run_sync(async move {
+        let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+        let existing = credential_secret_refs(&mut transaction, id).await?;
         let duplicate = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM device_credentials WHERE name = ? AND id <> ?",
         )
         .bind(&name)
         .bind(id)
-        .fetch_one(db::pool())
+        .fetch_one(&mut *transaction)
         .await?;
         if duplicate > 0 {
             return Err(anyhow!("device credential '{}' already exists", name));
         }
+        let prepared_auth = prepare_auth(input, Some(&existing))?;
         let changed = sqlx::query(
             r#"
             UPDATE device_credentials
@@ -232,50 +268,74 @@ pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<Devi
         .bind(if input.enable_enabled { 1_i64 } else { 0 })
         .bind(input.auth_type.as_str())
         .bind(&prepared_auth.metadata_json)
-        .bind(now as i64)
+        .bind(now_ms() as i64)
         .bind(id)
-        .execute(db::pool())
+        .execute(&mut *transaction)
         .await?
         .rows_affected();
         if changed == 0 {
             return Err(anyhow!("device credential '{}' not found", id));
         }
-        Ok::<_, anyhow::Error>(())
-    })?;
-    get_credential(id)
+        finish_save(transaction, id).await
+    })
+}
+
+async fn finish_save(
+    mut transaction: sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+) -> Result<DeviceCredentialMeta> {
+    db::inventory_catalog::advance_credentials(&mut transaction).await?;
+    let saved = find_credential_on(&mut transaction, id)
+        .await?
+        .ok_or_else(|| anyhow!("saved device credential not found"))?;
+    transaction.commit().await?;
+    Ok(saved)
 }
 
 pub fn delete_credential(id: &str) -> Result<bool> {
-    let references = referencing_connections(id)?;
-    if !references.is_empty() {
-        return Err(anyhow!(
-            "device credential '{}' is referenced by connections: {}",
-            id,
-            references.join(", ")
-        ));
-    }
     db::run_sync(async move {
-        Ok(sqlx::query("DELETE FROM device_credentials WHERE id = ?")
+        let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+        let references = referencing_connections_on(&mut transaction, id).await?;
+        if !references.is_empty() {
+            return Err(anyhow!(
+                "device credential '{}' is referenced by connections: {}",
+                id,
+                references.join(", ")
+            ));
+        }
+        let deleted = sqlx::query("DELETE FROM device_credentials WHERE id = ?")
             .bind(id)
-            .execute(db::pool())
+            .execute(&mut *transaction)
             .await?
             .rows_affected()
-            > 0)
+            > 0;
+        if deleted {
+            db::inventory_catalog::advance_credentials(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(deleted)
     })
 }
 
 pub fn referencing_connections(id: &str) -> Result<Vec<String>> {
     db::run_sync(async move {
-        let rows =
-            sqlx::query("SELECT name FROM connections WHERE credential_id = ? ORDER BY name ASC")
-                .bind(id)
-                .fetch_all(db::pool())
-                .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| row.get::<String, _>("name"))
-            .collect())
+        let mut connection = db::pool().acquire().await?;
+        referencing_connections_on(&mut connection, id).await
     })
+}
+
+async fn referencing_connections_on(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar(
+            "SELECT name FROM connections WHERE credential_id = ? ORDER BY name ASC",
+        )
+        .bind(id)
+        .fetch_all(connection)
+        .await?,
+    )
 }
 
 struct CredentialSecretRefs {
@@ -284,20 +344,21 @@ struct CredentialSecretRefs {
     metadata: AuthMetadata,
 }
 
-fn credential_secret_refs(id: &str) -> Result<CredentialSecretRefs> {
-    db::run_sync(async move {
-        let row = sqlx::query(
-            "SELECT password_ref, auth_type, auth_metadata_json FROM device_credentials WHERE id = ?",
-        )
-            .bind(id)
-            .fetch_optional(db::pool())
-            .await?
-            .ok_or_else(|| anyhow!("device credential '{}' not found", id))?;
-        Ok(CredentialSecretRefs {
-            auth_type: DeviceAuthType::from_str(&row.get::<String, _>("auth_type"))?,
-            secret_ref: row.get("password_ref"),
-            metadata: parse_auth_metadata(&row.get::<String, _>("auth_metadata_json"))?,
-        })
+async fn credential_secret_refs(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<CredentialSecretRefs> {
+    let row = sqlx::query(
+        "SELECT password_ref, auth_type, auth_metadata_json FROM device_credentials WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await?
+    .ok_or_else(|| anyhow!("device credential '{}' not found", id))?;
+    Ok(CredentialSecretRefs {
+        auth_type: DeviceAuthType::from_str(&row.get::<String, _>("auth_type"))?,
+        secret_ref: row.get("password_ref"),
+        metadata: parse_auth_metadata(&row.get::<String, _>("auth_metadata_json"))?,
     })
 }
 

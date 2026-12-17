@@ -6,6 +6,8 @@ use std::fmt;
 mod envelope;
 mod records;
 mod summary;
+#[cfg(feature = "server")]
+pub(crate) mod workflow;
 
 pub use envelope::{AsyncTaskAcceptedResponse, TaskCallback, TaskEvent, TaskResultEnvelope};
 pub use records::{TaskArtifactRecord, TaskEventRecord, TaskRunRecord, extract_task_artifacts};

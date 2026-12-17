@@ -328,8 +328,9 @@ fn parse_port(raw: &str) -> Result<Option<u16>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let parsed = trimmed.parse::<u16>()?;
-    Ok(Some(parsed))
+    let port = Some(trimmed.parse::<u16>()?);
+    crate::domain::connection::validate_persisted_port(port)?;
+    Ok(port)
 }
 
 fn parse_connect_timeout_secs(raw: &str) -> Result<Option<u64>> {

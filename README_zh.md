@@ -120,7 +120,9 @@ rauto web --bind 127.0.0.1 --port 3000
 - **数据备份与恢复**：支持对 `~/.rauto` 运行数据做全量备份与恢复。
 - **异步任务追踪**：可在 Web UI 中查看排队中、运行中、已完成任务的状态、事件、附件与录制。
 - **[可复用定时器](docs/zh-CN/timers.md)** 让多个定时任务共用一套 Cron 表达式和时区设置。
-- **[只读连接同步](docs/zh-CN/inventory-sync.md)** 让 Netterm 等终端工具通过 Web 登录拉取分页快照，按稳定 ID 识别改名。
+- **[只读连接同步](docs/zh-CN/inventory-sync.md)** 让 Netterm 等终端工具按稳定 ID 跟踪连接，可选同步凭证绑定和 SSH 用户名，不传输认证材料。
+- **[只读 gRPC 预览](docs/zh-CN/integration-grpc.md)** 可在 `serve` 或 `web` 的同一端口显式开启三条清单 RPC，使用独立的限时集成令牌。
+- **[终端工作流](docs/zh-CN/workflow-plans.md)** 支持在服务端预览单个目标。管理员允许执行后，终端可提交计划、重查回执、增量读取进度和请求取消。
 - **Agent 模式**支持通过 `rauto agent` 上报设备清单、接收任务并返回执行结果。
 - **多设备编排执行（Web + CLI）**：支持基于计划文件对多台设备分阶段串行/并发执行，并复用现有 `tx` / `tx-workflow` 能力。
 - **命令黑名单**：支持在命令真正下发前做全局拦截，并支持 `*` 通配符。

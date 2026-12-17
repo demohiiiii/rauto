@@ -329,6 +329,15 @@ pub struct WebArgs {
     #[arg(short = 'p', long, default_value = "3000")]
     pub port: u16,
 
+    #[arg(
+        long,
+        env = "RAUTO_INTEGRATION_GRPC_CONFIG",
+        hide_env_values = true,
+        value_name = "FILE",
+        help = "Enable read-only integration gRPC using a JSON client configuration"
+    )]
+    pub integration_grpc_config: Option<PathBuf>,
+
     #[command(flatten)]
     pub netfact: NetfactArgs,
 }
