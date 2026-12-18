@@ -10,6 +10,8 @@ use std::sync::Arc;
 const SERVICE_NAME: &str = "rauto";
 #[cfg(not(test))]
 const MASTER_KEY_REF: &str = "master/encryption-key/v1";
+#[cfg(target_os = "macos")]
+const NO_DEFAULT_KEYCHAIN: i32 = -25307;
 #[cfg(all(target_os = "macos", not(test)))]
 const DUPLICATE_ITEM: i32 = -25299;
 
@@ -70,7 +72,7 @@ pub(super) fn system_lock(_: &Path) -> Result<Option<fs::File>, MasterKeyError> 
 #[cfg(not(test))]
 pub(super) fn open() -> Result<Option<Arc<Entry>>, MasterKeyError> {
     #[cfg(target_os = "macos")]
-    use apple_native_keyring_store::keychain::Store;
+    use apple_native_keyring_store::keychain::{Store, decode_error};
     #[cfg(target_os = "windows")]
     use windows_native_keyring_store::Store;
     #[cfg(all(
@@ -82,6 +84,15 @@ pub(super) fn open() -> Result<Option<Arc<Entry>>, MasterKeyError> {
     #[cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))]
     {
         use keyring_core::api::CredentialStoreApi;
+        #[cfg(target_os = "macos")]
+        {
+            use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+            match SecKeychain::default_for_domain(SecPreferencesDomain::User) {
+                Ok(_) => {}
+                Err(error) if error.code() == NO_DEFAULT_KEYCHAIN => return Ok(None),
+                Err(error) => return Err(classify(&decode_error(error))),
+            }
+        }
         let store = match Store::new() {
             Ok(store) => store,
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -169,6 +180,33 @@ fn classify(error: &Error) -> MasterKeyError {
         backend: "keyring",
         issue,
         os_status,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_missing_default_keychain_as_unavailable() {
+        let error = apple_native_keyring_store::keychain::decode_error(
+            security_framework::base::Error::from_code(NO_DEFAULT_KEYCHAIN),
+        );
+        let failure = classify(&error);
+        assert_eq!(failure.issue, KeyIssue::Unavailable);
+        assert_eq!(failure.os_status, Some(NO_DEFAULT_KEYCHAIN));
+    }
+
+    #[test]
+    fn keeps_keychain_access_failures_denied() {
+        for status in [-128, -25293, -25308, -25315] {
+            let error = apple_native_keyring_store::keychain::decode_error(
+                security_framework::base::Error::from_code(status),
+            );
+            let failure = classify(&error);
+            assert_eq!(failure.issue, KeyIssue::Denied);
+            assert_eq!(failure.os_status, Some(status));
+        }
     }
 }
 
