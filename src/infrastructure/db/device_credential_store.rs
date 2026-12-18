@@ -167,13 +167,10 @@ pub(crate) async fn resolve_credential_on(
     let auth_type = DeviceAuthType::from_str(&row.get::<String, _>("auth_type"))?;
     let metadata = parse_auth_metadata(&row.get::<String, _>("auth_metadata_json"))?;
     let secret_ref = row.get::<String, _>("password_ref");
-    let stored_secret = keyring_store::load_secret(Some(&secret_ref))?;
+    let stored_secret = keyring_store::load_secret(Some(&secret_ref)).await?;
     let (auth, password) = resolve_auth_method(auth_type, &metadata, stored_secret.as_deref(), id)?;
-    let enable_password = row
-        .get::<Option<String>, _>("enable_password_ref")
-        .map(|reference| keyring_store::load_secret(Some(&reference)))
-        .transpose()?
-        .flatten()
+    let enable_password = keyring_store::load_secret(row.get("enable_password_ref"))
+        .await?
         .filter(|value| !value.is_empty());
     Ok(ResolvedDeviceCredential {
         id: row.get("id"),
@@ -189,15 +186,11 @@ pub(crate) async fn resolve_credential_on(
 pub fn create_credential(input: &DeviceCredentialInput) -> Result<DeviceCredentialMeta> {
     let name = normalize_name(&input.name)?;
     let username = normalize_username(&input.username)?;
-    let prepared_auth = prepare_auth(input, None)?;
-    let enable_password_ref = if input.enable_enabled {
-        store_optional_password(input.enable_password.as_deref())?
-    } else {
-        None
-    };
     let id = new_id();
     let now = now_ms();
     db::run_sync(async {
+        let prepared_auth = prepare_auth(input, None).await?;
+        let enable_password_ref = store_enable_password(input).await?;
         let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate =
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM device_credentials WHERE name = ?")
@@ -234,12 +227,8 @@ pub fn create_credential(input: &DeviceCredentialInput) -> Result<DeviceCredenti
 pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<DeviceCredentialMeta> {
     let name = normalize_name(&input.name)?;
     let username = normalize_username(&input.username)?;
-    let enable_password_ref = if input.enable_enabled {
-        store_optional_password(input.enable_password.as_deref())?
-    } else {
-        None
-    };
     db::run_sync(async move {
+        let enable_password_ref = store_enable_password(input).await?;
         let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
         let existing = credential_secret_refs(&mut transaction, id).await?;
         let duplicate = sqlx::query_scalar::<_, i64>(
@@ -252,7 +241,7 @@ pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<Devi
         if duplicate > 0 {
             return Err(anyhow!("device credential '{}' already exists", name));
         }
-        let prepared_auth = prepare_auth(input, Some(&existing))?;
+        let prepared_auth = prepare_auth(input, Some(&existing)).await?;
         let changed = sqlx::query(
             r#"
             UPDATE device_credentials
@@ -388,15 +377,16 @@ struct PreparedAuth {
     metadata_json: String,
 }
 
-fn prepare_auth(
+async fn prepare_auth(
     input: &DeviceCredentialInput,
     existing: Option<&CredentialSecretRefs>,
 ) -> Result<PreparedAuth> {
-    let existing_secret = existing
-        .filter(|value| value.auth_type == input.auth_type)
-        .map(|value| keyring_store::load_secret(Some(&value.secret_ref)))
-        .transpose()?
-        .flatten();
+    let existing_secret = keyring_store::load_secret(
+        existing
+            .filter(|value| value.auth_type == input.auth_type)
+            .map(|value| value.secret_ref.as_str()),
+    )
+    .await?;
     let existing_metadata = existing
         .filter(|value| value.auth_type == input.auth_type)
         .map(|value| value.metadata.clone())
@@ -482,7 +472,9 @@ fn prepare_auth(
     };
 
     Ok(PreparedAuth {
-        secret_ref: keyring_store::store_secret(secret.as_deref())?.unwrap_or_default(),
+        secret_ref: keyring_store::store_secret(secret.as_deref())
+            .await?
+            .unwrap_or_default(),
         metadata_json: serde_json::to_string(&metadata)?,
     })
 }
@@ -589,8 +581,11 @@ fn normalize_username(raw: &str) -> Result<String> {
     normalize_credential_username(raw).map_err(Into::into)
 }
 
-fn store_optional_password(value: Option<&str>) -> Result<Option<String>> {
-    keyring_store::store_secret(value.filter(|item| !item.trim().is_empty()))
+async fn store_enable_password(input: &DeviceCredentialInput) -> Result<Option<String>> {
+    if !input.enable_enabled {
+        return Ok(None);
+    }
+    Ok(keyring_store::store_secret(input.enable_password.as_deref()).await?)
 }
 
 fn new_id() -> String {

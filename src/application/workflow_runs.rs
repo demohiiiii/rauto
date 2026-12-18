@@ -38,6 +38,27 @@ pub(crate) enum RunError {
     Storage(#[from] anyhow::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SnapshotSaveError {
+    #[error("Cannot serialize workflow plan")]
+    Serialization,
+    #[error(transparent)]
+    Key(keyring_store::MasterKeyError),
+    #[error("Cannot encrypt workflow plan")]
+    Encryption,
+    #[error("Cannot save workflow plan")]
+    Database(#[source] anyhow::Error),
+}
+
+impl From<keyring_store::EncryptError> for SnapshotSaveError {
+    fn from(error: keyring_store::EncryptError) -> Self {
+        match error {
+            keyring_store::EncryptError::Key(error) => Self::Key(error),
+            keyring_store::EncryptError::Encryption => Self::Encryption,
+        }
+    }
+}
+
 pub(super) fn principal(catalog: &Catalog) -> String {
     format!("{}:{SCOPE}", catalog.instance_id)
 }
@@ -82,14 +103,21 @@ impl Snapshot {
         principal: &str,
         session: &[u8],
         expires_at: i64,
-    ) -> anyhow::Result<()> {
-        let encrypted = keyring_store::store_secret(Some(&serde_json::to_string(self)?))?
-            .context("invalid workflow snapshot")?;
-        store::save_preview(&self.plan_id, principal, session, expires_at, &encrypted).await
+    ) -> Result<(), SnapshotSaveError> {
+        let serialized =
+            serde_json::to_string(self).map_err(|_| SnapshotSaveError::Serialization)?;
+        let encrypted = keyring_store::store_secret(Some(&serialized))
+            .await?
+            .ok_or(SnapshotSaveError::Encryption)?;
+        store::save_preview(&self.plan_id, principal, session, expires_at, &encrypted)
+            .await
+            .map_err(SnapshotSaveError::Database)
     }
 
-    fn open(plan_id: &str, encrypted: &str) -> anyhow::Result<Self> {
-        let plaintext = keyring_store::load_secret(Some(encrypted))?.context("empty snapshot")?;
+    async fn open(plan_id: &str, encrypted: &str) -> anyhow::Result<Self> {
+        let plaintext = keyring_store::load_secret(Some(encrypted))
+            .await?
+            .context("empty snapshot")?;
         let snapshot: Self = serde_json::from_str(&plaintext)?;
         ensure!(snapshot.plan_id == plan_id, "mismatched workflow snapshot");
         Ok(snapshot)
@@ -177,7 +205,7 @@ pub(crate) async fn submit(
     let encrypted = store::preview(&mut transaction, &principal, session, plan_id)
         .await?
         .ok_or(RunError::Stale)?;
-    let snapshot = Snapshot::open(plan_id, &encrypted)?;
+    let snapshot = Snapshot::open(plan_id, &encrypted).await?;
     let target = snapshot
         .recheck(&mut transaction, &catalog, defaults)
         .await?;

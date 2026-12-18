@@ -32,6 +32,8 @@ pub(crate) enum PlanError {
     Stale,
     #[error("Cannot read workflow catalog")]
     Read(#[from] anyhow::Error),
+    #[error(transparent)]
+    Snapshot(#[from] super::workflow_runs::SnapshotSaveError),
 }
 
 impl From<PublishedWorkflow> for WorkflowDetail {

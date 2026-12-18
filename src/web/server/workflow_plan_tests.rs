@@ -50,6 +50,138 @@ async fn confirm(client: &Client, request: &Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow::Result<()> {
+    use crate::application::{state::AppState, workflow_runs};
+    use db::keyring_store::{mock_entry, with_test_keyring};
+    use keyring_core::{Error, mock::Cred};
+    use std::io::{Read, Seek};
+
+    let _guard = db::isolated_test_db();
+    let (client, request) = executable().await?;
+    sqlx::query("UPDATE device_credentials SET auth_type = 'private_key_file', password_ref = '', auth_metadata_json = '{\"private_key_path\":\"private-test-path\"}'")
+        .execute(db::pool()).await?;
+    let entry = mock_entry();
+    let original = with_test_keyring(entry.clone(), confirm(&client, &request)).await;
+    let key = entry.get_password()?;
+    let history = || {
+        sqlx::query_scalar::<_, String>("SELECT snapshot FROM workflow_plans").fetch_all(db::pool())
+    };
+    let before = history().await?;
+    let deny = || {
+        entry
+            .as_any()
+            .downcast_ref::<Cred>()
+            .unwrap()
+            .set_error(Error::NoStorageAccess("private-system-error".into()))
+    };
+    let mut logs = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(logs.try_clone()?)
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    deny();
+    let receipt = with_test_keyring(entry.clone(), async {
+        let error = client
+            .call(
+                "POST",
+                PLAN,
+                request.clone(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .await;
+        assert_eq!(error["code"], "workflow_read_failed");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("restore access")
+        );
+        assert!(error.get("plan_id").is_none());
+        assert_eq!(history().await?, before);
+        let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task_runs")
+            .fetch_one(db::pool())
+            .await?;
+        assert_eq!(tasks, 0);
+        logs.rewind()?;
+        let mut output = String::new();
+        logs.read_to_string(&mut output)?;
+        for field in [
+            error["trace_id"].as_str().unwrap(),
+            "master_key",
+            "keyring",
+            "access_denied",
+            "retryable=false",
+        ] {
+            assert!(output.contains(field), "missing {field}");
+        }
+        for marker in [
+            "private-",
+            "internal-",
+            "enc:v1:",
+            key.as_str(),
+            client.cookie.as_str(),
+        ] {
+            assert!(!output.contains(marker) && !error.to_string().contains(marker));
+        }
+        let next = confirm(&client, &request).await;
+        assert_ne!(original, next);
+        assert_eq!(entry.get_password()?, key);
+        Ok::<_, anyhow::Error>(
+            client
+                .submit("retry_old", original, StatusCode::ACCEPTED)
+                .await,
+        )
+    })
+    .await?;
+    let state = AppState::new(super::tests::web_test_defaults());
+    deny();
+    assert!(!with_test_keyring(entry.clone(), workflow_runs::process_next(&state)).await?);
+    assert!(history().await?.contains(&before[0]));
+    let path = format!("{TASKS}/{}", receipt["task_id"].as_str().unwrap());
+    assert_eq!(client.get(&path).await["status"], "queued");
+    workflow_catalog::set_publication("report", None).await?;
+    assert!(with_test_keyring(entry, workflow_runs::process_next(&state)).await?);
+    assert_eq!(
+        client.get(&path).await["targets"][0]["reason"],
+        "plan_stale"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_plan_database_failure_is_atomic_and_redacted() -> anyhow::Result<()> {
+    use std::io::{Read, Seek};
+    let _guard = db::isolated_test_db();
+    let (client, request) = executable().await?;
+    sqlx::query("CREATE TRIGGER reject_preview BEFORE INSERT ON workflow_plans BEGIN SELECT RAISE(ABORT, 'private-db-error'); END")
+        .execute(db::pool()).await?;
+    let mut logs = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(logs.try_clone()?)
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let error = client
+        .call("POST", PLAN, request, StatusCode::INTERNAL_SERVER_ERROR)
+        .await;
+    assert_eq!(error["code"], "workflow_read_failed");
+    logs.rewind()?;
+    let mut output = String::new();
+    logs.read_to_string(&mut output)?;
+    assert!(output.contains(error["trace_id"].as_str().unwrap()));
+    assert!(output.contains("database_write") && output.contains("sqlite"));
+    assert!(
+        !output.contains("private-db-error") && !error.to_string().contains("private-db-error")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM workflow_plans")
+        .fetch_one(db::pool())
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workflow_run_is_session_bound_then_idempotent_across_web_logins() -> anyhow::Result<()> {
     let _guard = db::isolated_test_db();
     let (client, request) = executable().await?;
@@ -217,6 +349,59 @@ async fn workflow_run_recovers_running_as_interrupted_and_rechecks_queued() -> a
         .await;
     assert_eq!(view["targets"][0]["reason"], "plan_stale");
     assert_eq!(view["targets"][0]["counts"]["skipped"], 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_cancellation_during_connect_finishes_before_handshake() -> anyhow::Result<()> {
+    use crate::application::{state::AppState, workflow_runs};
+    use std::time::Duration;
+
+    let _guard = db::isolated_test_db();
+    let (_, mut request) = executable().await?;
+    let state = AppState::new(super::tests::web_test_defaults());
+    let client = Client::login_to(super::build_web_app(state.clone(), "test-password", None)).await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let secret = db::keyring_store::store_secret(Some("isolated-test-only")).await?;
+    sqlx::query("UPDATE device_credentials SET password_ref = ?")
+        .bind(secret)
+        .execute(db::pool())
+        .await?;
+    sqlx::query("UPDATE connections SET host = '127.0.0.1', port = ?")
+        .bind(listener.local_addr()?.port())
+        .execute(db::pool())
+        .await?;
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM connections")
+        .fetch_one(db::pool())
+        .await?;
+    request["targets"][0]["revision"] = json!(revision);
+    let receipt = client
+        .submit(
+            "connecting",
+            confirm(&client, &request).await,
+            StatusCode::ACCEPTED,
+        )
+        .await;
+    let path = format!("{TASKS}/{}", receipt["task_id"].as_str().unwrap());
+    let worker = workflow_runs::process_next(&state);
+    tokio::pin!(worker);
+    let (_peer, _) = tokio::select! {
+        accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted??,
+        result = &mut worker => panic!("worker finished before handshake: {result:?}"),
+    };
+    let cancelling = client
+        .call(
+            "POST",
+            &format!("{path}/cancel"),
+            Value::Null,
+            StatusCode::ACCEPTED,
+        )
+        .await;
+    assert_eq!(cancelling["status"], "cancelling");
+    assert!(tokio::time::timeout(Duration::from_secs(5), worker).await??);
+    let task = client.get(&path).await;
+    assert_eq!(task["status"], "cancelled");
+    assert_eq!(task["targets"][0]["counts"]["skipped"], 1);
     Ok(())
 }
 

@@ -170,11 +170,19 @@ pub async fn queued(task_id: &str) -> Result<bool> {
 }
 
 pub async fn cancellation_requested(task_id: &str) -> Result<bool> {
+    let mut connection = db::pool().acquire().await?;
+    cancellation_requested_on(&mut connection, task_id).await
+}
+
+pub async fn cancellation_requested_on(
+    connection: &mut SqliteConnection,
+    task_id: &str,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT cancel_requested FROM workflow_plans WHERE task_id = ? AND state = 'running'",
     )
     .bind(task_id)
-    .fetch_one(db::pool())
+    .fetch_one(connection)
     .await?)
 }
 

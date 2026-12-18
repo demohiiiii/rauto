@@ -21,7 +21,7 @@ rauto tx-workflow unpublish report
 - 支持 `string`、`integer`、`boolean`，可指定 `description`、`required`、`default` 和 `enum`。仅缺省时填入默认值，仍缺少必填项时拒绝。类型不做隐式转换。整数支持 `minimum` / `maximum`（JSON 安全整数），字符串支持 `max_length`（最多 1024 字符，不允许控制字符）。
 - 不限制枚举时省略 `enum`。显式提供时须包含 1 至 100 个不重复、类型和范围均有效的值。`default`、`enum` 和数值或长度约束均不能为 `null`。
 - 发布时校验静态工作流的结构、操作和回滚策略。动态模板会检查所有分支的模板语法和控制结构，不执行表达式。预览时才按实际参数展开并校验结果。
-- 仅支持内联事务块，可使用循环和分支。使用 `{{ vars.section }}` 访问参数，`connection` 仅提供 `name`、`host`、`port`、`device_profile`。预览不加载外部块、其他连接、连接变量或秘密，不解密凭证、不连接设备、不创建任务。只检查凭证配置是否齐全，不验证实际登录能力。
+- 仅支持内联事务块，可使用循环和分支。使用 `{{ vars.section }}` 访问参数，`connection` 仅提供 `name`、`host`、`port`、`device_profile`。渲染不加载外部块、其他连接、连接变量或秘密。预览检查凭证配置是否齐全，不连接设备、不验证实际登录能力、不创建任务。仅供预览的工作流不需要主密钥。
 
 ## Netterm 联调
 
@@ -57,6 +57,10 @@ rauto tx-workflow unpublish report
 - `invalid_workflow`、`execution_policy_denied`：展开后的工作流无效或命令策略拒绝。
 
 错误返回 `code`、`message`、`trace_id`。`401` 重新登录，`404` 重新选择已发布模板或目标，`409 plan_stale` 刷新版本，`422 invalid_parameters` / `invalid_targets` 修正表单。`invalid_request` 表示请求格式、字段、大小或内容类型不符合要求。`500 workflow_read_failed` 请保留追踪 ID。
+
+可执行计划需要加密保存快照。用 `trace_id` 在服务日志中查找 `stage`、`backend`、`error_kind` 和 `retryable`。如果 macOS 上失败阶段为 `master_key`，请检查服务运行用户的登录钥匙串是否已解锁、是否允许访问、服务启动方式，以及日志中的 `os_status` 数值（如有）。更改 `HOME` 或 `RAUTO_HOME` 不会隔离系统钥匙串。
+
+恢复原钥匙串或 `keys/master.key` 的访问权限后，可在同一进程重试预览。服务只缓存成功的初始化结果，首次使用时存储层会用已有凭证和快照密文验证主密钥。已有密文时，不要替换缺失、损坏或不匹配的密钥。保存失败不会返回计划 ID，也不会创建任务。已排队的快照在密钥访问失败期间保留，等待恢复。
 
 ## 确认、提交和恢复
 
@@ -107,4 +111,4 @@ rauto tx-workflow unpublish report
 | `running`、`cancelling` | `202 cancelling`，继续轮询至终态 |
 | `success`、`failed`、`cancelled`、`interrupted` | `200`，返回已有终态 |
 
-执行器在连接建立后、发送首个事务块前检查取消请求。全部块都采用 `none` 回滚策略时，执行器还会在块之间检查。含回滚策略的工作流由 rneter 整体执行，以保留跨块回滚。最后一个执行单元已开始时，最终状态取实际执行结果。取消只跳过尚可停止的工作，已执行的变更需根据步骤记录核实。兼容接口 `GET /api/tasks/{task_id}` 将取消与中断表示为 `failed`，具体原因在 `result_summary.details.reason`。
+执行器在等待连接期间和发送首个事务块前检查取消请求。全部块都采用 `none` 回滚策略时，执行器还会在块之间检查。含回滚策略的工作流由 rneter 整体执行，以保留跨块回滚。最后一个执行单元已开始时，最终状态取实际执行结果。取消只跳过尚可停止的工作，已执行的变更需根据步骤记录核实。兼容接口 `GET /api/tasks/{task_id}` 将取消与中断表示为 `failed`，具体原因在 `result_summary.details.reason`。

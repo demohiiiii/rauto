@@ -3,379 +3,244 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rand::Rng;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use futures_util::TryStreamExt;
+use rand::{TryRng, rngs::SysRng};
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::config::paths::rauto_home_dir;
+mod backend;
+#[cfg(test)]
+mod tests;
 
-#[cfg(not(test))]
-const SERVICE_NAME: &str = "rauto";
-
-const MASTER_KEY_REF: &str = "master/encryption-key/v1";
 const SECRET_FORMAT_PREFIX: &str = "enc:v1:";
 const NONCE_LEN: usize = 12;
-const KEY_LEN: usize = 32;
-static MASTER_KEY_CACHE: OnceLock<Result<[u8; KEY_LEN], String>> = OnceLock::new();
+type Key = [u8; 32];
 
-pub fn store_secret(value: Option<&str>) -> Result<Option<String>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum KeyIssue {
+    #[error("missing")]
+    Missing,
+    #[error("access_denied")]
+    Denied,
+    #[error("unavailable")]
+    Unavailable,
+    #[error("invalid_key")]
+    Invalid,
+    #[error("history_mismatch")]
+    Mismatch,
+    #[error("history_unavailable")]
+    History,
+    #[error("write_failed")]
+    Write,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Cannot access the master key ({issue}); restore access to the original key store and retry"
+)]
+pub(crate) struct MasterKeyError {
+    pub backend: &'static str,
+    pub issue: KeyIssue,
+    pub os_status: Option<i32>,
+}
+
+impl MasterKeyError {
+    fn new(backend: &'static str, issue: KeyIssue) -> Self {
+        Self {
+            backend,
+            issue,
+            os_status: None,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self.issue,
+            KeyIssue::Unavailable | KeyIssue::History | KeyIssue::Write
+        )
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EncryptError {
+    #[error(transparent)]
+    Key(#[from] MasterKeyError),
+    #[error("Cannot encrypt secret")]
+    Encryption,
+}
+
+pub(crate) async fn store_secret(value: Option<&str>) -> Result<Option<String>, EncryptError> {
     let Some(value) = value.filter(|item| !item.trim().is_empty()) else {
         return Ok(None);
     };
-    Ok(Some(encrypt_secret(value)?))
+    let key = load_or_create_master_key_cached(true).await?;
+    let cipher = Aes256Gcm::new(&key.into());
+    let mut nonce = [0_u8; NONCE_LEN];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| EncryptError::Encryption)?;
+    let ciphertext = cipher
+        .encrypt(&Nonce::from(nonce), value.as_bytes())
+        .map_err(|_| EncryptError::Encryption)?;
+    let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(&ciphertext);
+    Ok(Some(format!(
+        "{SECRET_FORMAT_PREFIX}{}",
+        BASE64_STANDARD.encode(payload)
+    )))
 }
 
-pub fn load_secret(secret_ref: Option<&str>) -> Result<Option<String>> {
-    let Some(secret_ref) = secret_ref.filter(|item| !item.trim().is_empty()) else {
+pub(crate) async fn load_secret(secret_ref: Option<&str>) -> Result<Option<String>> {
+    let Some(stored) = secret_ref.filter(|item| !item.trim().is_empty()) else {
         return Ok(None);
     };
-    if !secret_ref.starts_with(SECRET_FORMAT_PREFIX) {
-        return Err(anyhow!("unsupported stored secret format '{}'", secret_ref));
-    }
-    Ok(Some(decrypt_secret(secret_ref)?))
+    let key = load_or_create_master_key_cached(false).await?;
+    Ok(Some(decrypt_secret_with_key(stored, &key)?))
 }
 
-fn encrypt_secret(value: &str) -> Result<String> {
-    let key = load_or_create_master_key_cached()?;
-    let cipher =
-        Aes256Gcm::new_from_slice(&key).map_err(|err| anyhow!("invalid master key: {}", err))?;
-    let mut nonce_bytes = [0_u8; NONCE_LEN];
-    UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce_bytes), value.as_bytes())
-        .map_err(|err| anyhow!("failed to encrypt secret: {}", err))?;
-    let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-    payload.extend_from_slice(&nonce_bytes);
-    payload.extend_from_slice(&ciphertext);
-    Ok(format!(
-        "{}{}",
-        SECRET_FORMAT_PREFIX,
-        BASE64_STANDARD.encode(payload)
-    ))
-}
-
-fn decrypt_secret(stored: &str) -> Result<String> {
-    let key = load_or_create_master_key_cached()?;
-    decrypt_secret_with_key(stored, &key)
-}
-
-fn decrypt_secret_with_key(stored: &str, key: &[u8; KEY_LEN]) -> Result<String> {
+fn decrypt_secret_with_key(stored: &str, key: &Key) -> Result<String> {
     let encoded = stored
         .strip_prefix(SECRET_FORMAT_PREFIX)
         .ok_or_else(|| anyhow!("unsupported secret format"))?;
     let payload = BASE64_STANDARD
         .decode(encoded)
-        .map_err(|err| anyhow!("invalid encrypted secret payload: {}", err))?;
-    if payload.len() <= NONCE_LEN {
-        return Err(anyhow!("invalid encrypted secret payload length"));
-    }
-    let (nonce, ciphertext) = payload.split_at(NONCE_LEN);
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|err| anyhow!("invalid master key: {}", err))?;
-    let nonce = Nonce::try_from(nonce).map_err(|err| anyhow!("invalid nonce: {}", err))?;
+        .map_err(|_| anyhow!("invalid encrypted secret"))?;
+    let (nonce, ciphertext) = payload
+        .split_at_checked(NONCE_LEN)
+        .ok_or_else(|| anyhow!("invalid encrypted secret length"))?;
+    let cipher = Aes256Gcm::new(key.into());
+    let nonce = Nonce::try_from(nonce).map_err(|_| anyhow!("invalid nonce"))?;
     let plaintext = cipher
         .decrypt(&nonce, ciphertext)
-        .map_err(|err| anyhow!("failed to decrypt secret: {}", err))?;
-    String::from_utf8(plaintext).map_err(|err| anyhow!("invalid utf-8 secret: {}", err))
+        .map_err(|_| anyhow!("cannot decrypt secret"))?;
+    String::from_utf8(plaintext).map_err(|_| anyhow!("invalid secret text"))
 }
 
-fn load_or_create_master_key_cached() -> Result<[u8; KEY_LEN]> {
-    let cached = MASTER_KEY_CACHE.get_or_init(|| {
-        load_or_create_master_key()
-            .map_err(|err| format!("failed to initialize master key: {}", err))
-    });
-    match cached {
-        Ok(key) => Ok(*key),
-        Err(err) => Err(anyhow!(err.clone())),
+#[derive(Default)]
+struct KeyCache {
+    key: OnceLock<Key>,
+    initialization: Mutex<()>,
+}
+
+impl KeyCache {
+    fn initialize(
+        &self,
+        load: impl FnOnce() -> Result<Key, MasterKeyError>,
+    ) -> Result<Key, MasterKeyError> {
+        let _guard = self
+            .initialization
+            .lock()
+            .map_err(|_| MasterKeyError::new("cache", KeyIssue::Unavailable))?;
+        if let Some(key) = self.key.get() {
+            return Ok(*key);
+        }
+        let key = load()?;
+        Ok(*self.key.get_or_init(|| key))
     }
 }
 
-fn load_or_create_master_key() -> Result<[u8; KEY_LEN]> {
-    // keyring 4 requires a session Secret Service on Linux. Headless servers often
-    // have no D-Bus session, so keep the encrypted database usable with a private
-    // per-user key file when the OS store is unavailable.
-    if !system_keyring_available() {
-        tracing::warn!(
-            "system credential store is unavailable; using the private local master-key file"
-        );
-        return load_or_create_file_master_key(&master_key_file_path());
-    }
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_KEYRING: (Arc<KeyCache>, Arc<keyring_core::Entry>);
+}
 
-    if let Some(stored) = get_secret_by_ref(MASTER_KEY_REF)? {
-        return decode_master_key(&stored);
-    }
+#[cfg(test)]
+pub(crate) async fn with_test_keyring<Output>(
+    entry: Arc<keyring_core::Entry>,
+    operation: impl Future<Output = Output>,
+) -> Output {
+    TEST_KEYRING.scope((Arc::default(), entry), operation).await
+}
 
-    // Migrate a key created during a headless run into the OS store when a
-    // Secret Service session becomes available later. Keep this filesystem
-    // lookup out of tests so they never inspect the user's real rauto home.
+#[cfg(test)]
+pub(crate) fn mock_entry() -> Arc<keyring_core::Entry> {
+    use keyring_core::api::CredentialStoreApi;
+    Arc::new(
+        keyring_core::mock::Store::new()
+            .unwrap()
+            .build("test", "master", None)
+            .unwrap(),
+    )
+}
+
+async fn load_or_create_master_key_cached(create: bool) -> Result<Key, MasterKeyError> {
     #[cfg(not(test))]
-    {
-        let fallback_path = master_key_file_path();
-        if fallback_path.is_file() {
-            let key = load_file_master_key(&fallback_path)?;
-            let encoded = BASE64_STANDARD.encode(key);
-            set_secret_by_ref(MASTER_KEY_REF, &encoded)?;
-            return Ok(key);
-        }
+    static CACHE: std::sync::LazyLock<Arc<KeyCache>> = std::sync::LazyLock::new(Arc::default);
+    #[cfg(not(test))]
+    let cache = CACHE.clone();
+    #[cfg(test)]
+    let Ok((cache, entry)) = TEST_KEYRING.try_with(Clone::clone) else {
+        return Ok(std::array::from_fn(|index| index as u8));
+    };
+    if let Some(key) = cache.key.get() {
+        return Ok(*key);
     }
+    let database = super::db_path();
+    tokio::task::spawn_blocking(move || {
+        cache.initialize(|| {
+            let path = database.with_file_name("keys").join("master.key");
+            #[cfg(not(test))]
+            let open = backend::open;
+            #[cfg(test)]
+            let open = || Ok(Some(entry));
+            load_or_create_master_key(&database, &path, create, open)
+        })
+    })
+    .await
+    .map_err(|_| MasterKeyError::new("cache", KeyIssue::Unavailable))?
+}
 
-    let mut key = [0_u8; KEY_LEN];
-    UnwrapErr(SysRng).fill_bytes(&mut key);
-    let encoded = BASE64_STANDARD.encode(key);
-    set_secret_by_ref(MASTER_KEY_REF, &encoded)?;
+fn load_or_create_master_key(
+    database: &Path,
+    path: &Path,
+    create: bool,
+    open: impl FnOnce() -> Result<Option<Arc<keyring_core::Entry>>, MasterKeyError>,
+) -> Result<Key, MasterKeyError> {
+    let file_key = backend::read_file(path)?;
+    let entry = if file_key.is_none() { open()? } else { None };
+    let (backend, key) = match entry.as_deref() {
+        Some(entry) => ("keyring", backend::read_entry(entry)?),
+        None => ("file", file_key),
+    };
+    let failure = |issue| MasterKeyError::new(backend, issue);
+    if key.is_none() && !create {
+        return Err(failure(KeyIssue::Missing));
+    }
+    tokio::runtime::Handle::current()
+        .block_on(verify_history(database, key.as_ref()))
+        .map_err(failure)?;
+    if let Some(key) = key {
+        return Ok(key);
+    }
+    let mut key = [0; 32];
+    SysRng
+        .try_fill_bytes(&mut key)
+        .map_err(|_| failure(KeyIssue::Unavailable))?;
+    match entry {
+        Some(entry) => backend::create_entry(&entry, &key)?,
+        None => backend::create_file(path, &key)?,
+    }
     Ok(key)
 }
 
-#[cfg(not(test))]
-fn system_keyring_available() -> bool {
-    keyring::Entry::store_status().is_ok()
-}
-
-#[cfg(test)]
-fn system_keyring_available() -> bool {
-    true
-}
-
-fn master_key_file_path() -> PathBuf {
-    rauto_home_dir().join("keys").join("master.key")
-}
-
-fn load_or_create_file_master_key(path: &Path) -> Result<[u8; KEY_LEN]> {
-    if path.exists() {
-        return load_file_master_key(path);
+async fn verify_history(database: &Path, key: Option<&Key>) -> Result<(), KeyIssue> {
+    let options = SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true);
+    let mut connection = SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|_| KeyIssue::History)?;
+    let mut records = sqlx::query_scalar::<_, String>(
+        "SELECT password_ref FROM device_credentials WHERE password_ref <> ''
+         UNION ALL SELECT enable_password_ref FROM device_credentials WHERE enable_password_ref <> ''
+         UNION ALL SELECT snapshot FROM workflow_plans WHERE snapshot IS NOT NULL",
+    ).fetch(&mut connection);
+    while let Some(stored) = records.try_next().await.map_err(|_| KeyIssue::History)? {
+        let key = key.ok_or(KeyIssue::Missing)?;
+        decrypt_secret_with_key(&stored, key).map_err(|_| KeyIssue::Mismatch)?;
     }
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| anyhow!("failed to create local key directory: {}", err))?;
-        set_private_dir_permissions(parent)?;
-    }
-
-    let mut key = [0_u8; KEY_LEN];
-    UnwrapErr(SysRng).fill_bytes(&mut key);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        Ok(mut file) => {
-            file.write_all(&key)
-                .and_then(|_| file.sync_all())
-                .map_err(|err| anyhow!("failed to write local master key: {}", err))?;
-            set_private_file_permissions(path)?;
-            Ok(key)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => load_file_master_key(path),
-        Err(err) => Err(anyhow!("failed to create local master key: {}", err)),
-    }
-}
-
-fn load_file_master_key(path: &Path) -> Result<[u8; KEY_LEN]> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|err| anyhow!("failed to inspect local master key: {}", err))?;
-    if !metadata.file_type().is_file() {
-        return Err(anyhow!("local master key path is not a regular file"));
-    }
-    let mut bytes = Vec::with_capacity(KEY_LEN);
-    File::open(path)
-        .and_then(|mut file| file.read_to_end(&mut bytes))
-        .map_err(|err| anyhow!("failed to read local master key: {}", err))?;
-    if bytes.len() != KEY_LEN {
-        return Err(anyhow!(
-            "invalid local master key length: expected {}, got {}",
-            KEY_LEN,
-            bytes.len()
-        ));
-    }
-    set_private_file_permissions(path)?;
-    let mut key = [0_u8; KEY_LEN];
-    key.copy_from_slice(&bytes);
-    Ok(key)
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|err| anyhow!("failed to secure local key directory: {}", err))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> Result<()> {
     Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|err| anyhow!("failed to secure local master key: {}", err))
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-fn decode_master_key(raw: &str) -> Result<[u8; KEY_LEN]> {
-    let bytes = BASE64_STANDARD
-        .decode(raw.trim())
-        .map_err(|err| anyhow!("invalid stored master key encoding: {}", err))?;
-    if bytes.len() != KEY_LEN {
-        return Err(anyhow!(
-            "invalid stored master key length: expected {}, got {}",
-            KEY_LEN,
-            bytes.len()
-        ));
-    }
-    let mut key = [0_u8; KEY_LEN];
-    key.copy_from_slice(&bytes);
-    Ok(key)
-}
-
-#[cfg(not(test))]
-fn entry(secret_ref: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE_NAME, secret_ref)
-        .map_err(|err| anyhow!("failed to open keyring entry '{}': {}", secret_ref, err))
-}
-
-#[cfg(not(test))]
-fn set_secret_by_ref(secret_ref: &str, value: &str) -> Result<()> {
-    entry(secret_ref)?
-        .set_password(value)
-        .map_err(|err| anyhow!("failed to save secret '{}' in keyring: {}", secret_ref, err))
-}
-
-#[cfg(not(test))]
-fn get_secret_by_ref(secret_ref: &str) -> Result<Option<String>> {
-    match entry(secret_ref)?.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(err) => Err(anyhow!(
-            "failed to read secret '{}' from keyring: {}",
-            secret_ref,
-            err
-        )),
-    }
-}
-
-#[cfg(test)]
-fn set_secret_by_ref(secret_ref: &str, value: &str) -> Result<()> {
-    test_backend::set(secret_ref, value)
-}
-
-#[cfg(test)]
-fn get_secret_by_ref(secret_ref: &str) -> Result<Option<String>> {
-    test_backend::get(secret_ref)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // AES-256-GCM fixture in the existing enc:v1 format: nonce || ciphertext || tag.
-    const LEGACY_SECRET: &str =
-        "enc:v1:AAECAwQFBgcICQoLK2exeqac72/oMuOmwowbH+aiuwa1fVIbln9DfPNHcbAsEw==";
-
-    #[test]
-    fn decrypts_existing_v1_ciphertext() {
-        let key = std::array::from_fn(|index| index as u8);
-        assert_eq!(
-            decrypt_secret_with_key(LEGACY_SECRET, &key).unwrap(),
-            "legacy-test-secret"
-        );
-    }
-
-    #[test]
-    fn rejects_modified_ciphertext_and_wrong_keys() {
-        let key = std::array::from_fn(|index| index as u8);
-        let mut payload = BASE64_STANDARD
-            .decode(LEGACY_SECRET.strip_prefix(SECRET_FORMAT_PREFIX).unwrap())
-            .unwrap();
-        payload[NONCE_LEN] ^= 1;
-        let modified = format!("{SECRET_FORMAT_PREFIX}{}", BASE64_STANDARD.encode(payload));
-        assert!(decrypt_secret_with_key(&modified, &key).is_err());
-        assert!(decrypt_secret_with_key(LEGACY_SECRET, &[0; KEY_LEN]).is_err());
-    }
-
-    #[test]
-    fn newly_stored_secrets_round_trip_with_unique_nonces() {
-        let first = store_secret(Some("test-secret")).unwrap().unwrap();
-        let second = store_secret(Some("test-secret")).unwrap().unwrap();
-        assert!(first.starts_with(SECRET_FORMAT_PREFIX));
-        assert_ne!(first, second);
-        assert_eq!(
-            load_secret(Some(&first)).unwrap().as_deref(),
-            Some("test-secret")
-        );
-        assert_eq!(
-            load_secret(Some(&second)).unwrap().as_deref(),
-            Some("test-secret")
-        );
-    }
-
-    #[test]
-    fn local_master_key_round_trips_with_private_permissions() {
-        #[cfg(unix)]
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("rauto-keyring-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let path = root.join("keys").join("master.key");
-        let first = load_or_create_file_master_key(&path).unwrap();
-        assert_eq!(first, load_or_create_file_master_key(&path).unwrap());
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn local_master_key_rejects_invalid_files() {
-        let root =
-            std::env::temp_dir().join(format!("rauto-keyring-invalid-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("master.key");
-        fs::write(&path, [0_u8; KEY_LEN - 1]).unwrap();
-        assert!(load_file_master_key(&path).is_err());
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod test_backend {
-    use anyhow::Result;
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static STORE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-    fn store() -> &'static Mutex<HashMap<String, String>> {
-        STORE.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    pub fn set(secret_ref: &str, value: &str) -> Result<()> {
-        store()
-            .lock()
-            .expect("test keyring lock poisoned")
-            .insert(secret_ref.to_string(), value.to_string());
-        Ok(())
-    }
-
-    pub fn get(secret_ref: &str) -> Result<Option<String>> {
-        Ok(store()
-            .lock()
-            .expect("test keyring lock poisoned")
-            .get(secret_ref)
-            .cloned())
-    }
 }

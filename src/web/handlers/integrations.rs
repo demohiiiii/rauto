@@ -1,7 +1,7 @@
 use crate::application::inventory_sync::{self, InventoryAccess, Listing, Resource, SyncError};
 use crate::application::state::AppState;
 use crate::application::workflow_plans::{self, PlanError};
-use crate::application::workflow_runs::{self, RunError};
+use crate::application::workflow_runs::{self, RunError, SnapshotSaveError};
 use crate::domain::task::workflow::WorkflowStatus;
 use crate::infrastructure::db::inventory_catalog::InventoryReadIssue;
 use crate::interfaces::api::models::integrations::{
@@ -143,6 +143,36 @@ impl IntoResponse for PlanError {
             Self::Targets => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_targets"),
             Self::Parameters(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_parameters"),
             Self::Stale => (StatusCode::CONFLICT, "plan_stale"),
+            Self::Snapshot(ref failure) => {
+                let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
+                match failure {
+                    SnapshotSaveError::Key(error) => tracing::error!(
+                        %trace_id, stage = "master_key", backend = error.backend,
+                        error_kind = %error.issue, retryable = error.retryable(),
+                        os_status = error.os_status, "workflow snapshot save failed"
+                    ),
+                    SnapshotSaveError::Serialization => tracing::error!(
+                        %trace_id, stage = "serialization", backend = "json",
+                        error_kind = "invalid_snapshot", retryable = false, "workflow snapshot save failed"
+                    ),
+                    SnapshotSaveError::Encryption => tracing::error!(
+                        %trace_id, stage = "encryption", backend = "aes_gcm",
+                        error_kind = "encryption_failed", retryable = false, "workflow snapshot save failed"
+                    ),
+                    SnapshotSaveError::Database(source) => tracing::error!(
+                        %trace_id, stage = "database_write", backend = "sqlite",
+                        error_kind = %InventoryReadIssue::classify(source),
+                        retryable = matches!(InventoryReadIssue::classify(source), InventoryReadIssue::Unavailable),
+                        "workflow snapshot save failed"
+                    ),
+                }
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "workflow_read_failed",
+                    self.to_string(),
+                    trace_id,
+                );
+            }
             Self::Read(ref source) => {
                 let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
                 tracing::error!(%trace_id, error_kind = %InventoryReadIssue::classify(source), "workflow catalog read failed");
@@ -265,7 +295,10 @@ pub async fn cancel(State(state): State<Arc<AppState>>, Path(task_id): Path<Stri
     match workflow_runs::cancel(task_id).await {
         Ok(result) => {
             let status = match result.status {
-                WorkflowStatus::Cancelling => StatusCode::ACCEPTED,
+                WorkflowStatus::Cancelling => {
+                    state.workflow_queue().notify_one();
+                    StatusCode::ACCEPTED
+                }
                 WorkflowStatus::Cancelled => {
                     state.workflow_queue().notify_one();
                     StatusCode::OK

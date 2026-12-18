@@ -32,7 +32,7 @@ impl Client {
         Self::login_to(app).await
     }
 
-    async fn login_to(app: Router) -> Self {
+    pub(super) async fn login_to(app: Router) -> Self {
         let response = app
             .clone()
             .oneshot(

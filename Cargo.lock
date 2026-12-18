@@ -2516,18 +2516,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keyring"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2270074a3d26bcac93c1dc5d2845eb4c089e8d761ccf6e0ea266a16004640627"
-dependencies = [
- "apple-native-keyring-store",
- "keyring-core",
- "windows-native-keyring-store",
- "zbus-secret-service-keyring-store",
-]
-
-[[package]]
 name = "keyring-core"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3970,6 +3958,7 @@ version = "0.5.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "apple-native-keyring-store",
  "axum",
  "base64 0.23.1",
  "calamine",
@@ -3988,7 +3977,7 @@ dependencies = [
  "hostname",
  "indicatif",
  "ipnet",
- "keyring",
+ "keyring-core",
  "log",
  "mime_guess",
  "minijinja",
@@ -4004,6 +3993,8 @@ dependencies = [
  "rpassword",
  "rust-embed",
  "rust_xlsxwriter",
+ "secret-service",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -4022,6 +4013,8 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "windows-native-keyring-store",
+ "zbus-secret-service-keyring-store",
 ]
 
 [[package]]

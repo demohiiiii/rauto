@@ -989,7 +989,9 @@ Each credential contains:
 - A required SSH username and one authentication method: password, encrypted inline private key, private-key file path, or SSH agent.
 - An optional Enable stage with a password; when enabled without a password, rauto submits Enter at the prompt.
 
-Passwords, inline private keys, and private-key passphrases are encrypted before being stored in `~/.rauto/rauto.db`; the encryption master key is kept in the operating system keyring. On headless Linux without a Secret Service session, rauto falls back to `~/.rauto/keys/master.key` with user-only file permissions. Private-key file credentials store the path and load the key when connecting, while SSH-agent credentials use the agent available to the rauto process. Web, Agent, and CLI query output expose only credential metadata and secret-presence flags, never plaintext authentication data or encryption references. Full session recordings redact configured authentication and Enable secrets before storing or broadcasting events. A credential referenced by one or more connections cannot be deleted until those references are removed.
+Passwords, inline private keys, and private-key passphrases are encrypted before being stored in `~/.rauto/rauto.db`. The master key normally resides in the OS keyring. A new headless Linux installation without a session bus can initialize a private `~/.rauto/keys/master.key`. Existing file deployments keep using that key. A locked or inaccessible keyring never triggers a replacement key. `RAUTO_HOME` isolates files and SQLite, not the OS user's keyring.
+
+Private-key file credentials store the path and load the key when connecting, while SSH-agent credentials use the agent available to the rauto process. Web, Agent, and CLI query output expose only credential metadata and secret-presence flags, never plaintext authentication data or encryption references. Full session recordings redact configured authentication and Enable secrets before storing or broadcasting events. A credential referenced by one or more connections cannot be deleted until those references are removed.
 
 Manage credentials from the CLI:
 
@@ -1187,7 +1189,7 @@ The latest run and its results are stored in SQLite and appear in the Web consol
 
 Stop the service and other rauto processes before restoring a database or replacing the data directory. Run `rauto backup restore` with the same `RAUTO_HOME`. Online restore only supports merging archives without SQLite files. Other restores return HTTP 409 before changing live files.
 
-Note: backup archives include `rauto.db`, credential ciphertext, templates, and other runtime files, but do not export the local keyring master key. After restoring on another machine or clean OS account, edit and save the affected credentials again (or import the same master key) before using them.
+Backups include `rauto.db`, credential ciphertext, templates and runtime files, including `keys/master.key` when present. Protect the archive accordingly. Backups do not export the OS keyring key. After a restore, recover access to the original key before using encrypted credentials or workflow snapshots. Do not generate a replacement or overwrite existing data.
 
 ```bash
 # Create backup to default path: ~/.rauto/backups/rauto-backup-<timestamp>.tar.gz

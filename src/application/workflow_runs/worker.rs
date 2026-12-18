@@ -2,9 +2,7 @@ use super::{RunError, Snapshot, db, inventory_catalog, store};
 use crate::application::{options::ConnectionDefaults, state::AppState};
 use crate::domain::task::workflow::{WorkflowProgress, WorkflowReason};
 use anyhow::Result;
-use rneter::session::{
-    ConnectionRequest, ExecutionContext, RollbackPolicy, SshConnectionManager, TxWorkflow,
-};
+use rneter::session::{ConnectionRequest, ExecutionContext, RollbackPolicy, TxWorkflow};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -64,12 +62,16 @@ pub(crate) async fn process_next(state: &Arc<AppState>) -> Result<bool> {
     let Some((plan_id, task_id, encrypted)) = store::next().await? else {
         return Ok(false);
     };
-    let Ok(snapshot) = Snapshot::open(&plan_id, &encrypted) else {
-        let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-        let summary = WorkflowReason::SnapshotUnavailable.summary(0);
-        store::finish(&mut transaction, &task_id, &summary, false).await?;
-        transaction.commit().await?;
-        return Ok(true);
+    let snapshot = match Snapshot::open(&plan_id, &encrypted).await {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.is::<db::keyring_store::MasterKeyError>() => return Ok(false),
+        Err(_) => {
+            let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+            let summary = WorkflowReason::SnapshotUnavailable.summary(0);
+            store::finish(&mut transaction, &task_id, &summary, false).await?;
+            transaction.commit().await?;
+            return Ok(true);
+        }
     };
     let engine = &state.defaults.engine;
     let mut shutdown = state.subscribe_shutdown();
@@ -104,16 +106,15 @@ pub(crate) async fn process_next(state: &Arc<AppState>) -> Result<bool> {
     }
     transaction.commit().await?;
     let _guard = state.acquire_task_guard(true);
-    let result = execute(
-        &engine.manager,
+    execute(
+        state,
         &task_id,
         request,
         context,
         snapshot.workflow,
         shutdown,
     )
-    .await;
-    result?;
+    .await?;
     Ok(true)
 }
 
@@ -137,13 +138,14 @@ fn execution_units(workflow: TxWorkflow) -> Vec<TxWorkflow> {
 }
 
 async fn execute(
-    manager: &SshConnectionManager,
+    state: &AppState,
     task_id: &str,
     request: ConnectionRequest,
     context: ExecutionContext,
     workflow: TxWorkflow,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let manager = &state.defaults.engine.manager;
     let total = workflow.blocks.len() as u64;
     let fail_fast = workflow.fail_fast;
     let mut progress = WorkflowProgress::default();
@@ -152,19 +154,23 @@ async fn execute(
         if store::cancellation_requested(task_id).await? {
             return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
         }
-        let connected = tokio::select! {
-            biased;
-            _ = shutdown.wait_for(|stop| *stop) => None,
-            result = manager.get_with_context(request.clone(), context.clone()) => Some(result),
-        };
-        let Some(connected) = connected else {
-            return stop(task_id, &progress, total, WorkflowReason::Interrupted).await;
+        let connecting = manager.get_with_context(request.clone(), context.clone());
+        tokio::pin!(connecting);
+        let connected = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break None,
+                _ = state.workflow_queue().notified() => (),
+                result = &mut connecting => break Some(result),
+            }
+            if store::cancellation_requested(task_id).await? {
+                return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
+            }
         };
         let _connection_sender = match connected {
-            Ok(sender) => sender,
-            Err(_) => {
-                return stop(task_id, &progress, total, WorkflowReason::ExecutionFailed).await;
-            }
+            Some(Ok(sender)) => sender,
+            Some(Err(_)) => return connection_failed(task_id, &progress, total).await,
+            None => return stop(task_id, &progress, total, WorkflowReason::Interrupted).await,
         };
         if store::cancellation_requested(task_id).await? {
             return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
@@ -199,6 +205,24 @@ async fn execute(
         }
         transaction.commit().await?;
     }
+    Ok(())
+}
+
+async fn connection_failed(task_id: &str, progress: &WorkflowProgress, total: u64) -> Result<()> {
+    let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+    let reason = if store::cancellation_requested_on(&mut transaction, task_id).await? {
+        WorkflowReason::Cancelled
+    } else {
+        WorkflowReason::ExecutionFailed
+    };
+    store::finish(
+        &mut transaction,
+        task_id,
+        &progress.summary(total, Some(reason)),
+        true,
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(())
 }
 

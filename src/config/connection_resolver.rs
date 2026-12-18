@@ -50,6 +50,7 @@ mod tests {
 
     #[test]
     fn resolves_saved_connection_authentication_from_credential_reference() -> Result<()> {
+        let _guard = db::isolated_test_db();
         db::init_sync()?;
         let credential = create_credential(&DeviceCredentialInput {
             name: format!("resolver-test-{}", rand::random::<u64>()),

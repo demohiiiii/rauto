@@ -21,7 +21,7 @@ All [publication file](../../tests/fixtures/workflow-publication-v1.json) fields
 - Types are `string`, `integer` and `boolean`. Optional fields include `description`, `required`, `default` and `enum`. Defaults fill omitted values before checking required fields. No type coercion. Integers accept `minimum` / `maximum` within JSON safe bounds. Strings accept `max_length` up to 1024 characters and no control characters.
 - Omit `enum` for unrestricted choices. If present it must contain 1–100 distinct values within the declared type and bounds. Explicit `null` is invalid for `default`, `enum`, numeric bounds and length constraints.
 - Publication validates static workflow structure, operations and rollback policies. For dynamic workflows it checks template syntax and controls across all branches without evaluating expressions. Preview expands the workflow with actual parameters and validates the result.
-- Use self-contained inline blocks, including loops and choices. Use `{{ vars.section }}` for parameters. `connection` exposes only `name`, `host`, `port` and `device_profile`. Preview does not load external blocks, other connections, saved variables or secrets. It checks credential configuration only, never decrypts credentials, contacts devices, tests login or creates tasks.
+- Use self-contained inline blocks, including loops and choices. Use `{{ vars.section }}` for parameters. `connection` exposes only `name`, `host`, `port` and `device_profile`. Rendering does not load external blocks, other connections, saved variables or secrets. Preview checks credential configuration without contacting devices, testing login or creating tasks. Preview-only workflows do not need the master key.
 
 ## Client contract
 
@@ -57,6 +57,10 @@ Check `blockers` even on `200`. Blocked responses have null `plan_id` and `expir
 - `invalid_workflow`, `execution_policy_denied`: the expanded workflow failed validation or command policy checks.
 
 Errors include `code`, `message` and `trace_id`. Log in on `401`, reselect an available workflow or target on `404`, refresh revisions on `409 plan_stale`, and fix form inputs on `422 invalid_parameters` / `invalid_targets`. `invalid_request` covers malformed bodies, unknown fields, size and content type. Retain the trace ID on `500 workflow_read_failed`.
+
+Executable plans require an encrypted snapshot. Use `trace_id` to find `stage`, `backend`, `error_kind` and `retryable` in server logs. For `master_key` failures on macOS, check the service user's login keychain, access permissions, launch context and numeric `os_status` when available. Changing `HOME` or `RAUTO_HOME` does not create an isolated system keychain.
+
+Restore access to the original keyring or `keys/master.key`, then retry preview in the same process. Only successful initialization is cached. On first use the storage layer verifies existing credential and snapshot ciphertext before accepting a key. Missing, invalid or mismatched keys must not be replaced. A failed save returns no plan ID and queues no task. Already queued snapshots remain pending during key access failures.
 
 ## Confirmation, submission and recovery
 
@@ -107,4 +111,4 @@ Send an empty `POST /api/integrations/v1/tasks/{task_id}/cancel`. The response i
 | `running`, `cancelling` | `202 cancelling`, keep polling until terminal |
 | `success`, `failed`, `cancelled`, `interrupted` | `200` with the existing terminal state |
 
-The worker checks for cancellation after connecting and before the first block. If all blocks use rollback policy `none`, it also checks between blocks. Workflows with rollback policies run as one rneter transaction to preserve cross-block rollback. Once the final unit starts, the actual execution result determines the terminal state. Cancellation skips remaining work where possible. Verify changes already applied using the step records. The compatibility endpoint `GET /api/tasks/{task_id}` represents cancellation and interruption as `failed` with the reason in `result_summary.details.reason`.
+The worker checks for cancellation while connecting and before the first block. If all blocks use rollback policy `none`, it also checks between blocks. Workflows with rollback policies run as one rneter transaction to preserve cross-block rollback. Once the final unit starts, the actual execution result determines the terminal state. Cancellation skips remaining work where possible. Verify changes already applied using the step records. The compatibility endpoint `GET /api/tasks/{task_id}` represents cancellation and interruption as `failed` with the reason in `result_summary.details.reason`.
