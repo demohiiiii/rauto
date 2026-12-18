@@ -47,7 +47,7 @@ pub(crate) enum SnapshotSaveError {
     #[error("Cannot encrypt workflow plan")]
     Encryption,
     #[error("Cannot save workflow plan")]
-    Database(#[source] anyhow::Error),
+    Database(#[source] store::SnapshotWriteIssue),
 }
 
 impl From<keyring_store::EncryptError> for SnapshotSaveError {
@@ -189,23 +189,35 @@ pub(crate) async fn submit(
     plan_id: &str,
 ) -> Result<AsyncTaskAcceptedResponse, RunError> {
     validate_key(key)?;
+    let mut transaction = db::pool().begin().await.map_err(anyhow::Error::from)?;
+    let catalog = inventory_catalog::read(&mut transaction).await?;
+    let owner = principal(&catalog);
+    if let Some(receipt) = existing_receipt(&mut transaction, &owner, key, plan_id).await? {
+        return Ok(receipt);
+    }
+    let encrypted = store::preview(&mut transaction, &owner, session, plan_id)
+        .await?
+        .ok_or(RunError::Stale)?;
+    transaction.commit().await.map_err(anyhow::Error::from)?;
+    let snapshot = Snapshot::open(plan_id, &encrypted).await?;
     let mut transaction = db::pool()
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(anyhow::Error::from)?;
     let catalog = inventory_catalog::read(&mut transaction).await?;
-    let principal = principal(&catalog);
-    if let Some((original, task_id)) = store::receipt(&mut transaction, &principal, key).await? {
-        return if original == plan_id {
-            Ok(accepted(task_id))
-        } else {
-            Err(RunError::Conflict)
-        };
+    if principal(&catalog) != owner {
+        return Err(RunError::Stale);
     }
-    let encrypted = store::preview(&mut transaction, &principal, session, plan_id)
+    if let Some(receipt) = existing_receipt(&mut transaction, &owner, key, plan_id).await? {
+        return Ok(receipt);
+    }
+    if store::preview(&mut transaction, &owner, session, plan_id)
         .await?
-        .ok_or(RunError::Stale)?;
-    let snapshot = Snapshot::open(plan_id, &encrypted).await?;
+        .as_deref()
+        != Some(&encrypted)
+    {
+        return Err(RunError::Stale);
+    }
     let target = snapshot
         .recheck(&mut transaction, &catalog, defaults)
         .await?;
@@ -222,6 +234,19 @@ pub(crate) async fn submit(
     .await?;
     transaction.commit().await.map_err(anyhow::Error::from)?;
     Ok(accepted(task_id))
+}
+
+async fn existing_receipt(
+    connection: &mut SqliteConnection,
+    owner: &str,
+    key: &str,
+    plan_id: &str,
+) -> Result<Option<AsyncTaskAcceptedResponse>, RunError> {
+    match store::receipt(connection, owner, key).await? {
+        Some((original, task_id)) if original == plan_id => Ok(Some(accepted(task_id))),
+        Some(_) => Err(RunError::Conflict),
+        None => Ok(None),
+    }
 }
 
 pub(crate) async fn task(task_id: String, after_seq: u64) -> Result<WorkflowTaskView, RunError> {

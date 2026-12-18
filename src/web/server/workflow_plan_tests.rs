@@ -58,8 +58,6 @@ async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow:
 
     let _guard = db::isolated_test_db();
     let (client, request) = executable().await?;
-    sqlx::query("UPDATE device_credentials SET auth_type = 'private_key_file', password_ref = '', auth_metadata_json = '{\"private_key_path\":\"private-test-path\"}'")
-        .execute(db::pool()).await?;
     let entry = mock_entry();
     let original = with_test_keyring(entry.clone(), confirm(&client, &request)).await;
     let key = entry.get_password()?;
@@ -72,7 +70,7 @@ async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow:
             .as_any()
             .downcast_ref::<Cred>()
             .unwrap()
-            .set_error(Error::NoStorageAccess("private-system-error".into()))
+            .set_error(Error::NoStorageAccess("private-system-error".into()));
     };
     let mut logs = tempfile::tempfile()?;
     let subscriber = tracing_subscriber::fmt()
@@ -136,12 +134,24 @@ async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow:
     .await?;
     let state = AppState::new(super::tests::web_test_defaults());
     deny();
-    assert!(!with_test_keyring(entry.clone(), workflow_runs::process_next(&state)).await?);
+    let error = Box::pin(with_test_keyring(
+        entry.clone(),
+        workflow_runs::process_next(&state),
+    ))
+    .await
+    .unwrap_err();
+    assert!(error.is::<db::keyring_store::MasterKeyError>());
     assert!(history().await?.contains(&before[0]));
     let path = format!("{TASKS}/{}", receipt["task_id"].as_str().unwrap());
     assert_eq!(client.get(&path).await["status"], "queued");
     workflow_catalog::set_publication("report", None).await?;
-    assert!(with_test_keyring(entry, workflow_runs::process_next(&state)).await?);
+    assert!(
+        Box::pin(with_test_keyring(
+            entry,
+            workflow_runs::process_next(&state)
+        ))
+        .await?
+    );
     assert_eq!(
         client.get(&path).await["targets"][0]["reason"],
         "plan_stale"
@@ -171,6 +181,7 @@ async fn workflow_plan_database_failure_is_atomic_and_redacted() -> anyhow::Resu
     logs.read_to_string(&mut output)?;
     assert!(output.contains(error["trace_id"].as_str().unwrap()));
     assert!(output.contains("database_write") && output.contains("sqlite"));
+    assert!(output.contains("constraint_violation") && output.contains("retryable=false"));
     assert!(
         !output.contains("private-db-error") && !error.to_string().contains("private-db-error")
     );
@@ -363,7 +374,7 @@ async fn workflow_cancellation_during_connect_finishes_before_handshake() -> any
     let client = Client::login_to(super::build_web_app(state.clone(), "test-password", None)).await;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let secret = db::keyring_store::store_secret(Some("isolated-test-only")).await?;
-    sqlx::query("UPDATE device_credentials SET password_ref = ?")
+    sqlx::query("UPDATE device_credentials SET auth_type = 'password', auth_metadata_json = '{}', password_ref = ?")
         .bind(secret)
         .execute(db::pool())
         .await?;
@@ -552,8 +563,8 @@ async fn setup() -> anyhow::Result<(Client, Value)> {
     db::init().await?;
     let client = Client::login().await;
     sqlx::raw_sql(
-        "INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
-        VALUES ('private-credential','lab','private-user','opaque',1,1);
+        "INSERT INTO device_credentials(id,name,username,auth_type,auth_metadata_json,password_ref,created_at_ms,updated_at_ms)
+        VALUES ('private-credential','lab','private-user','private_key_file','{\"private_key_path\":\"private-test-path\"}','',1,1);
         INSERT INTO connections(name,host,port,credential_id,created_at_ms,updated_at_ms,vars_json)
         VALUES ('edge','192.0.2.20',22,'private-credential',1,1,'{\"secret\":\"private-var\"}');",
     )

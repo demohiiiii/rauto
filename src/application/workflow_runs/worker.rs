@@ -2,6 +2,7 @@ use super::{RunError, Snapshot, db, inventory_catalog, store};
 use crate::application::{options::ConnectionDefaults, state::AppState};
 use crate::domain::task::workflow::{WorkflowProgress, WorkflowReason};
 use anyhow::Result;
+use db::keyring_store::MasterKeyError;
 use rneter::session::{ConnectionRequest, ExecutionContext, RollbackPolicy, TxWorkflow};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -64,7 +65,7 @@ pub(crate) async fn process_next(state: &Arc<AppState>) -> Result<bool> {
     };
     let snapshot = match Snapshot::open(&plan_id, &encrypted).await {
         Ok(snapshot) => snapshot,
-        Err(error) if error.is::<db::keyring_store::MasterKeyError>() => return Ok(false),
+        Err(error) if error.is::<MasterKeyError>() => return Err(error),
         Err(_) => {
             let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
             let summary = WorkflowReason::SnapshotUnavailable.summary(0);
@@ -241,21 +242,73 @@ async fn stop(
 
 pub(crate) async fn run(state: Arc<AppState>) {
     let mut shutdown = state.subscribe_shutdown();
+    let mut last_warning = None;
     while !*shutdown.borrow() {
-        match process_next(&state).await {
-            Ok(true) => continue,
-            Ok(false) => (),
-            Err(_) => {
-                tracing::error!("workflow queue unavailable; checking unfinished tasks");
-                if recover().await.is_err() {
-                    tracing::error!("workflow recovery unavailable");
+        let delay = match process_next(&state).await {
+            Ok(true) => {
+                last_warning = None;
+                continue;
+            }
+            Ok(false) => Duration::from_secs(5),
+            Err(error) => {
+                if let Some(failure) = error.downcast_ref::<MasterKeyError>() {
+                    key_retry_delay(failure, &mut last_warning)
+                } else {
+                    tracing::error!("workflow queue unavailable; checking unfinished tasks");
+                    if recover().await.is_err() {
+                        tracing::error!("workflow recovery unavailable");
+                    }
+                    Duration::from_secs(5)
                 }
             }
-        }
+        };
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => break,
             _ = state.workflow_queue().notified() => (),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+            _ = tokio::time::sleep(delay) => (),
         }
     }
+}
+
+fn key_retry_delay(
+    failure: &MasterKeyError,
+    last_warning: &mut Option<tokio::time::Instant>,
+) -> Duration {
+    let slow = Duration::from_secs(60);
+    if last_warning.is_none_or(|time| time.elapsed() >= slow) {
+        tracing::warn!(stage = "master_key", backend = failure.backend, error_kind = %failure.issue,
+            retryable = failure.retryable(), os_status = failure.os_status,
+            "workflow queue waiting for master key access");
+        *last_warning = Some(tokio::time::Instant::now());
+    }
+    if failure.retryable() {
+        Duration::from_secs(5)
+    } else {
+        slow
+    }
+}
+
+#[test]
+fn key_retry_uses_longer_delay_for_denials_and_limits_warnings() {
+    use db::keyring_store::KeyIssue;
+    let mut failure = MasterKeyError {
+        backend: "keyring",
+        issue: KeyIssue::Denied,
+        os_status: None,
+    };
+    let mut warning = None;
+    assert_eq!(
+        key_retry_delay(&failure, &mut warning),
+        Duration::from_secs(60)
+    );
+    let first = warning.unwrap();
+    failure.issue = KeyIssue::Unavailable;
+    assert_eq!(
+        key_retry_delay(&failure, &mut warning),
+        Duration::from_secs(5)
+    );
+    assert_eq!(warning, Some(first));
+    warning = Some(first - Duration::from_secs(61));
+    key_retry_delay(&failure, &mut warning);
+    assert!(warning.unwrap() >= first);
 }

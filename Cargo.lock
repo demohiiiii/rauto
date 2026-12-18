@@ -3982,6 +3982,7 @@ dependencies = [
  "mime_guess",
  "minijinja",
  "netfact-protocol",
+ "nix 0.31.3",
  "prost",
  "prost-types",
  "rand 0.10.3",

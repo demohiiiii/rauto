@@ -198,7 +198,10 @@ mod tests {
             rand::random::<u128>()
         ));
         let guard = db::override_test_db_path(path.clone());
-        db::MIGRATOR.run_to(202610160001, pool()).await.unwrap();
+        db::MIGRATOR
+            .run_to(db::V0_5_3_SCHEMA, pool())
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO schedules(id,name,cron_expression,timezone,action_type,action_payload_json,created_at_ms,updated_at_ms) VALUES('old','old','0 2 * * *','UTC','orchestrate',?,1,1)")
             .bind(r#"{"type":"orchestrate","template_name":"backup","vars":{}}"#).execute(pool()).await.unwrap();
         sqlx::query("INSERT INTO schedule_runs(id,schedule_id,trigger_type,scheduled_for_ms,status,created_at_ms) VALUES('old-run','old','cron',1,'queued',1)").execute(pool()).await.unwrap();

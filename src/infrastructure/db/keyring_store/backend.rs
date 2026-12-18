@@ -1,4 +1,4 @@
-use super::{BASE64_STANDARD, Engine, Key, KeyIssue, MasterKeyError};
+use super::{BASE64_STANDARD, Engine, KEY_LEN, Key, KeyIssue, MasterKeyError};
 use keyring_core::{Entry, Error};
 use std::fs;
 use std::io::{self, Write};
@@ -10,6 +10,62 @@ use std::sync::Arc;
 const SERVICE_NAME: &str = "rauto";
 #[cfg(not(test))]
 const MASTER_KEY_REF: &str = "master/encryption-key/v1";
+#[cfg(all(target_os = "macos", not(test)))]
+const DUPLICATE_ITEM: i32 = -25299;
+
+pub(super) fn lock(path: &Path) -> Result<fs::File, MasterKeyError> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let unavailable = |_| MasterKeyError::new("lock", KeyIssue::Unavailable);
+    let file = options.open(path).map_err(unavailable)?;
+    file.lock().map_err(unavailable)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+pub(super) fn system_lock(database: &Path) -> Result<Option<fs::File>, MasterKeyError> {
+    lock(&database.with_file_name("mock-keyring.lock")).map(Some)
+}
+
+#[cfg(all(
+    not(test),
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+pub(super) fn system_lock(_: &Path) -> Result<Option<fs::File>, MasterKeyError> {
+    use nix::unistd::{Uid, User};
+    let user = User::from_uid(Uid::effective())
+        .ok()
+        .flatten()
+        .filter(|user| user.dir.is_absolute())
+        .ok_or_else(|| MasterKeyError::new("lock", KeyIssue::Unavailable))?;
+    lock(&user.dir.join(".rauto-master-key-v1.lock")).map(Some)
+}
+
+#[cfg(all(not(test), windows))]
+pub(super) fn system_lock(_: &Path) -> Result<Option<fs::File>, MasterKeyError> {
+    let root =
+        dirs::data_local_dir().ok_or_else(|| MasterKeyError::new("lock", KeyIssue::Unavailable))?;
+    lock(&root.join("rauto-master-key-v1.lock")).map(Some)
+}
+
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        not(any(unix, windows))
+    )
+))]
+pub(super) fn system_lock(_: &Path) -> Result<Option<fs::File>, MasterKeyError> {
+    Ok(None)
+}
 
 #[cfg(not(test))]
 pub(super) fn open() -> Result<Option<Arc<Entry>>, MasterKeyError> {
@@ -35,11 +91,11 @@ pub(super) fn open() -> Result<Option<Arc<Entry>>, MasterKeyError> {
             {
                 return Ok(None);
             }
-            Err(error) => return Err(classify(error)),
+            Err(error) => return Err(classify(&error)),
         };
         let entry = store
             .build(SERVICE_NAME, MASTER_KEY_REF, None)
-            .map_err(classify)?;
+            .map_err(|error| classify(&error))?;
         Ok(Some(Arc::new(entry)))
     }
     #[cfg(not(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))))]
@@ -82,16 +138,24 @@ fn missing_bus_is_not_a_permission_or_transient_failure() {
     assert!(!missing_session_bus(&secret_service::Error::Locked));
 }
 
-fn classify(error: Error) -> MasterKeyError {
+fn classify(error: &Error) -> MasterKeyError {
     #[cfg(target_os = "macos")]
-    let os_status = std::error::Error::source(&error)
+    let os_status = std::error::Error::source(error)
         .and_then(|source| source.downcast_ref::<security_framework::base::Error>())
         .map(|error| error.code());
     #[cfg(not(target_os = "macos"))]
     let os_status = None;
+    const NOT_AVAILABLE: i32 = -25291;
+    const NO_SUCH_KEYCHAIN: i32 = -25294;
+    const USER_CANCELLED: i32 = -128;
+    const AUTH_FAILED: i32 = -25293;
+    const INTERACTION_NOT_ALLOWED: i32 = -25308;
+    const INTERACTION_REQUIRED: i32 = -25315;
     let issue = match os_status {
-        Some(-25291 | -25294) => KeyIssue::Unavailable,
-        Some(-128 | -25293 | -25308 | -25315) => KeyIssue::Denied,
+        Some(NOT_AVAILABLE | NO_SUCH_KEYCHAIN) => KeyIssue::Unavailable,
+        Some(USER_CANCELLED | AUTH_FAILED | INTERACTION_NOT_ALLOWED | INTERACTION_REQUIRED) => {
+            KeyIssue::Denied
+        }
         _ => match error {
             Error::NoStorageAccess(_) => KeyIssue::Denied,
             Error::BadEncoding(_)
@@ -117,11 +181,11 @@ pub(super) fn read_entry(entry: &Entry) -> Result<Option<Key>, MasterKeyError> {
             .map(Some)
             .ok_or_else(|| MasterKeyError::new("keyring", KeyIssue::Invalid)),
         Err(Error::NoEntry) => Ok(None),
-        Err(error) => Err(classify(error)),
+        Err(error) => Err(classify(&error)),
     }
 }
 
-pub(super) fn create_entry(entry: &Entry, key: &Key) -> Result<(), MasterKeyError> {
+pub(super) fn create_entry(entry: &Entry, key: &Key) -> Result<Key, MasterKeyError> {
     let encoded = BASE64_STANDARD.encode(key);
     #[cfg(all(target_os = "macos", not(test)))]
     let result = {
@@ -134,20 +198,24 @@ pub(super) fn create_entry(entry: &Entry, key: &Key) -> Result<(), MasterKeyErro
     };
     #[cfg(any(not(target_os = "macos"), test))]
     let result = entry.set_password(&encoded);
-    result.map_err(|error| {
-        let mut failure = classify(error);
+    if let Err(error) = result {
+        let mut failure = classify(&error);
+        #[cfg(all(target_os = "macos", not(test)))]
+        if failure.os_status == Some(DUPLICATE_ITEM) {
+            return read_entry(entry)?.ok_or(failure);
+        }
         if failure.issue == KeyIssue::Unavailable {
             failure.issue = KeyIssue::Write;
         }
-        failure
-    })?;
+        return Err(failure);
+    }
     if read_entry(entry)?.as_ref() != Some(key) {
         return Err(MasterKeyError::new("keyring", KeyIssue::Write));
     }
-    Ok(())
+    Ok(*key)
 }
 
-fn file_error(error: io::Error, default: KeyIssue) -> MasterKeyError {
+fn file_error(error: &io::Error, default: KeyIssue) -> MasterKeyError {
     let issue = if error.kind() == io::ErrorKind::PermissionDenied {
         KeyIssue::Denied
     } else {
@@ -157,13 +225,13 @@ fn file_error(error: io::Error, default: KeyIssue) -> MasterKeyError {
 }
 
 pub(super) fn read_file(path: &Path) -> Result<Option<Key>, MasterKeyError> {
-    let unavailable = |error| file_error(error, KeyIssue::Unavailable);
+    let unavailable = |error| file_error(&error, KeyIssue::Unavailable);
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unavailable(error)),
     };
-    if !metadata.is_file() || metadata.len() != 32 {
+    if !metadata.is_file() || metadata.len() != KEY_LEN as u64 {
         return Err(MasterKeyError::new("file", KeyIssue::Invalid));
     }
     #[cfg(unix)]
@@ -181,7 +249,7 @@ pub(super) fn read_file(path: &Path) -> Result<Option<Key>, MasterKeyError> {
 }
 
 pub(super) fn create_file(path: &Path, key: &Key) -> Result<(), MasterKeyError> {
-    let write = |error| file_error(error, KeyIssue::Write);
+    let write = |error| file_error(&error, KeyIssue::Write);
     let parent = path
         .parent()
         .ok_or_else(|| MasterKeyError::new("file", KeyIssue::Write))?;

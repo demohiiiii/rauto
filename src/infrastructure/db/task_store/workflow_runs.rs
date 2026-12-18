@@ -7,13 +7,102 @@ use anyhow::{Context, ensure};
 use serde::{Deserialize, de::value::StrDeserializer};
 use sqlx::{Row, SqliteConnection};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SnapshotWriteIssue {
+    #[error("capacity_exceeded")]
+    Capacity,
+    #[error("database_busy")]
+    Busy,
+    #[error("storage_full")]
+    Full,
+    #[error("constraint_violation")]
+    Constraint,
+    #[error("database_unavailable")]
+    Unavailable,
+    #[error("database_write_failed")]
+    Internal,
+}
+
+impl SnapshotWriteIssue {
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::Unavailable | Self::Capacity)
+    }
+
+    fn from_sqlite_code(code: i32) -> Self {
+        const SQLITE_BUSY: i32 = 5;
+        const SQLITE_LOCKED: i32 = 6;
+        const SQLITE_IOERR: i32 = 10;
+        const SQLITE_FULL: i32 = 13;
+        const SQLITE_CANTOPEN: i32 = 14;
+        const SQLITE_CONSTRAINT: i32 = 19;
+        match code & 0xff {
+            SQLITE_BUSY | SQLITE_LOCKED => Self::Busy,
+            SQLITE_IOERR | SQLITE_CANTOPEN => Self::Unavailable,
+            SQLITE_FULL => Self::Full,
+            SQLITE_CONSTRAINT => Self::Constraint,
+            _ => Self::Internal,
+        }
+    }
+}
+
+impl From<sqlx::Error> for SnapshotWriteIssue {
+    fn from(error: sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::PoolClosed | sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) => {
+                Self::Unavailable
+            }
+            sqlx::Error::Database(source) => source
+                .code()
+                .and_then(|code| code.parse().ok())
+                .map_or(Self::Internal, Self::from_sqlite_code),
+            _ => Self::Internal,
+        }
+    }
+}
+
+#[test]
+fn snapshot_write_errors_preserve_sqlite_primary_codes() {
+    use SnapshotWriteIssue as Issue;
+    for (code, issue, retryable) in [
+        (517, Issue::Busy, true),
+        (6, Issue::Busy, true),
+        (266, Issue::Unavailable, true),
+        (13, Issue::Full, false),
+        (14, Issue::Unavailable, true),
+        (1811, Issue::Constraint, false),
+        (1, Issue::Internal, false),
+    ] {
+        assert_eq!(Issue::from_sqlite_code(code), issue);
+        assert_eq!(issue.retryable(), retryable);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_capacity_is_recoverable_after_expiry() -> Result<()> {
+    let _guard = db::isolated_test_db();
+    db::init().await?;
+    let expiry = Utc::now().timestamp() + 3600;
+    sqlx::query("WITH RECURSIVE plans(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM plans WHERE id < 1024)
+        INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot) SELECT id,'test',?,'fixture' FROM plans")
+        .bind(expiry).execute(db::pool()).await?;
+    let save = || save_preview("next", "test", &[], expiry, "fixture");
+    let issue = save().await.unwrap_err();
+    assert_eq!(issue, SnapshotWriteIssue::Capacity);
+    assert!(issue.retryable());
+    sqlx::query("UPDATE workflow_plans SET expires_at = 1 WHERE plan_id = '1'")
+        .execute(db::pool())
+        .await?;
+    save().await?;
+    Ok(())
+}
+
 pub async fn save_preview(
     plan_id: &str,
     principal: &str,
     session: &[u8],
     expires_at: i64,
     snapshot: &str,
-) -> Result<()> {
+) -> Result<(), SnapshotWriteIssue> {
     let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM workflow_plans WHERE state = 'preview' AND expires_at <= ?")
         .bind(Utc::now().timestamp())
@@ -23,7 +112,9 @@ pub async fn save_preview(
         sqlx::query_scalar("SELECT count(*) FROM workflow_plans WHERE state = 'preview'")
             .fetch_one(&mut *transaction)
             .await?;
-    ensure!(count < 1024, "too many pending previews");
+    if count >= 1024 {
+        return Err(SnapshotWriteIssue::Capacity);
+    }
     sqlx::query(
         "INSERT INTO workflow_plans(plan_id, principal, session_digest, expires_at, snapshot)
                  VALUES (?, ?, ?, ?, ?)",

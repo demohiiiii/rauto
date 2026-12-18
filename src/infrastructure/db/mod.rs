@@ -106,10 +106,12 @@ static DB_POOL: OnceLock<SqlitePool> = OnceLock::new();
 static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const _: &str = include_str!("../../../migrations/202609220001_initial.sql");
-const _: &str = include_str!("../../../migrations/202610160001_remove_template_directory.sql");
-const _: &str = include_str!("../../../migrations/202612140001_netfact_and_timers.sql");
-const _: &str = include_str!("../../../migrations/202612160001_inventory_catalog.sql");
-const _: &str = include_str!("../../../migrations/202612170001_workflow_publication.sql");
+const _: &str =
+    include_str!("../../../migrations/202609231900_add_discovery_linux_shell_flavor.sql");
+const _: &str =
+    include_str!("../../../migrations/202612180001_runtime_and_workflow_integrations.sql");
+#[cfg(test)]
+const V0_5_3_SCHEMA: i64 = 202609231900;
 #[cfg(not(test))]
 static DB_MIGRATED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -179,6 +181,7 @@ pub fn pool() -> &'static SqlitePool {
 
 #[cfg(test)]
 pub async fn close_test_db(path: &std::path::Path) {
+    keyring_store::forget_test_cache(path);
     let pool = TEST_DB_POOLS.get().and_then(|pools| {
         pools
             .lock()
@@ -347,7 +350,7 @@ mod tests {
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        MIGRATOR.run_to(202610160001, &pool).await?;
+        MIGRATOR.run_to(V0_5_3_SCHEMA, &pool).await?;
         MIGRATOR.run(&pool).await?;
         MIGRATOR.run(&pool).await?;
 
@@ -481,16 +484,7 @@ mod tests {
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        let previous = Migrator {
-            migrations: MIGRATOR
-                .iter()
-                .filter(|migration| migration.version < 202612170001)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
-            ..Migrator::DEFAULT
-        };
-        previous.run(&pool).await?;
+        MIGRATOR.run_to(V0_5_3_SCHEMA, &pool).await?;
         sqlx::query("INSERT INTO tx_workflow_templates VALUES ('demo', 'original', 1, 2)")
             .execute(&pool)
             .await?;
@@ -528,25 +522,21 @@ mod tests {
                 .connect_with(connect_options(&path))
         };
         let pool = open().await?;
-        let previous = Migrator {
-            migrations: MIGRATOR
-                .iter()
-                .filter(|migration| migration.version <= 202612160001)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
-            ..Migrator::DEFAULT
-        };
-        previous.run(&pool).await?;
+        MIGRATOR.run_to(V0_5_3_SCHEMA, &pool).await?;
         sqlx::raw_sql(
             "INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
              VALUES ('existing','ops','Admin','unreadable',1,1);
-             INSERT INTO connections(name,credential_id,revision,created_at_ms,updated_at_ms)
-             VALUES ('edge','existing',7,1,1);
+             INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms)
+             VALUES ('edge','existing',1,1);
              INSERT INTO inventory_groups VALUES ('lab',NULL,1,1);
-             INSERT INTO inventory_group_members VALUES ('lab','edge',1);
-             UPDATE inventory_catalog SET catalog_revision=105;",
+             INSERT INTO inventory_group_members VALUES ('lab','edge',1);",
         ).execute(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+        sqlx::raw_sql(
+            "UPDATE connections SET revision=7; UPDATE inventory_catalog SET catalog_revision=105;",
+        )
+        .execute(&pool)
+        .await?;
         let identity = "SELECT instance_id,catalog_epoch,connection_id,c.revision,catalog_revision
                         FROM connections c CROSS JOIN inventory_catalog";
         let before: (String, String, String, i64, i64) =
@@ -586,16 +576,7 @@ mod tests {
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        let previous = Migrator {
-            migrations: MIGRATOR
-                .iter()
-                .filter(|migration| migration.version < 202612160001)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
-            ..Migrator::DEFAULT
-        };
-        previous.run(&pool).await?;
+        MIGRATOR.run_to(V0_5_3_SCHEMA, &pool).await?;
         sqlx::raw_sql(
             "INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
              VALUES ('credential','lab','test','opaque',1,1);
@@ -639,16 +620,7 @@ mod tests {
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        let previous = Migrator {
-            migrations: MIGRATOR
-                .iter()
-                .filter(|migration| migration.version < 202610160001)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
-            ..Migrator::DEFAULT
-        };
-        previous.run(&pool).await?;
+        MIGRATOR.run_to(V0_5_3_SCHEMA, &pool).await?;
         sqlx::query(
             "INSERT INTO connections (name, host, template_dir, created_at_ms, updated_at_ms, vars_json)
              VALUES ('edge', '192.0.2.1', '/old/templates', 1, 2, '{\"site\":\"lab\"}')",

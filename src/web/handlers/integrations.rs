@@ -161,8 +161,7 @@ impl IntoResponse for PlanError {
                     ),
                     SnapshotSaveError::Database(source) => tracing::error!(
                         %trace_id, stage = "database_write", backend = "sqlite",
-                        error_kind = %InventoryReadIssue::classify(source),
-                        retryable = matches!(InventoryReadIssue::classify(source), InventoryReadIssue::Unavailable),
+                        error_kind = %source, retryable = source.retryable(),
                         "workflow snapshot save failed"
                     ),
                 }
@@ -213,6 +212,9 @@ pub async fn plan(
     };
     match workflow_plans::preview(&state.defaults, subject.0, request).await {
         Ok(mut plan) => {
+            if plan.can_submit {
+                state.workflow_queue().notify_one();
+            }
             if !plan.blockers.is_empty() {
                 let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
                 tracing::info!(%trace_id, blockers = ?plan.blockers, "workflow preview blocked");

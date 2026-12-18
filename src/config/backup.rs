@@ -98,7 +98,7 @@ pub fn create_backup(output: Option<&Path>) -> Result<PathBuf> {
         let path = entry.path();
         if matches!(
             path.file_name().and_then(|s| s.to_str()),
-            Some("backups" | "runtime.lock" | "runtime.json")
+            Some("backups" | "runtime.lock" | "runtime.json" | "master-key.lock")
         ) {
             continue;
         }
@@ -251,7 +251,7 @@ fn copy_backup_contents(source: &Path, target: &Path, root: bool) -> Result<()> 
         if root
             && matches!(
                 entry.file_name().to_str(),
-                Some("runtime.lock" | "runtime.json")
+                Some("runtime.lock" | "runtime.json" | "master-key.lock")
             )
         {
             continue;
@@ -291,7 +291,7 @@ fn clear_rauto_except_backups(target: &Path) -> Result<()> {
         let path = entry.path();
         let keep = matches!(
             path.file_name().and_then(|s| s.to_str()),
-            Some("backups" | "runtime.lock" | "runtime.json")
+            Some("backups" | "runtime.lock" | "runtime.json" | "master-key.lock")
         );
         if keep {
             continue;
@@ -317,6 +317,8 @@ mod tests {
         std::fs::create_dir_all(&archive).unwrap();
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(archive.join("runtime.lock"), "old lock").unwrap();
+        std::fs::write(archive.join("master-key.lock"), "old lock").unwrap();
+        std::fs::write(target.join("master-key.lock"), "current lock").unwrap();
         std::fs::write(archive.join("runtime.json"), "old instance").unwrap();
         std::fs::write(archive.join("data"), "restored data").unwrap();
         std::fs::write(target.join("runtime.json"), "current instance").unwrap();
@@ -331,6 +333,10 @@ mod tests {
         lock.lock().unwrap();
         super::clear_rauto_except_backups(&target).unwrap();
         super::copy_dir_recursive(&archive, &target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("master-key.lock")).unwrap(),
+            "current lock"
+        );
         assert_eq!(
             std::fs::read_to_string(target.join("runtime.json")).unwrap(),
             "current instance"

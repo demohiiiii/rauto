@@ -229,8 +229,12 @@ pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<Devi
     let username = normalize_username(&input.username)?;
     db::run_sync(async move {
         let enable_password_ref = store_enable_password(input).await?;
+        let existing = {
+            let mut connection = db::pool().acquire().await?;
+            credential_secret_refs(&mut connection, id).await?
+        };
+        let prepared_auth = prepare_auth(input, Some(&existing)).await?;
         let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-        let existing = credential_secret_refs(&mut transaction, id).await?;
         let duplicate = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM device_credentials WHERE name = ? AND id <> ?",
         )
@@ -241,13 +245,12 @@ pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<Devi
         if duplicate > 0 {
             return Err(anyhow!("device credential '{}' already exists", name));
         }
-        let prepared_auth = prepare_auth(input, Some(&existing)).await?;
         let changed = sqlx::query(
             r#"
             UPDATE device_credentials
             SET name = ?, username = ?, password_ref = ?, enable_password_ref = ?,
                 enable_enabled = ?, auth_type = ?, auth_metadata_json = ?, updated_at_ms = ?
-            WHERE id = ?
+            WHERE id = ? AND revision = ?
             "#,
         )
         .bind(&name)
@@ -259,11 +262,14 @@ pub fn update_credential(id: &str, input: &DeviceCredentialInput) -> Result<Devi
         .bind(&prepared_auth.metadata_json)
         .bind(now_ms() as i64)
         .bind(id)
+        .bind(existing.revision)
         .execute(&mut *transaction)
         .await?
         .rows_affected();
         if changed == 0 {
-            return Err(anyhow!("device credential '{}' not found", id));
+            return Err(anyhow!(
+                "device credential changed or was deleted; refresh and retry"
+            ));
         }
         finish_save(transaction, id).await
     })
@@ -328,6 +334,7 @@ async fn referencing_connections_on(
 }
 
 struct CredentialSecretRefs {
+    revision: i64,
     auth_type: DeviceAuthType,
     secret_ref: String,
     metadata: AuthMetadata,
@@ -338,13 +345,14 @@ async fn credential_secret_refs(
     id: &str,
 ) -> Result<CredentialSecretRefs> {
     let row = sqlx::query(
-        "SELECT password_ref, auth_type, auth_metadata_json FROM device_credentials WHERE id = ?",
+        "SELECT revision, password_ref, auth_type, auth_metadata_json FROM device_credentials WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(connection)
     .await?
     .ok_or_else(|| anyhow!("device credential '{}' not found", id))?;
     Ok(CredentialSecretRefs {
+        revision: row.try_get("revision")?,
         auth_type: DeviceAuthType::from_str(&row.get::<String, _>("auth_type"))?,
         secret_ref: row.get("password_ref"),
         metadata: parse_auth_metadata(&row.get::<String, _>("auth_metadata_json"))?,

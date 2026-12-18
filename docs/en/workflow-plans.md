@@ -60,7 +60,11 @@ Errors include `code`, `message` and `trace_id`. Log in on `401`, reselect an av
 
 Executable plans require an encrypted snapshot. Use `trace_id` to find `stage`, `backend`, `error_kind` and `retryable` in server logs. For `master_key` failures on macOS, check the service user's login keychain, access permissions, launch context and numeric `os_status` when available. Changing `HOME` or `RAUTO_HOME` does not create an isolated system keychain.
 
-Restore access to the original keyring or `keys/master.key`, then retry preview in the same process. Only successful initialization is cached. On first use the storage layer verifies existing credential and snapshot ciphertext before accepting a key. Missing, invalid or mismatched keys must not be replaced. A failed save returns no plan ID and queues no task. Already queued snapshots remain pending during key access failures.
+Restore access to the original keyring or `keys/master.key`, then retry preview in the same process. Only successful initialization is cached. A failed save returns no plan ID and queues no task. Queued snapshots remain pending. The worker retries transient failures after 5 seconds and missing keys or denied access after 60 seconds. A successful executable preview also wakes the queue.
+
+On first use after an upgrade, rauto checks candidate keys against existing credentials and snapshots. One damaged snapshot does not block healthy records if some history authenticates and no other key conflicts. If nothing authenticates, or different file and keyring keys authenticate different records, rauto refuses to write. Restore the original storage access rather than replacing keys or deleting ciphertext.
+
+After verification, the database stores an encrypted verification record, not the master key. Keep the original key even after removing all credentials and plans. Restore backups with the key matching that database.
 
 ## Confirmation, submission and recovery
 
