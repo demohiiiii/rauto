@@ -58,7 +58,13 @@ rauto tx-workflow unpublish report
 
 错误返回 `code`、`message`、`trace_id`。`401` 重新登录，`404` 重新选择已发布模板或目标，`409 plan_stale` 刷新版本，`422 invalid_parameters` / `invalid_targets` 修正表单。`invalid_request` 表示请求格式、字段、大小或内容类型不符合要求。`500 workflow_read_failed` 请保留追踪 ID。
 
-可执行计划需要加密保存快照。用 `trace_id` 在服务日志中查找 `stage`、`backend`、`error_kind` 和 `retryable`。如果 macOS 上失败阶段为 `master_key`，请检查服务运行用户的登录钥匙串是否已解锁、是否允许访问、服务启动方式，以及日志中的 `os_status` 数值（如有）。更改 `HOME` 或 `RAUTO_HOME` 不会隔离系统钥匙串。
+## 主密钥恢复
+
+只有可执行计划需要加密保存快照。遇到 `500 workflow_read_failed` 时，用 `trace_id` 在服务日志中查找 `stage`、`backend`、`error_kind`、`retryable` 和 `os_status`（如有）。如果 `stage` 为 `master_key`，请核对实际运行 `rauto serve` 的账号和登录会话，不能只看当前终端。修改 `HOME` 或 `RAUTO_HOME` 不能保证隔离系统钥匙串。
+
+- **首次写入加密数据**：Linux 缺少会话总线，或 macOS 探测默认用户钥匙串时返回 `-25307`，且没有现存密钥、加密凭证、快照或校验记录时，rauto 才可创建 `$RAUTO_HOME/keys/master.key`（目录 `0700`，文件 `0600`）。重启后即使钥匙串恢复可用，仍优先使用验证通过的原文件密钥。
+- **钥匙串锁定或拒绝访问**：macOS 取消授权、认证失败或交互受限（`-128`、`-25293`、`-25308`、`-25315`）不会触发文件回退。请解锁原钥匙串，并核对服务账号的访问权限。其他探测异常或探测成功后的读写故障也会中止初始化。
+- **密钥缺失或不匹配**：遇到 `missing` 或 `history_mismatch`，请从原钥匙串或可信备份恢复匹配的密钥。rauto 备份会包含已存在的 `keys/master.key`，但不会导出系统钥匙串中的主密钥。请特别保护同时含有密钥与数据库的归档，恢复数据库前先停服。
 
 恢复原钥匙串或 `keys/master.key` 的访问权限后，可在同一进程重试预览。服务只缓存成功的初始化结果。保存失败不会返回计划 ID，也不会创建任务。已排队的快照会保留：暂时性故障每 5 秒重试，缺失、拒绝访问等故障每 60 秒重试。成功生成可提交计划也会唤醒队列。
 

@@ -56,6 +56,8 @@ Netterm 可通过普通 `rauto serve`、`rauto web` 或嵌入式 HTTP 服务按�
 
 Netterm 应按 `connection_id` 确认设备，即使资产修订不变也检查换绑、用户名和凭证修订。用最终用户名去重；仅旧服务或明确空绑定可使用默认用户名。新映射默认为「待配置」，核对目标、用户名和关联设备后再应用本机密码、密钥文件或 Agent。来源消失不删除本机凭证。同步不解析或传输密码、密钥、口令、Enable 配置、令牌、密文、存储引用、文件路径或连接变量。工作流仍由服务端独立解析认证材料。
 
+当前服务不声明 `credentials.secrets.read`。Netterm 应使用元数据同步，并绑定本机 SSH Agent 或本机凭证。`POST /api/integrations/v1/credentials/export` 在 Web 会话无效时返回 `401 unauthorized`，即使已登录 Web 管理员也返回 `403 forbidden`。服务不读取请求中的凭证。客户端无需重试导出，也不要清空本机绑定。
+
 ## 错误与运维
 
 错误 JSON 包含 `code`、`message` 和单次请求的 `trace_id`。

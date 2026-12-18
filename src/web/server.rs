@@ -247,6 +247,10 @@ fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
             get(integrations::credentials),
         )
         .route(
+            "/api/integrations/v1/credentials/export",
+            post(integrations::deny_credential_export),
+        )
+        .route(
             "/api/integrations/v1/workflows",
             get(integrations::workflows),
         )

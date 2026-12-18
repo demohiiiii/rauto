@@ -58,7 +58,13 @@ Check `blockers` even on `200`. Blocked responses have null `plan_id` and `expir
 
 Errors include `code`, `message` and `trace_id`. Log in on `401`, reselect an available workflow or target on `404`, refresh revisions on `409 plan_stale`, and fix form inputs on `422 invalid_parameters` / `invalid_targets`. `invalid_request` covers malformed bodies, unknown fields, size and content type. Retain the trace ID on `500 workflow_read_failed`.
 
-Executable plans require an encrypted snapshot. Use `trace_id` to find `stage`, `backend`, `error_kind` and `retryable` in server logs. For `master_key` failures on macOS, check the service user's login keychain, access permissions, launch context and numeric `os_status` when available. Changing `HOME` or `RAUTO_HOME` does not create an isolated system keychain.
+## Master key recovery
+
+Only executable plans need encrypted snapshots. For `500 workflow_read_failed`, use `trace_id` to find `stage`, `backend`, `error_kind`, `retryable` and, when available, `os_status` in the service logs. If `stage` is `master_key`, check the account and session running `rauto serve`, not just your interactive shell. Changing `HOME` or `RAUTO_HOME` does not guarantee an isolated OS keyring.
+
+- **First encrypted write:** if Linux has no session bus or the macOS default user keychain probe returns `-25307`, rauto may create `$RAUTO_HOME/keys/master.key` (directory `0700`, file `0600`). This requires no existing key, encrypted credentials, snapshots or verification record. A verified file key remains in use across restarts, even if a keychain becomes available.
+- **Locked or denied:** macOS cancellation, authentication and interaction errors (`-128`, `-25293`, `-25308`, `-25315`) do not trigger file fallback. Unlock the original keychain and check access for the service account. Other probe errors and failures after a successful probe also stop initialization.
+- **Missing or mismatched key:** for `missing` or `history_mismatch`, restore the matching key from the original keyring or a trusted backup. A rauto backup includes `keys/master.key` when present, but never exports the OS keyring key. Protect archives containing both the key and the database. Stop the service before restoring the database.
 
 Restore access to the original keyring or `keys/master.key`, then retry preview in the same process. Only successful initialization is cached. A failed save returns no plan ID and queues no task. Queued snapshots remain pending. The worker retries transient failures after 5 seconds and missing keys or denied access after 60 seconds. A successful executable preview also wakes the queue.
 

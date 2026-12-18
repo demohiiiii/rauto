@@ -48,6 +48,7 @@ pub fn unauthorized(path: &str) -> Response {
         "/api/integrations/v1/capabilities" => "capabilities",
         "/api/integrations/v1/connections" => "connections",
         "/api/integrations/v1/credentials" => "credentials",
+        "/api/integrations/v1/credentials/export" => "credential_export",
         _ => "workflows",
     };
     let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
@@ -133,6 +134,17 @@ pub async fn credentials(
         Err(_) => Err(SyncError::InvalidQuery),
     };
     sync_response("credentials", result)
+}
+
+pub async fn deny_credential_export() -> Response {
+    let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
+    tracing::info!(%trace_id, resource = "credential_export", code = "forbidden", "integration request failed");
+    error_response(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Credential export is disabled",
+        trace_id,
+    )
 }
 
 impl IntoResponse for PlanError {

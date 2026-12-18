@@ -10,6 +10,10 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+#[cfg(all(feature = "cli", any(target_os = "linux", target_os = "macos")))]
+#[path = "support/workflow_key.rs"]
+mod workflow_key;
+
 const INTEGRATION_TOKEN: &str = "embedded-test-only";
 
 fn integration_config() -> Vec<u8> {

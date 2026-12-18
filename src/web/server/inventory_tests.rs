@@ -16,6 +16,7 @@ const CAPABILITIES: &str = "/api/integrations/v1/capabilities";
 const EXTENDED_CAPS: &str = "/api/integrations/v1/capabilities?include=credentials";
 const BINDINGS: &str = "/api/integrations/v1/connections?include=credentials";
 const CREDENTIALS: &str = "/api/integrations/v1/credentials";
+const CREDENTIAL_EXPORT: &str = "/api/integrations/v1/credentials/export";
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/inventory-v1.json")).unwrap()
@@ -51,6 +52,10 @@ impl Client {
             .unwrap()
             .to_owned();
         Self { app, cookie }
+    }
+
+    pub(super) fn session_value(&self) -> &str {
+        self.cookie.split_once('=').expect("test session cookie").1
     }
 
     pub(super) async fn call(
@@ -98,6 +103,7 @@ impl Client {
             .unwrap();
         assert_eq!(response.status(), expected, "{path}");
         if path.starts_with("/api/integrations/v1/") {
+            assert_eq!(response.headers()[header::PRAGMA], "no-cache");
             assert!(
                 response.headers()[header::CACHE_CONTROL]
                     .to_str()
@@ -453,6 +459,64 @@ async fn inventory_credential_access_is_checked_again_on_every_page() -> anyhow:
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_export_denies_requests_without_reading_credentials() -> anyhow::Result<()> {
+    use std::io::{Read, Seek};
+
+    let _guard = db::isolated_test_db();
+    let mut client = Client::login().await;
+    let mut logs = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(logs.try_clone()?)
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let request = json!({"expected_credential_catalog_revision":1,"credential_ids":["redact-id"]});
+    let cookie = std::mem::take(&mut client.cookie);
+    let anonymous = client
+        .call(
+            "POST",
+            CREDENTIAL_EXPORT,
+            request.clone(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    assert_eq!(anonymous["code"], "unauthorized");
+    client.cookie = cookie;
+    let denied = client
+        .call("POST", CREDENTIAL_EXPORT, request, StatusCode::FORBIDDEN)
+        .await;
+    assert_eq!(denied["code"], "forbidden");
+    let invalid = client
+        .call(
+            "POST",
+            CREDENTIAL_EXPORT,
+            json!({"unexpected":"redact-body"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    assert_eq!(invalid["code"], "forbidden");
+    assert!(!db::pool_initialized());
+    logs.rewind()?;
+    let mut output = String::new();
+    logs.read_to_string(&mut output)?;
+    for response in [anonymous, denied, invalid] {
+        assert_eq!(response.as_object().unwrap().len(), 3);
+        assert!(response["message"].is_string());
+        let trace = response["trace_id"].as_str().unwrap();
+        assert!(trace.starts_with("trace_"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(trace) && line.contains("credential_export"))
+        );
+        let body = response.to_string();
+        assert!(!body.contains("redact-") && !body.contains(client.session_value()));
+    }
+    assert!(!output.contains("redact-") && !output.contains(client.session_value()));
+    Ok(())
+}
+
 #[cfg(feature = "agent")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inventory_credential_routes_are_absent_from_agent() -> anyhow::Result<()> {
@@ -466,6 +530,10 @@ async fn inventory_credential_routes_are_absent_from_agent() -> anyhow::Result<(
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
+    let response = app
+        .oneshot(Request::post(CREDENTIAL_EXPORT).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     Ok(())
 }
 

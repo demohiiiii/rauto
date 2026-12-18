@@ -10,6 +10,16 @@ mod master_key;
 use master_key::{Access, master_key};
 #[cfg(test)]
 pub(crate) use master_key::{forget_test_cache, mock_entry, with_test_keyring};
+#[cfg(all(test, feature = "server"))]
+pub(crate) fn mock_locked_keyring() -> keyring_core::Error {
+    #[cfg(target_os = "macos")]
+    return apple_native_keyring_store::keychain::decode_error(
+        security_framework::base::Error::from_code(-25308),
+    );
+    #[cfg(not(target_os = "macos"))]
+    keyring_core::Error::NoStorageAccess("private-system-error".into())
+}
+
 #[cfg(test)]
 mod tests;
 

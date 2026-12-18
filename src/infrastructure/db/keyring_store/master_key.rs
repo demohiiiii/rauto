@@ -151,7 +151,7 @@ async fn evidence(
     })
 }
 
-async fn initialize(
+pub(super) async fn initialize(
     database: PathBuf,
     access: Access,
     open: impl FnOnce() -> KeyResult<Option<Arc<Entry>>> + Send + 'static,

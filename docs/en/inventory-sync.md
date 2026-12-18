@@ -56,6 +56,8 @@ The credential catalog starts at 0. Creating, saving or deleting credentials, ad
 
 Match devices by `connection_id` and check bindings, usernames and credential revisions even if the asset revision is unchanged. Deduplicate using the final username. Use a default username only with a legacy service or an explicitly unbound device. Mark new mappings unconfigured; confirm the endpoint, matching username and selected devices before applying a local password, key file or Agent. Retain local credentials when a source disappears. Sync never resolves or transmits passwords, keys, passphrases, Enable settings, tokens, ciphertext, storage references, file paths or connection variables. Workflows still resolve authentication on the server.
 
+This service does not advertise `credentials.secrets.read`. Use metadata sync and bind a local SSH Agent or local credential in Netterm. `POST /api/integrations/v1/credentials/export` returns `401 unauthorized` without a valid Web session and `403 forbidden` even for the Web administrator. The service does not read the requested credentials. Do not retry export or clear local bindings.
+
 ## Errors and maintenance
 
 Errors include `code`, `message` and a per-request `trace_id`.

@@ -52,8 +52,8 @@ async fn confirm(client: &Client, request: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow::Result<()> {
     use crate::application::{state::AppState, workflow_runs};
-    use db::keyring_store::{mock_entry, with_test_keyring};
-    use keyring_core::{Error, mock::Cred};
+    use db::keyring_store::{mock_entry, mock_locked_keyring, with_test_keyring};
+    use keyring_core::mock::Cred;
     use std::io::{Read, Seek};
 
     let _guard = db::isolated_test_db();
@@ -70,7 +70,7 @@ async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow:
             .as_any()
             .downcast_ref::<Cred>()
             .unwrap()
-            .set_error(Error::NoStorageAccess("private-system-error".into()));
+            .set_error(mock_locked_keyring());
     };
     let mut logs = tempfile::tempfile()?;
     let subscriber = tracing_subscriber::fmt()
@@ -96,6 +96,12 @@ async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow:
                 .contains("restore access")
         );
         assert!(error.get("plan_id").is_none());
+        assert!(
+            !db::db_path()
+                .with_file_name("keys")
+                .join("master.key")
+                .exists()
+        );
         assert_eq!(history().await?, before);
         let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task_runs")
             .fetch_one(db::pool())
@@ -113,12 +119,17 @@ async fn workflow_plan_recovers_key_access_without_losing_snapshots() -> anyhow:
         ] {
             assert!(output.contains(field), "missing {field}");
         }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(output.contains("os_status=-25308"));
+            assert!(!error.to_string().contains("-25308"));
+        }
         for marker in [
             "private-",
             "internal-",
             "enc:v1:",
             key.as_str(),
-            client.cookie.as_str(),
+            client.session_value(),
         ] {
             assert!(!output.contains(marker) && !error.to_string().contains(marker));
         }
@@ -636,6 +647,9 @@ async fn workflow_invalid_publication_is_atomic_and_private_variables_stay_unres
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workflow_plan_is_authenticated_read_only_and_redacted() -> anyhow::Result<()> {
+    use db::keyring_store::{mock_entry, with_test_keyring};
+    use keyring_core::{Error, mock::Cred};
+
     let _guard = db::isolated_test_db();
     let (mut client, mut request) = setup().await?;
     let path = format!("{LIST}/{}", request["workflow_id"].as_str().unwrap());
@@ -653,9 +667,21 @@ async fn workflow_plan_is_authenticated_read_only_and_redacted() -> anyhow::Resu
     assert!(list[0].get("parameters").is_none());
     assert_eq!(detail["parameters"]["count"]["maximum"], 5);
     assert_eq!(detail["max_targets"], 1);
-    let plan = client
-        .call("POST", PLAN, request.clone(), StatusCode::OK)
-        .await;
+    let entry = mock_entry();
+    entry
+        .as_any()
+        .downcast_ref::<Cred>()
+        .unwrap()
+        .set_error(Error::NoStorageAccess("locked".into()));
+    let plan = with_test_keyring(
+        std::sync::Arc::clone(&entry),
+        client.call("POST", PLAN, request.clone(), StatusCode::OK),
+    )
+    .await;
+    assert!(matches!(
+        entry.get_password(),
+        Err(Error::NoStorageAccess(_))
+    ));
     assert_eq!(plan["blockers"], json!([]), "{plan}");
     assert!(plan.get("trace_id").is_none());
     assert_eq!(
