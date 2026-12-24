@@ -38,20 +38,22 @@ pub(crate) fn builtin_interactive_template_by_name(name: &str) -> Option<Interac
 use super::context::current_connection_param_context;
 use super::*;
 
-fn load_interactive_template_form(name: &str) -> Result<InteractiveTemplate, ApiError> {
+async fn load_interactive_template_form(name: &str) -> Result<InteractiveTemplate, ApiError> {
     if let Some(builtin_name) = parse_builtin_interactive_template_token(name) {
         return builtin_interactive_template_by_name(&builtin_name).ok_or_else(|| {
             ApiError::bad_request("builtin interactive command template not found")
         });
     }
     let safe_name = storage::safe_interactive_template_name(name)?;
-    let stored = content_store::load_interactive_template(&safe_name)
-        .map_err(ApiError::from)?
+    let stored = content_store::Content::Interactive
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
         .ok_or_else(|| ApiError::bad_request("interactive command template not found"))?;
     parse_interactive_template(&stored.content, Some(&safe_name)).map_err(ApiError::from)
 }
 
-pub(crate) fn load_interactive_template_from_input(
+pub(crate) async fn load_interactive_template_from_input(
     template_name: Option<&str>,
     builtin_template_name: Option<&str>,
     content: Option<&str>,
@@ -72,7 +74,7 @@ pub(crate) fn load_interactive_template_from_input(
         (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => Err(ApiError::bad_request(
             "use either template_name/builtin_template_name or content for interactive command execution",
         )),
-        (Some(name), None, None) => load_interactive_template_form(name),
+        (Some(name), None, None) => load_interactive_template_form(name).await,
         (None, Some(name), None) => builtin_interactive_template_by_name(name)
             .ok_or_else(|| ApiError::bad_request("builtin interactive command template not found")),
         (None, None, Some(content)) => {
@@ -89,11 +91,12 @@ pub(crate) fn load_interactive_template_from_input(
     }
 }
 
-pub(crate) fn resolve_interactive_connection_vars(
+pub(crate) async fn resolve_interactive_connection_vars(
     template: &InteractiveTemplate,
     vars: Value,
     conn: &ResolvedConnection,
-) -> Result<Value, ApiError> {
+) -> Result<ResolvedRuntimeVars, ApiError> {
     resolve_interactive_runtime_vars(template, vars, Some(current_connection_param_context(conn)))
+        .await
         .map_err(ApiError::from)
 }

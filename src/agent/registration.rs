@@ -1,27 +1,19 @@
 use crate::agent::config::AgentConfig;
 use crate::agent::grpc_client::NetfactGrpcClient;
-use crate::agent::{
-    collect_reported_device_statuses, collect_reported_inventory_devices, count_connections,
-    count_templates, device_inventory_signature, list_agent_capabilities,
-};
+use crate::agent::{agent_counts, list_agent_capabilities};
 use crate::application::state::AppState;
 use crate::interfaces::api::models::{TaskCallback, TaskEvent};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use netfact_protocol::agent::v1::{
     HeartbeatRequest as GrpcHeartbeatRequest, OfflineRequest as GrpcOfflineRequest,
-    RegisterAgentRequest as GrpcRegisterAgentRequest,
-    ReportDevicesRequest as GrpcReportDevicesRequest, ReportErrorRequest as GrpcReportErrorRequest,
-    ReportedDeviceStatus as GrpcReportedDeviceStatus,
-    ReportedInventoryDevice as GrpcReportedInventoryDevice,
+    RegisterAgentRequest as GrpcRegisterAgentRequest, ReportErrorRequest as GrpcReportErrorRequest,
     TaskCallbackRequest as GrpcTaskCallbackRequest, TaskEventRequest as GrpcTaskEventRequest,
-    UpdateDeviceStatusRequest as GrpcUpdateDeviceStatusRequest,
 };
 use serde_json::{Value, json};
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::{Duration, MissedTickBehavior, interval, sleep, timeout};
 use tracing::{error, info, warn};
 
@@ -29,23 +21,19 @@ mod control;
 mod device_sync;
 mod lifecycle;
 mod task_reporting;
+pub(crate) use task_reporting::TaskReporter;
 
 #[derive(Debug, Default)]
 struct RegistrarRuntime {
     registered_at: Option<String>,
     last_heartbeat_at: Option<String>,
-    last_inventory_signature: Option<String>,
-    bind: Option<String>,
-    port: Option<u16>,
 }
 
-#[derive(Clone)]
 pub struct AgentRegistrar {
     config: AgentConfig,
     grpc: NetfactGrpcClient,
-    runtime: Arc<Mutex<RegistrarRuntime>>,
-    syncing_inventory: Arc<AtomicBool>,
-    updating_status: Arc<AtomicBool>,
+    runtime: Mutex<RegistrarRuntime>,
+    inventory_updates: watch::Sender<u64>,
 }
 
 #[derive(Debug, Clone)]

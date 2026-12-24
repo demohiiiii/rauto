@@ -101,13 +101,17 @@ pub fn upsert(profile: &str, kind: &str, command: &str, mode: Option<&str>) -> R
     if command.is_empty() {
         return Err(anyhow!("config fetch command is required"));
     }
-    command_blacklist::ensure_command_allowed(&command, "config fetch command override")?;
     let mode = mode
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
         .map(|mode| profile::resolve_profile_mode(&profile, Some(mode)))
         .transpose()?;
     db::run_sync(async move {
+        command_blacklist::ensure_commands_allowed(
+            [command.as_str()],
+            "config fetch command override",
+        )
+        .await?;
         let now = now_ms();
         sqlx::query(
             r#"

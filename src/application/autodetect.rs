@@ -24,7 +24,7 @@ pub(crate) async fn resolve_connection_profile(
     if force_autodetect {
         info!("Bypassing autodetect cache and reprobe requested for {host}:{port}");
     } else {
-        match autodetect_cache::load_cached_profile(&host, port) {
+        match autodetect_cache::load_cached_profile(&host, port).await {
             Ok(Some(profile)) => {
                 info!("Reusing cached autodetected device profile '{profile}' for {host}:{port}");
                 device_profile = profile;
@@ -50,7 +50,7 @@ pub(crate) async fn resolve_connection_profile(
             enable_password,
             context,
             DetectConnectPolicy::default(),
-            template_loader::autodetect_template_definitions()?,
+            template_loader::autodetect_template_definitions().await?,
         )
         .await?;
     let best = connected
@@ -62,7 +62,8 @@ pub(crate) async fn resolve_connection_profile(
         "Device profile autodetected as '{}' (confidence={:?}, score={})",
         best.template_name, best.confidence, best.score
     );
-    if let Err(err) = autodetect_cache::save_cached_profile(&host, port, &best.template_name) {
+    if let Err(err) = autodetect_cache::save_cached_profile(&host, port, &best.template_name).await
+    {
         warn!(
             "failed to save autodetect cache for {host}:{port} -> {}: {err}",
             best.template_name
@@ -93,7 +94,7 @@ mod tests {
     use rneter::testkit::{DevicePersona, FakeSshDevice};
     use std::time::Duration;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn orchestration_autodetect_waits_for_device_lease_and_reuses_cache() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "rauto-autodetect-{}",
@@ -102,15 +103,16 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         let path = root.join("test.db");
         let _db_guard = db::override_test_db_path(path.clone());
-        db::init_sync()?;
+        db::init().await?;
         let persona = DevicePersona::builtin("huawei")?;
         let username = persona.username.clone();
         let password = persona.password.clone();
         let device = FakeSshDevice::spawn(persona).await?;
         let conn = EffectiveConnection {
             engine: crate::Engine::default(),
+            saved: None,
             connection_name: None,
-            #[cfg(feature = "cli")]
+            keep_alive: None,
             credential_id: None,
             host: "127.0.0.1".into(),
             username,
@@ -125,7 +127,6 @@ mod tests {
             device_profile: "autodetect".into(),
             vars: serde_json::json!({}),
             force_autodetect: true,
-            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         };
         let lease = conn.engine.acquire(&conn.host, conn.port).await;

@@ -7,7 +7,6 @@ use crate::agent::task_grpc_server::build_agent_task_grpc_router;
 use crate::application::options::ConnectionDefaults;
 use crate::domain::netfact::Sink;
 use crate::infrastructure::runtime::RuntimeLock;
-use crate::scheduler::spawn_scheduler;
 #[cfg(feature = "agent")]
 use crate::web::agent_handlers::{agent_info, agent_status, probe_devices};
 #[cfg(feature = "web")]
@@ -41,12 +40,12 @@ use crate::web::handlers::{
     import_connections, import_credentials, import_device_discovery_results,
     inspect_command_template, inspect_interactive_template, list_backups, list_bindings,
     list_blacklist_patterns, list_builtin_interactive_templates, list_config_commands,
-    list_config_volatile_patterns, list_connections, list_credentials, list_custom_show_objects,
-    list_deliveries, list_device_config_history, list_device_config_history_devices,
-    list_device_discovery_runs, list_interactive_templates, list_inventory_groups,
-    list_inventory_labels, list_orchestration_templates, list_profiles, list_schedule_runs,
-    list_schedules, list_session_history, list_session_history_devices, list_show_objects,
-    list_sinks, list_task_runs, list_templates, list_textfsm_mappings, list_textfsm_templates,
+    list_config_volatile_patterns, list_connections, list_custom_show_objects, list_deliveries,
+    list_device_config_history, list_device_config_history_devices, list_device_discovery_runs,
+    list_interactive_templates, list_inventory_groups, list_inventory_labels,
+    list_orchestration_templates, list_profiles, list_schedule_runs, list_schedules,
+    list_session_history, list_session_history_devices, list_show_objects, list_sinks,
+    list_task_runs, list_templates, list_textfsm_mappings, list_textfsm_templates,
     list_tx_block_templates, list_tx_workflow_templates, preview_schedule,
     preview_tx_workflow_template, profiles_overview, remove_config_volatile_pattern,
     render_template, replay_session, restore_backup, retry_delivery, run_schedule_now, status,
@@ -80,11 +79,13 @@ use axum::{
 };
 use std::future::Future;
 #[cfg(any(feature = "agent", test))]
-use std::net::IpAddr;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
+#[cfg(feature = "agent")]
 use tracing::info;
+
+mod lifecycle;
 
 pub(crate) async fn run_web_server(
     listener: TcpListener,
@@ -95,38 +96,20 @@ pub(crate) async fn run_web_server(
     runtime_lock: &RuntimeLock,
     shutdown: impl Future + Send + 'static,
 ) -> Result<()> {
-    let addr = listener.local_addr()?;
     let state = AppState::new(defaults);
     crate::application::workflow_runs::recover().await?;
-    let delivery =
-        crate::application::netfact::start_with_sink(state.clone(), netfact_sink).await?;
-    let control =
-        match crate::interfaces::runtime::RuntimeServer::start(state.clone(), runtime_lock).await {
-            Ok(control) => control,
-            Err(error) => {
-                state.begin_shutdown();
-                let _ = delivery.await;
-                return Err(error);
-            }
-        };
-    let app = build_web_app(state.clone(), &password, integration_grpc);
-    let scheduler = spawn_scheduler(state.clone());
-    let worker = tokio::spawn(crate::application::workflow_runs::run(state.clone()));
-    let result = serve_app(listener, addr, app, state.clone(), shutdown).await;
-    state.begin_shutdown();
-    if worker.await.is_err() {
-        tracing::error!("workflow worker failed to join");
-    }
-    if let Err(error) = scheduler.await {
-        tracing::warn!("cron scheduler failed to join: {error}");
-    }
-    let _ = delivery.await;
-    control.finish().await;
-    state.finish_discovery_runs().await;
-    let closed = state.defaults.engine.close_all().await;
-    result?;
-    closed?;
-    Ok(())
+    let app = build_web_app(Arc::clone(&state), &password, integration_grpc);
+    let worker = crate::application::workflow_runs::run(Arc::clone(&state));
+    lifecycle::serve(
+        listener,
+        app,
+        state,
+        runtime_lock,
+        netfact_sink,
+        worker,
+        shutdown,
+    )
+    .await
 }
 
 #[cfg(feature = "agent")]
@@ -152,70 +135,28 @@ pub(crate) async fn run_agent_server(
         ));
     }
     let (addr, listener) = bind_listener(&bind, port).await?;
+    let interrupted = crate::infrastructure::db::task_store::recover_agent_tasks().await?;
+    if interrupted > 0 {
+        tracing::warn!(
+            interrupted,
+            "marked interrupted Agent tasks as failed without replay"
+        );
+    }
     let registrar = Arc::new(AgentRegistrar::new(agent_config.clone()));
-    let state = AppState::managed(defaults, registrar.clone(), api_token);
-    let delivery = crate::application::netfact::start_with_sink(
-        state.clone(),
-        Some(agent_config.netfact.clone()),
-    )
-    .await?;
-    let control =
-        match crate::interfaces::runtime::RuntimeServer::start(state.clone(), runtime_lock).await {
-            Ok(control) => control,
-            Err(error) => {
-                state.begin_shutdown();
-                let _ = delivery.await;
-                return Err(error);
-            }
-        };
-    let app = build_managed_app(state.clone());
-
-    let registration_state = state.clone();
-    let registration_bind = bind;
-    let registration_port = addr.port();
-    let registration = tokio::spawn(async move {
-        let mut shutdown = registration_state.subscribe_shutdown();
-        if *shutdown.borrow() {
-            return;
-        }
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            result = registrar.register(&registration_bind, registration_port) => {
-                if let Err(error) = result { tracing::error!("Agent registration stopped: {error}"); return; }
-            }
-        }
-        let mut workers = tokio::task::JoinSet::new();
-        let control = registrar.clone();
-        let control_state = registration_state.clone();
-        workers.spawn(async move {
-            control.start_control_loop(control_state).await;
-        });
-        let heartbeat = registrar.clone();
-        workers.spawn(async move {
-            heartbeat.start_heartbeat_loop(registration_state).await;
-        });
-        workers.spawn(async move {
-            registrar.start_probe_report_loop().await;
-        });
-        let _ = shutdown.changed().await;
-        workers.abort_all();
-        while workers.join_next().await.is_some() {}
-    });
-
+    let state = AppState::managed(defaults, Arc::clone(&registrar), api_token);
+    let app = build_managed_app(Arc::clone(&state));
+    let worker = registrar.run(Arc::clone(&state), bind, addr.port());
     info!("Agent mode enabled as '{}'", agent_config.agent.name);
-
-    let scheduler = spawn_scheduler(state.clone());
-    let result = serve_app(listener, addr, app, state.clone(), shutdown).await;
-    state.begin_shutdown();
-    let _ = scheduler.await;
-    let _ = registration.await;
-    let _ = delivery.await;
-    control.finish().await;
-    state.finish_discovery_runs().await;
-    let closed = state.defaults.engine.close_all().await;
-    result?;
-    closed?;
-    Ok(())
+    lifecycle::serve(
+        listener,
+        app,
+        state,
+        runtime_lock,
+        Some(agent_config.netfact),
+        worker,
+        shutdown,
+    )
+    .await
 }
 
 fn build_web_app(
@@ -233,7 +174,12 @@ fn build_web_app(
 fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
     use crate::web::handlers::integrations;
     let protected_routes = local_api_routes()
+        .route(
+            "/api/credentials",
+            get(crate::web::handlers::credential_catalog),
+        )
         .merge(schedule_api_routes())
+        .route_layer(middleware::from_fn(crate::web::auth::require_web_manager))
         .route(
             "/api/integrations/v1/capabilities",
             get(integrations::capabilities),
@@ -250,6 +196,22 @@ fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
             "/api/integrations/v1/credentials/export",
             post(integrations::deny_credential_export),
         )
+        .merge(workflow_routes())
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            web_auth_middleware,
+        ));
+    Router::new()
+        .merge(public_web_routes().layer(axum::Extension(auth)))
+        .merge(protected_routes)
+        .fallback(any(not_found))
+        .layer(middleware::from_fn(disable_cache))
+        .with_state(state)
+}
+
+fn workflow_routes() -> Router<Arc<AppState>> {
+    use crate::web::handlers::integrations;
+    Router::new()
         .route(
             "/api/integrations/v1/workflows",
             get(integrations::workflows),
@@ -278,21 +240,16 @@ fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
             "/api/integrations/v1/tasks/{task_id}/cancel",
             post(integrations::cancel),
         )
-        .layer(middleware::from_fn_with_state(
-            auth.clone(),
-            web_auth_middleware,
-        ));
-    Router::new()
-        .merge(public_web_routes().layer(axum::Extension(auth)))
-        .merge(protected_routes)
-        .fallback(any(not_found))
-        .layer(middleware::from_fn(disable_cache))
-        .with_state(state)
+        .route_layer(middleware::from_fn(integrations::require_workflow_access))
 }
 
 #[cfg(test)]
 fn build_local_app(state: Arc<AppState>) -> Router {
     local_api_routes()
+        .route(
+            "/api/credentials",
+            get(crate::web::handlers::list_credentials),
+        )
         .merge(schedule_api_routes())
         .with_state(state)
 }
@@ -342,6 +299,10 @@ fn build_managed_app(state: Arc<AppState>) -> Router {
         .route("/api/tx/workflow/async", post(execute_tx_workflow_async))
         .route("/api/orchestrate/async", post(execute_orchestration_async))
         .merge(local_api_routes())
+        .route(
+            "/api/credentials",
+            get(crate::web::handlers::list_credentials),
+        )
         .merge(schedule_api_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -469,10 +430,7 @@ fn local_api_routes() -> Router<Arc<AppState>> {
                 .post(upsert_binding)
                 .delete(delete_binding),
         )
-        .route(
-            "/api/credentials",
-            get(list_credentials).post(create_credential),
-        )
+        .route("/api/credentials", post(create_credential))
         .route(
             "/api/credentials/{id}",
             get(get_credential)
@@ -696,30 +654,6 @@ async fn bind_listener(bind: &str, port: u16) -> Result<(SocketAddr, TcpListener
     let listener = TcpListener::bind((bind, port)).await?;
     let addr = listener.local_addr()?;
     Ok((addr, listener))
-}
-
-async fn serve_app(
-    listener: TcpListener,
-    addr: SocketAddr,
-    app: Router,
-    shutdown_state: Arc<AppState>,
-    stop: impl Future + Send + 'static,
-) -> Result<()> {
-    info!("HTTP service started at http://{}", addr);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let mut shutdown = shutdown_state.subscribe_shutdown();
-            if !*shutdown.borrow() {
-                tokio::select! { _ = stop => {}, _ = shutdown.changed() => {} }
-            }
-            shutdown_state.begin_shutdown();
-            #[cfg(feature = "agent")]
-            if let Some(registrar) = shutdown_state.registrar() {
-                registrar.shutdown_notify().await;
-            }
-        })
-        .await?;
-    Ok(())
 }
 
 #[cfg(feature = "web")]

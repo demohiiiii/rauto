@@ -29,7 +29,7 @@ impl Error for ScheduleDefinitionValidationError {
 
 type ValidationResult<T> = std::result::Result<T, ScheduleDefinitionValidationError>;
 
-pub(crate) fn validate_schedule_definition(
+pub(crate) async fn validate_schedule_definition(
     definition: &ScheduleDefinition,
 ) -> ValidationResult<()> {
     definition
@@ -42,9 +42,10 @@ pub(crate) fn validate_schedule_definition(
             )));
         }
         ScheduledAction::Orchestrate { template_name, .. } => {
-            if content_store::load_orchestration_template(template_name)
+            if !content_store::Content::Orchestration
+                .exists(template_name)
+                .await
                 .map_err(ScheduleDefinitionValidationError::Infrastructure)?
-                .is_none()
             {
                 return Err(ScheduleDefinitionValidationError::Invalid(anyhow!(
                     "orchestration template '{}' was not found",
@@ -60,7 +61,7 @@ pub(crate) fn validate_schedule_definition(
             kind,
         } => {
             let connection_names =
-                resolve_target_names(connection_name.as_deref(), targets, groups, labels)?;
+                resolve_target_names(connection_name.as_deref(), targets, groups, labels).await?;
             if connection_names.is_empty() {
                 return Err(ScheduleDefinitionValidationError::Invalid(anyhow!(
                     "configuration fetch resolved no saved connections"
@@ -84,9 +85,10 @@ pub(crate) fn validate_schedule_definition(
             ..
         } => {
             load_connection(connection_name)?;
-            if content_store::load_tx_workflow_template(template_name)
+            if !content_store::Content::TxWorkflow
+                .exists(template_name)
+                .await
                 .map_err(ScheduleDefinitionValidationError::Infrastructure)?
-                .is_none()
             {
                 return Err(ScheduleDefinitionValidationError::Invalid(anyhow!(
                     "tx workflow template '{}' was not found",
@@ -98,7 +100,7 @@ pub(crate) fn validate_schedule_definition(
     Ok(())
 }
 
-fn resolve_target_names(
+async fn resolve_target_names(
     legacy_connection_name: Option<&str>,
     targets: &[String],
     groups: &[String],
@@ -120,10 +122,12 @@ fn resolve_target_names(
     }
     names.extend(
         connection_store::list_connections_by_groups_any(groups)
+            .await
             .map_err(ScheduleDefinitionValidationError::Infrastructure)?,
     );
     names.extend(
         connection_store::list_connections_by_labels_any(labels)
+            .await
             .map_err(ScheduleDefinitionValidationError::Infrastructure)?,
     );
     Ok(names.into_iter().collect())

@@ -199,6 +199,21 @@ impl IntoResponse for PlanError {
     }
 }
 
+pub(crate) async fn require_workflow_access(
+    Extension(access): Extension<InventoryAccess>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if access != InventoryAccess::WebManager {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Workflow access required",
+        );
+    }
+    next.run(request).await
+}
+
 pub async fn workflows() -> Result<Json<Vec<WorkflowSummary>>, PlanError> {
     workflow_plans::list().await.map(Json)
 }

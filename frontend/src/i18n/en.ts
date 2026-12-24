@@ -2392,6 +2392,8 @@ export const i18nEn = {
   credentialSaveAction: "Save credential",
   credentialSavingAction: "Saving...",
   credentialSaved: "Credential saved",
+  credentialChanged:
+    "This credential was changed or deleted. Reload it before trying again.",
   credentialDeleted: "Credential deleted",
   credentialImportAction: "Import credentials",
   credentialImportTitle: "Import device credentials",

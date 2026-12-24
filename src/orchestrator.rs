@@ -4,11 +4,11 @@ use crate::config::ssh_security::SshSecurityProfile;
 use crate::domain::orchestration::{
     action_kind_name, build_job_result, build_stage_result, job_name,
 };
+use crate::domain::template::redaction::Redactor;
 use crate::interfaces::api::models::RecordLevel;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
 use std::sync::Arc;
 
 mod execution;
@@ -20,7 +20,7 @@ mod targets;
 mod template_resolver;
 mod validation;
 pub(crate) use self::preview::preview_plan_commands;
-pub(crate) use self::validation::validate_plan;
+pub(crate) use self::validation::{ResolvedPlan, resolve_plan};
 pub use crate::domain::orchestration::{
     CompensationExecutionResult, JobExecutionResult, OrchestrationAction,
     OrchestrationExecutionResult, OrchestrationJob, OrchestrationPlan, OrchestrationRuntimeEvent,
@@ -55,16 +55,18 @@ struct ActionExecutionOutcome {
     recording_jsonl: Option<String>,
 }
 
-pub type OrchestrationEventHook = Arc<dyn Fn(OrchestrationRuntimeEvent) + Send + Sync>;
+pub type OrchestrationEventHook = Arc<
+    dyn Fn(OrchestrationRuntimeEvent) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync,
+>;
 
 pub async fn execute_loaded_plan_with_events(
-    plan: &OrchestrationPlan,
-    plan_root: &Path,
+    plan: &ResolvedPlan,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<OrchestrationExecutionResult> {
-    execution::execute_plan(plan, plan_root, opts, record_level, event_hook).await
+    execution::execute_plan(&plan.0, redactor, opts, record_level, event_hook).await
 }
 
 fn build_skipped_stage(

@@ -1,9 +1,5 @@
-#[cfg(feature = "agent")]
-pub(crate) use crate::agent::registration::AsyncErrorReportInput;
 pub(crate) use crate::application::error::ApiError;
 pub(crate) use crate::application::state::current_agent_name;
-#[cfg(feature = "server")]
-pub(crate) use crate::application::state::merge_connection_options;
 pub(crate) use crate::application::state::{
     AppState, ResolvedConnection, apply_session_retry_options, resolve_autodetect_connection,
 };
@@ -13,7 +9,8 @@ pub(crate) use crate::config::interactive_template::{
     resolve_interactive_runtime_default_mode,
 };
 pub(crate) use crate::config::interactive_vars::{
-    ConnectionParamContext, resolve_interactive_runtime_vars, resolve_runtime_var_aliases,
+    ConnectionParamContext, ResolvedRuntimeVars, resolve_interactive_runtime_vars,
+    resolve_runtime_var_aliases,
 };
 pub(crate) use crate::config::template_connection_refs::{
     enrich_context_with_connection_refs_from_template,
@@ -24,6 +21,7 @@ pub(crate) use crate::config::{command_blacklist, custom_textfsm_store, show_cat
 pub(crate) use crate::config::{connection_store, content_store, task_store};
 pub(crate) use crate::config::{history_store, history_store::HistoryBinding};
 pub(crate) use crate::device::DeviceClient;
+pub(crate) use crate::domain::template::redaction::Redactor;
 pub(crate) use crate::interfaces::api::models::{
     ApiResponse, CommandResult, ConfigBatchFetchRequest, ConfigBatchFetchResponse,
     ConfigFetchRequest, ConfigFetchResponse, ConfigFetchTargetResponse, ConnectionRequest,
@@ -43,10 +41,10 @@ pub(crate) use crate::interfaces::api::models::{ShowObjectEntry, ShowObjectsResp
 pub(crate) use crate::manager_connection_request;
 pub(crate) use crate::orchestrator;
 pub(crate) use crate::task::{
-    TaskCallback, TaskEventLevel, TaskEventType, TaskOperation, TaskResultEnvelope,
-    TaskResultOutcome, TaskStatus, build_error_result_summary, build_result_summary,
-    extract_result_summary, result_counts, result_counts_with_skipped, task_result_with_counts,
-    task_result_with_details, task_result_with_recording,
+    TaskCallback, TaskEventLevel, TaskEventType, TaskOperation, TaskResultOutcome, TaskStatus,
+    build_error_result_summary, build_result_summary, extract_result_summary, result_counts,
+    result_counts_with_skipped, task_result_with_counts, task_result_with_details,
+    task_result_with_recording,
 };
 pub(crate) use crate::template::renderer::Renderer;
 pub(crate) use chrono::Utc;
@@ -121,78 +119,137 @@ struct RecordedHistory<'a> {
     kind: &'a str,
     name: &'a str,
     mode: Option<&'a str>,
+    redactor: &'a Redactor,
+}
+
+fn redact_command_result(result: &mut CommandResult, redactor: &Redactor) {
+    redactor.redact(&mut result.command);
+    for text in [
+        &mut result.output,
+        &mut result.all,
+        &mut result.error,
+        &mut result.parse_error,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        redactor.redact(text);
+    }
+    if let Some(value) = &mut result.parsed_output {
+        redactor.redact_data(value);
+    }
 }
 
 /// Creates the task report context and running-task guard, then emits the
 /// "started" event. Shared prologue for the synchronous execute handlers.
-fn begin_reported_task(
+async fn begin_reported_task(
     state: &Arc<AppState>,
     operation: TaskOperation,
     task_id: Option<String>,
     started: TaskEventInput,
-) -> (Option<TaskReportContext>, Option<RunningTaskGuard>) {
-    begin_reported_task_with_tracking(state, operation, task_id, started, state.is_managed())
+) -> Result<(Option<TaskReportContext>, Option<RunningTaskGuard>), ApiError> {
+    begin_reported_task_with_tracking(state, operation, task_id, started, false).await
 }
 
-fn begin_reported_task_with_tracking(
+async fn begin_reported_task_with_tracking(
     state: &Arc<AppState>,
     operation: TaskOperation,
     task_id: Option<String>,
     started: TaskEventInput,
-    tracking_enabled: bool,
-) -> (Option<TaskReportContext>, Option<RunningTaskGuard>) {
-    let task_ctx = TaskReportContext::from_request(operation, task_id, tracking_enabled);
+    scheduled: bool,
+) -> Result<(Option<TaskReportContext>, Option<RunningTaskGuard>), ApiError> {
+    #[cfg(not(feature = "agent"))]
+    let task_ctx =
+        TaskReportContext::from_request(operation, task_id, scheduled || state.is_managed());
+    #[cfg(feature = "agent")]
+    let task_ctx = if let Some(accepted) = &state.accepted_task {
+        Some(accepted.clone())
+    } else if let Some(mut context) =
+        TaskReportContext::from_request(operation, task_id, scheduled || state.is_managed())
+    {
+        if !scheduled {
+            let guard = start_inline_task(state, &mut context).await?;
+            let task_ctx = Some(context);
+            emit_task_event(state, &task_ctx, started).await;
+            return Ok((task_ctx, guard));
+        }
+        if state.is_managed() {
+            context.reporter = state.agent_tasks().start_reporting(state, operation).ok();
+        }
+        Some(context)
+    } else {
+        None
+    };
     let task_guard = state.acquire_task_guard(task_ctx.is_some());
-    emit_task_event(state, &task_ctx, started);
-    (task_ctx, task_guard)
+    emit_task_event(state, &task_ctx, started).await;
+    Ok((task_ctx, task_guard))
 }
 
 /// Emits the terminal task events, reports the task callback, and converts
 /// the execution result into the HTTP response. Shared epilogue for the
 /// synchronous execute handlers.
 ///
-/// `on_ok` emits the handler-specific success events; `response_failure`
+/// `on_ok` builds the handler-specific success events; `response_failure`
 /// returns a failure message when a structurally-Ok response should still be
 /// reported as a failed task callback (e.g. an uncommitted tx block).
-fn finish_reported_task<T: Serialize>(
+async fn finish_reported_task<T: Serialize>(
     state: Arc<AppState>,
     task_ctx: Option<TaskReportContext>,
     task_guard: Option<RunningTaskGuard>,
     result: Result<T, ApiError>,
     failure: TaskFailureEvent,
-    on_ok: impl FnOnce(&Arc<AppState>, &Option<TaskReportContext>, &T),
+    on_ok: impl FnOnce(&T) -> Vec<TaskEventInput>,
     response_failure: impl FnOnce(&T) -> Option<&'static str>,
 ) -> Result<ApiResponse<T>, ApiError> {
-    drop(task_guard);
-    match &result {
-        Ok(response) => on_ok(&state, &task_ctx, response),
-        Err(err) => emit_task_event(
-            &state,
-            &task_ctx,
+    let events = match (&task_ctx, &result) {
+        (None, _) => Vec::new(),
+        (Some(_), Ok(response)) => on_ok(response),
+        (Some(_), Err(err)) => vec![
             TaskEventInput::new(
                 "failed",
                 format!("{}: {}", failure.message_prefix, err.message),
             )
             .with_stage(failure.stage)
             .with_level("error"),
-        ),
-    }
+        ],
+    };
     let response_failure_message = result.as_ref().ok().and_then(response_failure);
     let envelope_result = result.and_then(|response| {
         let summary = extract_result_summary(&response)
             .ok_or_else(|| ApiError::internal("execution response is missing result_summary"))?;
         Ok(ApiResponse::completed(response, summary))
     });
-    if let (Some(task_ctx_ref), Ok(response), Some(message)) = (
-        task_ctx.as_ref(),
-        &envelope_result,
-        response_failure_message,
-    ) {
-        let callback = build_failed_task_callback(&state, task_ctx_ref, message, Some(response));
-        spawn_prepared_task_callback(state, task_ctx, callback);
+    let Some(context) = task_ctx.as_ref() else {
+        return envelope_result;
+    };
+    let callback = build_task_callback(&state, context, &envelope_result, response_failure_message);
+    #[cfg(feature = "agent")]
+    let inline = task_guard
+        .as_ref()
+        .is_some_and(|guard| guard.interrupted.is_some());
+    let owner = state.clone();
+    let finish = async move {
+        let _guard = task_guard;
+        for event in events {
+            emit_task_event(&owner, &task_ctx, event).await;
+        }
+        if let Some(context) = task_ctx {
+            finish_task_callback(&context, callback).await?;
+        }
+        Ok::<(), ApiError>(())
+    };
+    #[cfg(feature = "agent")]
+    if inline {
+        let (reply, receipt) = oneshot::channel();
+        state.agent_tasks().finalize(async move {
+            let _ = reply.send(finish.await);
+        });
+        receipt
+            .await
+            .map_err(|_| ApiError::internal("Unable to finish task"))??;
         return envelope_result;
     }
-    spawn_task_callback(state, task_ctx, &envelope_result);
+    finish.await?;
     envelope_result
 }
 
@@ -241,6 +298,8 @@ where
             &conn.auth,
             conn.enable_password.as_deref(),
         );
+        let recorder =
+            crate::config::session_recording::with_template_redaction(recorder, history.redactor);
         #[cfg(feature = "agent")]
         let forwarder = spawn_recording_event_forwarder(state, task_ctx, &recorder, recording_plan);
         let execution_result = execute(
@@ -259,7 +318,7 @@ where
         let recording_jsonl = if requested_record_level.is_some() {
             let jsonl_raw = recorder.to_jsonl().map_err(ApiError::from)?;
             let jsonl = normalize_recording_jsonl_for_web_level(record_level, &jsonl_raw);
-            if let Err(e) = history_store::save_recording(
+            if history_store::save_recording(
                 HistoryBinding {
                     connection_name: conn.connection_name.as_deref(),
                     host: &conn.host,
@@ -272,8 +331,11 @@ where
                 history.mode,
                 record_level_name(record_level),
                 &jsonl,
-            ) {
-                warn!("failed to persist execution history: {}", e);
+            )
+            .await
+            .is_err()
+            {
+                warn!("failed to persist execution history");
             }
             Some(jsonl)
         } else {
@@ -293,17 +355,17 @@ where
         let result = execute(request, conn.execution_context(), None).await?;
         (result, None)
     };
-    remember_connection(state, conn)?;
+    remember_connection(state, conn).await?;
     Ok(result)
 }
 
-fn remember_connection(state: &AppState, conn: &ResolvedConnection) -> Result<(), ApiError> {
+async fn remember_connection(state: &AppState, conn: &ResolvedConnection) -> Result<(), ApiError> {
     let Some(name) = &state.defaults.save_connection else {
         return Ok(());
     };
-    connection_store::save_connection(
+    connection_store::store_connection(
         name,
-        &crate::config::connection_store::SavedConnection {
+        connection_store::SavedConnection {
             credential_id: conn.credential_id.clone(),
             host: Some(conn.host.clone()),
             port: Some(conn.port),
@@ -319,7 +381,10 @@ fn remember_connection(state: &AppState, conn: &ResolvedConnection) -> Result<()
             groups: vec![],
             vars: conn.vars.clone(),
         },
-    )?;
+    )
+    .await
+    .map_err(|_| ApiError::internal("Unable to persist saved connection"))?;
+    state.inventory_changed();
     Ok(())
 }
 
@@ -334,6 +399,60 @@ mod tests {
         AppState::new(ConnectionDefaults::default())
     }
 
+    #[cfg(feature = "agent")]
+    #[tokio::test]
+    async fn agent_tasks_finish_inline_results_after_caller_disconnects() -> anyhow::Result<()> {
+        use crate::agent::{config::AgentConfig, registration::AgentRegistrar};
+        use crate::infrastructure::db;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rauto.db");
+        let _guard = db::override_test_db_path(path.clone());
+        db::init().await?;
+        let sink = serde_json::from_value(json!({
+            "id":"fixture", "endpoint":"http://127.0.0.1:1", "space_id":"fixture",
+            "auth":{"mode":"none", "agent_id":"fixture"}
+        }))?;
+        let registrar = AgentRegistrar::new(AgentConfig::new(sink, 30, 0).unwrap());
+        let state = AppState::managed(Default::default(), Arc::new(registrar), None);
+        let (context, guard) = begin_reported_task(
+            &state,
+            TaskOperation::Exec,
+            Some("inline".into()),
+            TaskEventInput::new("started", "Starting"),
+        )
+        .await
+        .unwrap();
+        let lock = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+        let summary = build_result_summary(TaskOperation::Exec, TaskResultOutcome::Success, "Done");
+        let mut finishing = Box::pin(finish_reported_task(
+            state.clone(),
+            context,
+            guard,
+            Ok(json!({"result_summary":summary, "output":"fixture"})),
+            TaskFailureEvent {
+                stage: "command",
+                message_prefix: "Command failed",
+            },
+            |_| vec![TaskEventInput::new("completed", "Done")],
+            |_| None,
+        ));
+        assert!(futures_util::poll!(&mut finishing).is_pending());
+        drop(finishing);
+        state.begin_shutdown();
+        lock.rollback().await?;
+        state.agent_tasks().drain().await;
+        assert_eq!(state.running_task_count(), 0);
+        let detail = task_store::task_detail("inline").await?.unwrap();
+        assert_eq!(detail.run.status, "success");
+        assert_eq!(detail.run.result.unwrap()["data"]["output"], "fixture");
+        assert_eq!(detail.events.len(), 2);
+        assert_eq!(detail.events[1].event_type, "completed");
+        drop(state);
+        db::close_test_db(&path).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn begin_reported_task_is_inert_without_managed_context() {
         let state = unmanaged_state();
@@ -342,13 +461,15 @@ mod tests {
             TaskOperation::Exec,
             Some("task-1".to_string()),
             TaskEventInput::new("started", "Starting"),
-        );
+        )
+        .await
+        .unwrap();
         assert!(task_ctx.is_none());
         assert!(task_guard.is_none());
     }
 
     #[tokio::test]
-    async fn finish_reported_task_maps_success_and_invokes_on_ok() {
+    async fn finish_reported_task_maps_success_without_building_untracked_events() {
         let state = unmanaged_state();
         let mut on_ok_called = false;
         let summary = build_result_summary(
@@ -368,11 +489,15 @@ mod tests {
                 stage: "test",
                 message_prefix: "Test failed",
             },
-            |_, _, _| on_ok_called = true,
+            |_| {
+                on_ok_called = true;
+                Vec::new()
+            },
             |_| Some("unused without a task context"),
         )
+        .await
         .expect("success result should map to Json");
-        assert!(on_ok_called);
+        assert!(!on_ok_called);
         let response = serde_json::to_value(response).expect("serialize response");
         assert_eq!(response["success"], json!(true));
         assert!(response["error"].is_null());
@@ -400,9 +525,10 @@ mod tests {
                 stage: "test",
                 message_prefix: "Test failed",
             },
-            |_, _, _| {},
+            |_| Vec::new(),
             |_| Some("Command failed"),
         )
+        .await
         .expect("business failure should remain an HTTP response");
         let response = serde_json::to_value(response).expect("serialize response");
         assert_eq!(response["success"], json!(false));
@@ -423,9 +549,13 @@ mod tests {
                 stage: "test",
                 message_prefix: "Test failed",
             },
-            |_, _, _| on_ok_called = true,
+            |_| {
+                on_ok_called = true;
+                Vec::new()
+            },
             |_| None,
         )
+        .await
         .expect_err("error result should pass through");
         assert!(!on_ok_called);
         assert_eq!(err.message, "boom");

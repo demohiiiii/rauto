@@ -1,20 +1,16 @@
 use super::{OrchestrationJob, OrchestrationTarget};
 use crate::EffectiveConnection;
 use crate::application::options::ConnectionDefaults;
-use crate::config::connection_store::{
-    list_connections_by_groups_any, list_connections_by_labels_any, load_connection,
-};
-use crate::config::interactive_vars::{ConnectionParamContext, resolve_runtime_var_aliases};
+use crate::config::connection_store::{list_connections_by_labels_any, require_connection};
 use crate::config::inventory_store;
 use crate::config::template_loader::DEFAULT_DEVICE_PROFILE;
-use anyhow::{Context, Result, anyhow};
-use serde_json::Value;
-use std::collections::HashSet;
+use anyhow::{Result, anyhow};
+use std::collections::{BTreeSet, HashSet};
 
-pub(crate) fn resolve_job_targets(
+pub(crate) async fn resolve_job_targets(
     stage_name: &str,
     job: &OrchestrationJob,
-) -> Result<Vec<OrchestrationTarget>> {
+) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     let mut seen_connections = HashSet::new();
     let job_label = job
@@ -23,6 +19,7 @@ pub(crate) fn resolve_job_targets(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("unnamed-job");
+    let mut group_names = Vec::with_capacity(job.target_groups.len());
     for group_name in &job.target_groups {
         let normalized = group_name.trim();
         if normalized.is_empty() {
@@ -32,7 +29,18 @@ pub(crate) fn resolve_job_targets(
                 job_label
             ));
         }
-        if inventory_store::get_group(normalized)?.is_none() {
+        group_names.push(crate::domain::connection::normalize_simple_name(
+            normalized,
+        )?);
+    }
+    let groups = inventory_store::read_groups(Some(&group_names))
+        .await
+        .map_err(|_| anyhow!("Unable to resolve inventory groups"))?;
+    for normalized in &group_names {
+        if groups
+            .binary_search_by(|group| group.name.cmp(normalized))
+            .is_err()
+        {
             return Err(anyhow!(
                 "stage '{}' job '{}' references unknown device group '{}'",
                 stage_name,
@@ -41,9 +49,8 @@ pub(crate) fn resolve_job_targets(
             ));
         }
     }
-    for connection_name in list_connections_by_groups_any(&job.target_groups)? {
-        push_connection_target(&mut targets, &mut seen_connections, connection_name);
-    }
+    let members: BTreeSet<_> = groups.into_iter().flat_map(|group| group.hosts).collect();
+    targets.extend(members);
     let tag_filters = job
         .target_tags
         .iter()
@@ -59,15 +66,16 @@ pub(crate) fn resolve_job_targets(
         ));
     }
     if !tag_filters.is_empty() {
-        let by_tags = list_connections_by_labels_any(&tag_filters).with_context(|| {
-            format!(
-                "stage '{}' job '{}' failed to resolve target_tags",
-                stage_name, job_label
-            )
-        })?;
-        for connection_name in by_tags {
-            push_connection_target(&mut targets, &mut seen_connections, connection_name);
-        }
+        let by_tags = list_connections_by_labels_any(&tag_filters)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "stage '{}' job '{}' failed to resolve target_tags",
+                    stage_name,
+                    job_label
+                )
+            })?;
+        targets.extend(by_tags);
     }
     for connection_name in &job.targets {
         let normalized = connection_name.trim();
@@ -78,32 +86,28 @@ pub(crate) fn resolve_job_targets(
                 job_label
             ));
         }
-        push_connection_target(&mut targets, &mut seen_connections, normalized.to_string());
+        targets.push(normalized.to_string());
     }
+    targets.retain(|name| seen_connections.insert(name.clone()));
     Ok(targets)
 }
 
-fn push_connection_target(
-    targets: &mut Vec<OrchestrationTarget>,
-    seen_connections: &mut HashSet<String>,
-    connection_name: String,
-) {
-    if seen_connections.insert(connection_name.clone()) {
-        targets.push(OrchestrationTarget {
-            connection: Some(connection_name),
+pub(super) fn job_targets(job: &OrchestrationJob) -> Vec<OrchestrationTarget> {
+    job.targets
+        .iter()
+        .map(|name| OrchestrationTarget {
+            connection: Some(name.clone()),
             ..OrchestrationTarget::default()
-        });
-    }
+        })
+        .collect()
 }
 
-pub(crate) fn resolve_target_connection(
+pub(crate) async fn resolve_target_connection(
     opts: &ConnectionDefaults,
     target: &OrchestrationTarget,
 ) -> Result<EffectiveConnection> {
-    let saved = if let Some(name) = &target.connection {
-        Some(load_connection(name)?)
-    } else if let Some(name) = &opts.connection {
-        Some(load_connection(name)?)
+    let saved = if let Some(name) = target.connection.as_ref().or(opts.connection.as_ref()) {
+        Some(require_connection(name).await?)
     } else {
         None
     };
@@ -114,38 +118,17 @@ pub(crate) fn resolve_target_connection(
         .or_else(|| saved.as_ref().and_then(|s| s.host.clone()))
         .or_else(|| opts.host.clone())
         .ok_or_else(|| anyhow!("host is required (target.connection or target.host)"))?;
-    let selected_credential_id = target
-        .credential_id
-        .clone()
-        .or_else(|| saved.as_ref().and_then(|s| s.credential_id.clone()))
-        .or_else(|| {
-            opts.credential.as_deref().and_then(|selector| {
-                crate::config::device_credential_store::find_credential_by_name(selector)
-                    .or_else(|_| crate::config::device_credential_store::get_credential(selector))
-                    .ok()
-                    .map(|item| item.id)
-            })
-        });
-    let selected_credential = selected_credential_id
-        .as_deref()
-        .map(crate::config::device_credential_store::resolve_credential)
-        .transpose()?;
-    let username = selected_credential
-        .as_ref()
-        .map(|c| c.username.clone())
-        .ok_or_else(|| {
-            anyhow!("device credential is required (target.credential_id or --credential)")
-        })?;
-    let password = selected_credential
-        .as_ref()
-        .map(|c| c.password.clone())
-        .unwrap_or_default();
-    let auth = selected_credential
-        .as_ref()
-        .map(|credential| credential.auth.clone())
-        .ok_or_else(|| {
-            anyhow!("device credential is required (target.credential_id or --credential)")
-        })?;
+    let selected_id = target.credential_id.as_deref().or_else(|| {
+        saved
+            .as_ref()
+            .and_then(|item| item.credential_id.as_deref())
+    });
+    let credential = crate::config::connection_resolver::resolve_authentication(
+        selected_id,
+        opts.credential.as_deref(),
+        None,
+    )
+    .await?;
     let port = target
         .port
         .or_else(|| saved.as_ref().and_then(|s| s.port))
@@ -177,22 +160,21 @@ pub(crate) fn resolve_target_connection(
         .as_ref()
         .map(|s| s.vars.clone())
         .unwrap_or_else(|| serde_json::json!({}));
-    let enable_password = selected_credential
-        .as_ref()
-        .and_then(|credential| credential.runtime_enable_password());
+    let enable_password = credential.runtime_enable_password();
 
     Ok(EffectiveConnection {
         engine: opts.engine.clone(),
+        saved: saved.map(Box::new),
         connection_name: target
             .connection
             .clone()
             .or_else(|| opts.connection.clone()),
-        #[cfg(feature = "cli")]
-        credential_id: selected_credential_id,
+        keep_alive: None,
+        credential_id: Some(credential.id),
         host,
-        username,
-        auth,
-        password,
+        username: credential.username,
+        auth: credential.auth,
+        password: credential.password,
         port,
         connect_timeout_secs,
         enable_password,
@@ -202,31 +184,6 @@ pub(crate) fn resolve_target_connection(
         device_profile,
         vars,
         force_autodetect: opts.force_autodetect,
-        #[cfg(feature = "cli")]
         retry_policy: crate::manager_retry_policy(opts),
     })
-}
-
-pub(crate) fn current_connection_param_context(
-    conn: &EffectiveConnection,
-) -> ConnectionParamContext {
-    ConnectionParamContext::new(
-        conn.connection_name.as_deref(),
-        Some(&conn.host),
-        Some(&conn.username),
-        Some(&conn.password),
-        Some(conn.port),
-        conn.enable_password.as_deref(),
-        Some(conn.ssh_security),
-        conn.linux_shell_flavor,
-        Some(&conn.device_profile),
-        &conn.vars,
-    )
-}
-
-pub(crate) fn resolve_runtime_vars_for_connection(
-    vars: Value,
-    conn: &EffectiveConnection,
-) -> Result<Value> {
-    resolve_runtime_var_aliases(vars, Some(current_connection_param_context(conn)))
 }

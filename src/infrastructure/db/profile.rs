@@ -19,7 +19,8 @@ fn load_profile(name: &str) -> Result<DeviceProfile> {
             rneter::templates::by_name_config(canonical)?,
         ));
     }
-    let stored = content_store::load_custom_profile(name)?
+    let stored = content_store::Content::Profile
+        .load_sync(name)?
         .ok_or_else(|| anyhow!("device profile '{}' not found", name))?;
     toml::from_str(&stored.content)
         .with_context(|| format!("failed to parse device profile from {}", stored.locator))

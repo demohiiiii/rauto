@@ -22,6 +22,7 @@ pub(crate) fn configure_keep_alive(
 pub struct DeviceClient {
     session: crate::Session,
     default_mode: String,
+    redactor: crate::domain::template::redaction::Redactor,
 }
 
 impl DeviceClient {
@@ -71,7 +72,16 @@ impl DeviceClient {
         Ok(Self {
             session,
             default_mode,
+            redactor: Default::default(),
         })
+    }
+
+    pub(crate) fn with_redactor(
+        mut self,
+        redactor: &crate::domain::template::redaction::Redactor,
+    ) -> Self {
+        self.redactor = redactor.clone();
+        self
     }
 
     pub async fn execute_output(
@@ -85,10 +95,12 @@ impl DeviceClient {
     }
 
     pub async fn execute_command_structured(&self, command: Command) -> Result<Output> {
-        self.session
-            .execute(command)
-            .await
-            .map_err(|error| anyhow!("Command execution failed: {error}"))
+        self.session.execute(command).await.map_err(|error| {
+            anyhow!(
+                "Command execution failed: {}",
+                self.redactor.masked(error.to_string())
+            )
+        })
     }
 
     pub async fn execute_multiline_command_structured(
@@ -102,16 +114,20 @@ impl DeviceClient {
         &self,
         sequence: ExecutionSequence,
     ) -> Result<ExecutionSequenceOutput> {
-        self.session
-            .execute_flow(sequence)
-            .await
-            .map_err(|error| anyhow!("Command sequence execution failed: {error}"))
+        self.session.execute_flow(sequence).await.map_err(|error| {
+            anyhow!(
+                "Command sequence execution failed: {}",
+                self.redactor.masked(error.to_string())
+            )
+        })
     }
 
     pub fn recording_jsonl(&self) -> Result<Option<String>> {
         self.session
             .recording_jsonl()
-            .map_err(|error| anyhow!("record export failed: {error}"))
+            .map_err(|error| anyhow!("record export failed: {error}"))?
+            .map(|jsonl| crate::config::session_recording::redact_recording(jsonl, &self.redactor))
+            .transpose()
     }
 }
 

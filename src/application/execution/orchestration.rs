@@ -36,9 +36,6 @@ async fn execute_orchestration_request(
     force_tracking: bool,
     input_mode: JsonInputMode,
 ) -> Result<ApiResponse<ExecuteOrchestrationResponse>, ApiError> {
-    if req.preview_commands && !req.run.dry_run.unwrap_or(false) {
-        return Err(ApiError::bad_request("preview_commands requires dry_run"));
-    }
     let (task_ctx, task_guard) = begin_reported_task_with_tracking(
         &state,
         TaskOperation::Orchestrate,
@@ -46,32 +43,37 @@ async fn execute_orchestration_request(
         TaskEventInput::new("started", "Starting orchestration execution")
             .with_stage("orchestrate")
             .with_progress(Some(0)),
-        force_tracking || state.is_managed(),
-    );
+        force_tracking,
+    )
+    .await?;
     let result: Result<ExecuteOrchestrationResponse, ApiError> = state
         .run_until_shutdown(async {
-            let connection_for_context =
-                state.resolve_connection(req.target.connection.clone()).ok();
+            if req.preview_commands && !req.run.dry_run.unwrap_or(false) {
+                return Err(ApiError::bad_request("preview_commands requires dry_run"));
+            }
+            let connection_for_context = state
+                .resolve_connection(req.target.connection.clone())
+                .await
+                .ok();
             let plan_source = load_json_template_from_input(
                 req.plan_template_name.as_deref(),
                 req.plan_template_content.as_deref(),
                 &req.plan,
-                |name| {
-                    let safe_name = storage::safe_json_template_name(name)?;
-                    let content = content_store::load_orchestration_template(&safe_name)
-                        .map_err(ApiError::from)?
-                        .map(|item| item.content);
-                    Ok(content)
-                },
+                content_store::Content::Orchestration,
                 "orchestration template not found",
-            )?;
+            )
+            .await?;
             let renderer = Renderer::new();
-            let resolved_plan_vars = resolve_runtime_vars_with_connection(
+            let ResolvedRuntimeVars {
+                values,
+                mut redactor,
+            } = resolve_runtime_vars_with_connection(
                 req.plan_vars.clone(),
                 connection_for_context.as_ref(),
-            )?;
+            )
+            .await?;
             let mut plan_context =
-                build_json_template_context(resolved_plan_vars, connection_for_context.as_ref());
+                build_json_template_context(values, connection_for_context.as_ref());
             if let Value::Object(map) = &mut plan_context {
                 map.insert(
                     "defaults".to_string(),
@@ -88,8 +90,13 @@ async fn execute_orchestration_request(
             }
             let plan = match input_mode {
                 JsonInputMode::Template => {
-                    enrich_context_with_connection_refs_from_value(&mut plan_context, &plan_source)
-                        .map_err(ApiError::from)?;
+                    enrich_context_with_connection_refs_from_value(
+                        &mut plan_context,
+                        &plan_source,
+                        &mut redactor,
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
                     renderer
                         .render_orchestration_plan(&plan_source, &plan_context)
                         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
@@ -104,8 +111,14 @@ async fn execute_orchestration_request(
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            orchestrator::validate_plan(&plan).map_err(ApiError::from)?;
             let mut plan_value = serde_json::to_value(&plan).map_err(ApiError::from)?;
+            redactor.redact_json(&mut plan_value);
+            let mut plan_name = plan.name.clone();
+            redactor.redact(&mut plan_name);
+            let stage_count = plan.stages.len();
+            let plan = orchestrator::resolve_plan(plan)
+                .await
+                .map_err(ApiError::from)?;
             emit_task_event(
                 &state,
                 &task_ctx,
@@ -113,10 +126,11 @@ async fn execute_orchestration_request(
                     .with_stage("orchestrate")
                     .with_progress(Some(15))
                     .with_details(Some(json!({
-                        "plan_name": plan.name,
-                        "stages": plan.stages.len()
+                        "plan_name": plan_name,
+                        "stages": stage_count
                     }))),
-            );
+            )
+            .await;
 
             if req.run.dry_run.unwrap_or(false) {
                 let rendered_workflows = if req.preview_commands {
@@ -125,10 +139,12 @@ async fn execute_orchestration_request(
                         &plan_context,
                     );
                     let mut workflows = orchestrator::preview_plan_commands(&plan, &state.defaults)
+                        .await
                         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
                     for entry in &mut workflows {
                         let mut value =
                             serde_json::to_value(&entry.workflow).map_err(ApiError::from)?;
+                        redactor.redact_json(&mut value);
                         crate::domain::template::redaction::redact_preview_json(
                             &mut value,
                             &plan_context,
@@ -150,10 +166,10 @@ async fn execute_orchestration_request(
                                 TaskResultOutcome::DryRun,
                                 "Orchestration plan loaded successfully (dry run)",
                             ),
-                            result_counts(plan.stages.len() as u64, 0, 0),
+                            result_counts(stage_count as u64, 0, 0),
                         ),
                         json!({
-                            "plan_name": plan.name,
+                            "plan_name": plan_name,
                             "base_dir": plan_root
                         }),
                     ),
@@ -162,24 +178,34 @@ async fn execute_orchestration_request(
 
             let event_state = state.clone();
             let event_ctx = task_ctx.clone();
-            let event_hook: orchestrator::OrchestrationEventHook = Arc::new(move |event| {
-                emit_task_event(
-                    &event_state,
-                    &event_ctx,
-                    TaskEventInput {
-                        event_type: event.event_type,
-                        message: event.message,
-                        level: event.level,
-                        stage: event.stage,
-                        progress: event.progress,
-                        details: event.details,
-                    },
-                );
+            let event_redactor = redactor.clone();
+            let event_hook: orchestrator::OrchestrationEventHook = Arc::new(move |mut event| {
+                event_redactor.redact(&mut event.message);
+                if let Some(details) = &mut event.details {
+                    event_redactor.redact_json(details);
+                }
+                let event_state = event_state.clone();
+                let event_ctx = event_ctx.clone();
+                Box::pin(async move {
+                    emit_task_event(
+                        &event_state,
+                        &event_ctx,
+                        TaskEventInput {
+                            event_type: event.event_type,
+                            message: event.message,
+                            level: event.level,
+                            stage: event.stage,
+                            progress: event.progress,
+                            details: event.details,
+                        },
+                    )
+                    .await;
+                })
             });
 
             let orchestration_result = orchestrator::execute_loaded_plan_with_events(
                 &plan,
-                &plan_root,
+                &redactor,
                 &state.defaults,
                 req.target
                     .record_level
@@ -189,12 +215,13 @@ async fn execute_orchestration_request(
             .await
             .map_err(ApiError::from)?;
 
+            let mut result_value =
+                serde_json::to_value(&orchestration_result).map_err(ApiError::from)?;
+            redactor.redact_result(&mut result_value);
             Ok(ExecuteOrchestrationResponse {
                 plan: plan_value,
                 rendered_workflows: None,
-                orchestration_result: Some(
-                    serde_json::to_value(&orchestration_result).map_err(ApiError::from)?,
-                ),
+                orchestration_result: Some(result_value),
                 result_summary: task_result_with_details(
                     task_result_with_counts(
                         build_result_summary(
@@ -236,7 +263,7 @@ async fn execute_orchestration_request(
                         ),
                     ),
                     json!({
-                        "plan_name": orchestration_result.plan_name,
+                        "plan_name": plan_name,
                         "fail_fast": orchestration_result.fail_fast,
                         "executed_stages": orchestration_result.executed_stages
                     }),
@@ -253,7 +280,7 @@ async fn execute_orchestration_request(
             stage: "orchestrate",
             message_prefix: "Orchestration failed",
         },
-        |state, task_ctx, response| {
+        |response| {
             let succeeded = response
                 .orchestration_result
                 .as_ref()
@@ -273,7 +300,7 @@ async fn execute_orchestration_request(
                     .with_progress(Some(100))
                     .with_details(serde_json::to_value(response).ok())
             };
-            emit_task_event(state, task_ctx, event);
+            vec![event]
         },
         |response| {
             let succeeded = response
@@ -285,4 +312,5 @@ async fn execute_orchestration_request(
             (!succeeded).then_some("Orchestration finished with failure")
         },
     )
+    .await
 }

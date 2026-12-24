@@ -10,16 +10,16 @@ use super::{
     build_skipped_target, build_stage_result, job_name, target_label,
 };
 use crate::application::options::ConnectionDefaults;
+use crate::domain::template::redaction::Redactor;
 use anyhow::{Result, anyhow};
 use serde_json::json;
-use std::collections::VecDeque;
-use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::JoinSet;
 
 pub(super) async fn execute_plan(
-    plan: &OrchestrationPlan,
-    plan_root: &Path,
+    plan: &Arc<OrchestrationPlan>,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
@@ -35,7 +35,7 @@ pub(super) async fn execute_plan(
             } else {
                 "fail_fast"
             };
-            let skipped_jobs = build_skipped_stage_jobs(stage)?;
+            let skipped_jobs = build_skipped_stage_jobs(stage);
             emit_orchestration_event(
                 &event_hook,
                 OrchestrationRuntimeEvent {
@@ -50,12 +50,13 @@ pub(super) async fn execute_plan(
                         "reason": skip_reason
                     })),
                 },
-            );
+            )
+            .await;
             stages.push(build_skipped_stage(stage, stage_fail_fast, skipped_jobs));
             continue;
         }
 
-        let stage_target_count = count_stage_targets(stage)?;
+        let stage_target_count: usize = stage.jobs.iter().map(|job| job.targets.len()).sum();
         emit_orchestration_event(
             &event_hook,
             OrchestrationRuntimeEvent {
@@ -73,13 +74,14 @@ pub(super) async fn execute_plan(
                     "target_count": stage_target_count
                 })),
             },
-        );
+        )
+        .await;
 
         let mut stage_result = execute_stage(
             plan,
             stage,
             stage_idx,
-            plan_root,
+            redactor,
             opts,
             record_level,
             event_hook.clone(),
@@ -95,7 +97,7 @@ pub(super) async fn execute_plan(
                 stage,
                 stage_idx,
                 &mut stage_result,
-                plan_root,
+                redactor,
                 opts,
                 record_level,
                 event_hook.clone(),
@@ -106,7 +108,7 @@ pub(super) async fn execute_plan(
             compensate_completed_stages(
                 plan,
                 &mut stages,
-                plan_root,
+                redactor,
                 opts,
                 record_level,
                 event_hook.clone(),
@@ -148,7 +150,7 @@ pub(super) async fn execute_plan(
                     "targets_succeeded": stage_result.jobs.iter().map(|job| job.targets_succeeded).sum::<usize>()
                 })),
             },
-        );
+        ).await;
         stages.push(stage_result);
     }
 
@@ -184,7 +186,8 @@ pub(super) async fn execute_plan(
                 "success": success
             })),
         },
-    );
+    )
+    .await;
 
     Ok(OrchestrationExecutionResult {
         plan_name: plan.name.clone(),
@@ -200,7 +203,7 @@ pub(super) async fn execute_plan(
 async fn compensate_completed_stages(
     plan: &OrchestrationPlan,
     stages: &mut [StageExecutionResult],
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
@@ -215,7 +218,7 @@ async fn compensate_completed_stages(
             stage,
             stage_idx,
             stage_result,
-            plan_root,
+            redactor,
             opts,
             record_level,
             event_hook.clone(),
@@ -232,7 +235,7 @@ async fn compensate_stage(
     stage: &OrchestrationStage,
     stage_idx: usize,
     stage_result: &mut StageExecutionResult,
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
@@ -252,13 +255,14 @@ async fn compensate_stage(
                 "rollback_scope": scope
             })),
         },
-    );
+    )
+    .await;
 
     for (job_idx, job_result) in stage_result.jobs.iter_mut().enumerate() {
         let Some(job) = stage.jobs.get(job_idx) else {
             continue;
         };
-        let targets = orchestrator_targets::resolve_job_targets(stage.name.as_str(), job)?;
+        let targets = orchestrator_targets::job_targets(job);
         for (target_idx, target_result) in job_result.results.iter_mut().enumerate() {
             if !matches!(target_result.status, TargetStatus::Success)
                 || target_result.compensation.is_some()
@@ -288,29 +292,43 @@ async fn compensate_stage(
                         "rollback_scope": scope
                     })),
                 },
-            );
+            )
+            .await;
 
-            let compensation = match orchestrator_targets::resolve_target_connection(opts, target) {
-                Ok(conn) => match crate::resolve_autodetect_connection(conn).await {
-                    Ok(conn) => match execute_compensation_action(
-                        scope,
-                        plan,
-                        stage.name.as_str(),
-                        job_result.name.as_str(),
-                        &job.action,
-                        target,
-                        &conn,
-                        plan_root,
-                        record_level,
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
+            let compensation =
+                match orchestrator_targets::resolve_target_connection(opts, target).await {
+                    Ok(conn) => match crate::resolve_autodetect_connection(conn).await {
+                        Ok(conn) => match execute_compensation_action(
+                            scope,
+                            plan,
+                            stage.name.as_str(),
+                            job_result.name.as_str(),
+                            &job.action,
+                            target,
+                            &conn,
+                            redactor,
+                            record_level,
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(e) => super::CompensationExecutionResult {
+                                scope: scope.to_string(),
+                                attempted: true,
+                                success: false,
+                                reason: None,
+                                operation: Some(format!("compensation: {}", job_result.name)),
+                                duration_ms: 0,
+                                error: Some(e.to_string()),
+                                tx_result: None,
+                                recording_jsonl: None,
+                            },
+                        },
                         Err(e) => super::CompensationExecutionResult {
                             scope: scope.to_string(),
-                            attempted: true,
+                            attempted: false,
                             success: false,
-                            reason: None,
+                            reason: Some("target connection autodetect failed".to_string()),
                             operation: Some(format!("compensation: {}", job_result.name)),
                             duration_ms: 0,
                             error: Some(e.to_string()),
@@ -322,26 +340,14 @@ async fn compensate_stage(
                         scope: scope.to_string(),
                         attempted: false,
                         success: false,
-                        reason: Some("target connection autodetect failed".to_string()),
+                        reason: Some("target connection resolution failed".to_string()),
                         operation: Some(format!("compensation: {}", job_result.name)),
                         duration_ms: 0,
                         error: Some(e.to_string()),
                         tx_result: None,
                         recording_jsonl: None,
                     },
-                },
-                Err(e) => super::CompensationExecutionResult {
-                    scope: scope.to_string(),
-                    attempted: false,
-                    success: false,
-                    reason: Some("target connection resolution failed".to_string()),
-                    operation: Some(format!("compensation: {}", job_result.name)),
-                    duration_ms: 0,
-                    error: Some(e.to_string()),
-                    tx_result: None,
-                    recording_jsonl: None,
-                },
-            };
+                };
 
             emit_orchestration_event(
                 &event_hook,
@@ -378,25 +384,18 @@ async fn compensate_stage(
                         "error": compensation.error.as_ref()
                     })),
                 },
-            );
+            )
+            .await;
             target_result.compensation = Some(compensation);
         }
     }
     Ok(())
 }
 
-fn count_stage_targets(stage: &OrchestrationStage) -> Result<usize> {
-    let mut total = 0usize;
-    for job in &stage.jobs {
-        total += orchestrator_targets::resolve_job_targets(stage.name.as_str(), job)?.len();
-    }
-    Ok(total)
-}
-
-fn build_skipped_stage_jobs(stage: &OrchestrationStage) -> Result<Vec<JobExecutionResult>> {
+fn build_skipped_stage_jobs(stage: &OrchestrationStage) -> Vec<JobExecutionResult> {
     let mut jobs = Vec::with_capacity(stage.jobs.len());
     for (job_idx, job) in stage.jobs.iter().enumerate() {
-        let targets = orchestrator_targets::resolve_job_targets(stage.name.as_str(), job)?;
+        let targets = orchestrator_targets::job_targets(job);
         jobs.push(build_skipped_job(
             job,
             job_idx,
@@ -404,15 +403,15 @@ fn build_skipped_stage_jobs(stage: &OrchestrationStage) -> Result<Vec<JobExecuti
             &targets,
         ));
     }
-    Ok(jobs)
+    jobs
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_stage(
-    plan: &OrchestrationPlan,
+    plan: &Arc<OrchestrationPlan>,
     stage: &OrchestrationStage,
     stage_idx: usize,
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
@@ -424,7 +423,7 @@ async fn execute_stage(
                 plan,
                 stage,
                 stage_idx,
-                plan_root,
+                redactor,
                 opts,
                 record_level,
                 stage_fail_fast,
@@ -437,7 +436,7 @@ async fn execute_stage(
                 plan,
                 stage,
                 stage_idx,
-                plan_root,
+                redactor,
                 opts,
                 record_level,
                 stage_fail_fast,
@@ -452,24 +451,22 @@ async fn execute_stage(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_serial_stage_jobs(
-    plan: &OrchestrationPlan,
+    plan: &Arc<OrchestrationPlan>,
     stage: &OrchestrationStage,
     stage_idx: usize,
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     stage_fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<Vec<JobExecutionResult>> {
     let mut jobs = Vec::with_capacity(stage.jobs.len());
-    for (job_idx, job) in stage.jobs.iter().enumerate() {
+    for job_idx in 0..stage.jobs.len() {
         let job_result = execute_job(
             plan,
-            stage,
             stage_idx,
-            job,
             job_idx,
-            plan_root,
+            redactor,
             opts,
             record_level,
             event_hook.clone(),
@@ -479,8 +476,7 @@ async fn execute_serial_stage_jobs(
         jobs.push(job_result);
         if is_failed && stage_fail_fast {
             for (remaining_idx, remaining_job) in stage.jobs.iter().enumerate().skip(job_idx + 1) {
-                let targets =
-                    orchestrator_targets::resolve_job_targets(stage.name.as_str(), remaining_job)?;
+                let targets = orchestrator_targets::job_targets(remaining_job);
                 jobs.push(build_skipped_job(
                     remaining_job,
                     remaining_idx,
@@ -496,10 +492,10 @@ async fn execute_serial_stage_jobs(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_parallel_stage_jobs(
-    plan: &OrchestrationPlan,
+    plan: &Arc<OrchestrationPlan>,
     stage: &OrchestrationStage,
     stage_idx: usize,
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     stage_fail_fast: bool,
@@ -510,34 +506,26 @@ async fn execute_parallel_stage_jobs(
         .unwrap_or(4)
         .max(1)
         .min(stage.jobs.len().max(1));
-    let mut pending: VecDeque<(usize, OrchestrationJob)> =
-        stage.jobs.iter().cloned().enumerate().collect();
+    let mut pending = 0..stage.jobs.len();
     let mut join_set = JoinSet::new();
     let mut results: Vec<Option<JobExecutionResult>> = std::iter::repeat_with(|| None)
         .take(stage.jobs.len())
         .collect();
-    let plan_owned = plan.clone();
-    let stage_owned = stage.clone();
-    let opts_owned = opts.clone();
-    let plan_root_owned = plan_root.to_path_buf();
     let mut stop_spawning = false;
 
     while !pending.is_empty() || !join_set.is_empty() {
         while !stop_spawning && join_set.len() < concurrency && !pending.is_empty() {
-            let (job_idx, job) = pending.pop_front().expect("pending job");
-            let plan_cloned = plan_owned.clone();
-            let stage_cloned = stage_owned.clone();
-            let opts_cloned = opts_owned.clone();
-            let plan_root_cloned = plan_root_owned.clone();
+            let job_idx = pending.next().expect("pending job");
+            let plan_cloned = Arc::clone(plan);
+            let opts_cloned = opts.clone();
+            let redactor = redactor.clone();
             let event_hook_cloned = event_hook.clone();
             join_set.spawn(async move {
                 let result = execute_job(
                     &plan_cloned,
-                    &stage_cloned,
                     stage_idx,
-                    &job,
                     job_idx,
-                    &plan_root_cloned,
+                    &redactor,
                     &opts_cloned,
                     record_level,
                     event_hook_cloned,
@@ -558,10 +546,11 @@ async fn execute_parallel_stage_jobs(
         results[job_idx] = Some(job_result);
     }
 
-    for (job_idx, job) in pending {
-        let targets = orchestrator_targets::resolve_job_targets(stage.name.as_str(), &job)?;
+    for job_idx in pending {
+        let job = &stage.jobs[job_idx];
+        let targets = orchestrator_targets::job_targets(job);
         results[job_idx] = Some(build_skipped_job(
-            &job,
+            job,
             job_idx,
             job.fail_fast.unwrap_or(true),
             &targets,
@@ -580,20 +569,19 @@ async fn execute_parallel_stage_jobs(
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_job(
-    plan: &OrchestrationPlan,
-    stage: &OrchestrationStage,
+    plan: &Arc<OrchestrationPlan>,
     stage_idx: usize,
-    job: &OrchestrationJob,
     job_idx: usize,
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<JobExecutionResult> {
+    let stage = &plan.stages[stage_idx];
+    let job = &stage.jobs[job_idx];
     let job_fail_fast = job.fail_fast.unwrap_or(true);
-    let targets = orchestrator_targets::resolve_job_targets(stage.name.as_str(), job)?;
+    let targets = orchestrator_targets::job_targets(job);
     let job_display_name = job_name(job, job_idx);
 
     emit_orchestration_event(
@@ -614,7 +602,8 @@ async fn execute_job(
                 "target_count": targets.len()
             })),
         },
-    );
+    )
+    .await;
 
     let results = match job.strategy {
         StageStrategy::Serial => {
@@ -624,7 +613,7 @@ async fn execute_job(
                 job,
                 job_idx,
                 &targets,
-                plan_root,
+                redactor,
                 opts,
                 record_level,
                 job_fail_fast,
@@ -635,11 +624,10 @@ async fn execute_job(
         StageStrategy::Parallel => {
             execute_parallel_job_targets(
                 plan,
-                stage,
-                job,
+                stage_idx,
                 job_idx,
                 &targets,
-                plan_root,
+                redactor,
                 opts,
                 record_level,
                 job_fail_fast,
@@ -683,7 +671,8 @@ async fn execute_job(
                 "targets_skipped": job_result.targets_skipped
             })),
         },
-    );
+    )
+    .await;
     Ok(job_result)
 }
 
@@ -694,7 +683,7 @@ async fn execute_serial_job_targets(
     job: &OrchestrationJob,
     job_idx: usize,
     targets: &[OrchestrationTarget],
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     fail_fast: bool,
@@ -709,7 +698,7 @@ async fn execute_serial_job_targets(
             job_idx,
             target,
             target_idx,
-            plan_root,
+            redactor,
             opts,
             record_level,
             event_hook.clone(),
@@ -730,53 +719,46 @@ async fn execute_serial_job_targets(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_parallel_job_targets(
-    plan: &OrchestrationPlan,
-    stage: &OrchestrationStage,
-    job: &OrchestrationJob,
+    plan: &Arc<OrchestrationPlan>,
+    stage_idx: usize,
     job_idx: usize,
     targets: &[OrchestrationTarget],
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<Vec<TargetExecutionResult>> {
-    let concurrency = job
+    let concurrency = plan.stages[stage_idx].jobs[job_idx]
         .max_parallel
         .unwrap_or(4)
         .max(1)
         .min(targets.len().max(1));
-    let mut pending: VecDeque<(usize, OrchestrationTarget)> =
-        targets.iter().cloned().enumerate().collect();
+    let mut pending = 0..targets.len();
     let mut join_set = JoinSet::new();
     let mut results: Vec<Option<TargetExecutionResult>> = std::iter::repeat_with(|| None)
         .take(targets.len())
         .collect();
-    let plan_owned = plan.clone();
-    let stage_owned = stage.clone();
-    let job_owned = job.clone();
-    let opts_owned = opts.clone();
-    let plan_root_owned = plan_root.to_path_buf();
     let mut stop_spawning = false;
 
     while !pending.is_empty() || !join_set.is_empty() {
         while !stop_spawning && join_set.len() < concurrency && !pending.is_empty() {
-            let (target_idx, target) = pending.pop_front().expect("pending target");
-            let plan_cloned = plan_owned.clone();
-            let stage_cloned = stage_owned.clone();
-            let job_cloned = job_owned.clone();
-            let opts_cloned = opts_owned.clone();
-            let plan_root_cloned = plan_root_owned.clone();
+            let target_idx = pending.next().expect("pending target");
+            let target = targets[target_idx].clone();
+            let plan_cloned = Arc::clone(plan);
+            let opts_cloned = opts.clone();
+            let redactor = redactor.clone();
             let event_hook_cloned = event_hook.clone();
             join_set.spawn(async move {
+                let stage = &plan_cloned.stages[stage_idx];
                 let result = execute_target(
                     &plan_cloned,
-                    &stage_cloned,
-                    &job_cloned,
+                    stage,
+                    &stage.jobs[job_idx],
                     job_idx,
                     &target,
                     target_idx,
-                    &plan_root_cloned,
+                    &redactor,
                     &opts_cloned,
                     record_level,
                     event_hook_cloned,
@@ -797,10 +779,6 @@ async fn execute_parallel_job_targets(
         results[target_idx] = Some(result);
     }
 
-    for (target_idx, target) in pending {
-        results[target_idx] = Some(build_skipped_target(&target, target_idx));
-    }
-
     Ok(results
         .into_iter()
         .enumerate()
@@ -818,7 +796,7 @@ async fn execute_target(
     job_idx: usize,
     target: &OrchestrationTarget,
     target_idx: usize,
-    plan_root: &Path,
+    redactor: &Redactor,
     opts: &ConnectionDefaults,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
@@ -845,9 +823,10 @@ async fn execute_target(
                 "host": target.host
             })),
         },
-    );
+    )
+    .await;
 
-    let resolved = match orchestrator_targets::resolve_target_connection(opts, target) {
+    let resolved = match orchestrator_targets::resolve_target_connection(opts, target).await {
         Ok(conn) => crate::resolve_autodetect_connection(conn).await,
         Err(e) => Err(e),
     };
@@ -871,7 +850,8 @@ async fn execute_target(
                         "error": e.to_string()
                     })),
                 },
-            );
+            )
+            .await;
             return TargetExecutionResult {
                 label,
                 connection_name: target.connection.clone(),
@@ -895,7 +875,7 @@ async fn execute_target(
         &job.action,
         target,
         &conn,
-        plan_root,
+        redactor,
         record_level,
     )
     .await
@@ -934,7 +914,8 @@ async fn execute_target(
                         "error": outcome.error
                     })),
                 },
-            );
+            )
+            .await;
             TargetExecutionResult {
                 label,
                 connection_name: conn.connection_name.clone(),
@@ -973,7 +954,8 @@ async fn execute_target(
                         "error": e.to_string()
                     })),
                 },
-            );
+            )
+            .await;
             TargetExecutionResult {
                 label,
                 connection_name: conn.connection_name.clone(),
@@ -1143,7 +1125,7 @@ mod tests {
             &stage,
             0,
             &mut stage_result,
-            Path::new("."),
+            &Redactor::default(),
             &sample_opts(),
             RecordLevel::KeyEventsOnly,
             None,
@@ -1234,7 +1216,7 @@ mod tests {
         compensate_completed_stages(
             &plan,
             &mut stages,
-            Path::new("."),
+            &Redactor::default(),
             &sample_opts(),
             RecordLevel::KeyEventsOnly,
             None,

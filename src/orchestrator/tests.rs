@@ -1,5 +1,5 @@
 use super::targets as orchestrator_targets;
-use super::validation::{validate_plan, validate_tx_workflow_action};
+use super::validation::validate_tx_workflow_action;
 use super::*;
 use crate::config::connection_store::{SavedConnection, save_connection};
 use crate::db;
@@ -71,8 +71,9 @@ fn legacy_inventory_fields_are_ignored() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn resolve_job_targets_uses_saved_groups_and_deduplicates_connections() -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_job_targets_uses_saved_groups_and_deduplicates_connections() -> anyhow::Result<()>
+{
     let _env_guard = db::isolated_test_db();
     db::init_sync()?;
     save_connection(
@@ -88,12 +89,7 @@ fn resolve_job_targets_uses_saved_groups_and_deduplicates_connections() -> anyho
     job.target_tags = vec!["prod".to_string()];
     job.targets = vec!["orchestration-edge-a".to_string()];
 
-    let targets = orchestrator_targets::resolve_job_targets("stage-1", &job)?;
-    let labels = targets
-        .iter()
-        .enumerate()
-        .map(|(idx, target)| target_label(target, idx))
-        .collect::<Vec<_>>();
+    let labels = orchestrator_targets::resolve_job_targets("stage-1", &job).await?;
 
     assert_eq!(labels, vec!["orchestration-edge-a", "orchestration-edge-b"]);
     Ok(())
@@ -122,8 +118,47 @@ fn orchestration_plan_rejects_custom_target_objects() {
     assert!(error.to_string().contains("invalid type: map"));
 }
 
-#[test]
-fn resolve_job_targets_rejects_unknown_saved_group() -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolved_plan_keeps_execution_and_compensation_targets_after_group_changes()
+-> anyhow::Result<()> {
+    let _guard = db::isolated_test_db();
+    db::init().await?;
+    save_connection(
+        "before",
+        &saved_connection("192.0.2.1", vec!["lab"], vec![]),
+    )?;
+    save_connection("after", &saved_connection("192.0.2.2", vec![], vec![]))?;
+    let mut job = sample_job_with_targets();
+    job.target_groups = vec!["lab".into()];
+    let plan = OrchestrationPlan {
+        name: "test".into(),
+        fail_fast: true,
+        rollback_on_stage_failure: true,
+        rollback_completed_stages_on_failure: true,
+        stages: vec![sample_stage_with_job(job.clone())],
+    };
+    let resolved = resolve_plan(plan).await?;
+    db::inventory_store::upsert_group(
+        "lab",
+        &db::inventory_store::InventoryGroup {
+            name: "lab".into(),
+            description: None,
+            hosts: vec!["after".into()],
+        },
+    )
+    .await?;
+    assert_eq!(
+        orchestrator_targets::resolve_job_targets("stage-1", &job).await?,
+        ["after", "sw-01"]
+    );
+    let targets = orchestrator_targets::job_targets(&resolved.0.stages[0].jobs[0]);
+    assert_eq!(targets[0].connection.as_deref(), Some("before"));
+    assert_eq!(targets[1].connection.as_deref(), Some("sw-01"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_job_targets_rejects_unknown_saved_group() -> anyhow::Result<()> {
     let _env_guard = db::isolated_test_db();
     db::init_sync()?;
     let mut job = sample_job_with_targets();
@@ -132,6 +167,7 @@ fn resolve_job_targets_rejects_unknown_saved_group() -> anyhow::Result<()> {
     job.targets.clear();
 
     let error = orchestrator_targets::resolve_job_targets("release", &job)
+        .await
         .expect_err("unknown groups must fail");
 
     assert!(
@@ -142,8 +178,8 @@ fn resolve_job_targets_rejects_unknown_saved_group() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn plan_validation_rejects_empty_stage_jobs() {
+#[tokio::test]
+async fn plan_validation_rejects_empty_stage_jobs() {
     let plan = OrchestrationPlan {
         name: "demo".to_string(),
         fail_fast: true,
@@ -158,11 +194,11 @@ fn plan_validation_rejects_empty_stage_jobs() {
         }],
     };
 
-    assert!(validate_plan(&plan).is_err());
+    assert!(resolve_plan(plan).await.is_err());
 }
 
-#[test]
-fn plan_accepts_compensation_switches() {
+#[tokio::test]
+async fn plan_accepts_compensation_switches() {
     let plan = OrchestrationPlan {
         name: "demo".to_string(),
         fail_fast: true,
@@ -171,14 +207,18 @@ fn plan_accepts_compensation_switches() {
         stages: vec![sample_stage_with_job(sample_job_with_targets())],
     };
 
-    validate_plan(&plan).expect("plan should validate");
-    let rendered = render::render_plan(&plan, None).expect("plan should render");
+    resolve_plan(plan.clone())
+        .await
+        .expect("plan should validate");
+    let rendered = render::render_plan(&plan, None)
+        .await
+        .expect("plan should render");
     assert!(rendered.contains("rollback_on_stage_failure=true"));
     assert!(rendered.contains("rollback_completed_stages_on_failure=true"));
 }
 
-#[test]
-fn plan_validation_rejects_job_without_targets() {
+#[tokio::test]
+async fn plan_validation_rejects_job_without_targets() {
     let mut job = sample_job_with_targets();
     job.targets = Vec::new();
     let plan = OrchestrationPlan {
@@ -189,11 +229,11 @@ fn plan_validation_rejects_job_without_targets() {
         stages: vec![sample_stage_with_job(job)],
     };
 
-    assert!(validate_plan(&plan).is_err());
+    assert!(resolve_plan(plan).await.is_err());
 }
 
-#[test]
-fn plan_validation_rejects_parallel_max_parallel_zero_for_stage_and_job() {
+#[tokio::test]
+async fn plan_validation_rejects_parallel_max_parallel_zero_for_stage_and_job() {
     let mut job = sample_job_with_targets();
     job.strategy = StageStrategy::Parallel;
     job.max_parallel = Some(0);
@@ -205,7 +245,7 @@ fn plan_validation_rejects_parallel_max_parallel_zero_for_stage_and_job() {
         rollback_completed_stages_on_failure: false,
         stages: vec![stage_with_bad_job],
     };
-    assert!(validate_plan(&plan_bad_job).is_err());
+    assert!(resolve_plan(plan_bad_job).await.is_err());
 
     let mut stage_bad_parallel = sample_stage_with_job(sample_job_with_targets());
     stage_bad_parallel.strategy = StageStrategy::Parallel;
@@ -217,7 +257,7 @@ fn plan_validation_rejects_parallel_max_parallel_zero_for_stage_and_job() {
         rollback_completed_stages_on_failure: false,
         stages: vec![stage_bad_parallel],
     };
-    assert!(validate_plan(&plan_bad_stage).is_err());
+    assert!(resolve_plan(plan_bad_stage).await.is_err());
 }
 
 #[test]

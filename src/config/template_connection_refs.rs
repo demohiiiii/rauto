@@ -1,5 +1,5 @@
-use crate::config::connection_resolver::ResolvedConnection;
-use crate::config::connection_store;
+use crate::config::connection_resolver::{ResolvedConnection, named_connection};
+use crate::domain::template::redaction::Redactor;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -17,26 +17,28 @@ const RESERVED_ROOTS: &[&str] = &[
     "none",
 ];
 
-pub fn enrich_context_with_connection_refs_from_template(
+pub async fn enrich_context_with_connection_refs_from_template(
     context: &mut Value,
     template_text: &str,
 ) -> Result<()> {
-    let roots = extract_connection_roots_from_template(template_text);
-    enrich_context_with_connection_roots(context, &roots)
+    let roots = extract_connection_roots_from_template(template_text)?;
+    enrich_context_with_connection_roots(context, &roots, &mut Redactor::default()).await
 }
 
-pub fn enrich_context_with_connection_refs_from_value(
+pub async fn enrich_context_with_connection_refs_from_value(
     context: &mut Value,
     template_value: &Value,
+    redactor: &mut Redactor,
 ) -> Result<()> {
     let mut roots = BTreeSet::new();
-    collect_connection_roots_from_value(template_value, &mut roots);
-    enrich_context_with_connection_roots(context, &roots)
+    collect_connection_roots_from_value(template_value, &mut roots)?;
+    enrich_context_with_connection_roots(context, &roots, redactor).await
 }
 
-fn enrich_context_with_connection_roots(
+async fn enrich_context_with_connection_roots(
     context: &mut Value,
     roots: &BTreeSet<String>,
+    redactor: &mut Redactor,
 ) -> Result<()> {
     let Some(map) = context.as_object_mut() else {
         return Ok(());
@@ -45,10 +47,12 @@ fn enrich_context_with_connection_roots(
         if map.contains_key(root) {
             continue;
         }
-        let Ok(saved) = connection_store::load_connection(root) else {
+        let Some(saved) = named_connection(root).await? else {
             continue;
         };
-        map.insert(root.to_string(), saved_connection_to_value(root, &saved));
+        let value = saved_connection_to_value(root, &saved);
+        redactor.include(&value);
+        map.insert(root.clone(), value);
     }
     Ok(())
 }
@@ -72,91 +76,44 @@ fn saved_connection_to_value(name: &str, saved: &ResolvedConnection) -> Value {
     })
 }
 
-fn collect_connection_roots_from_value(value: &Value, out: &mut BTreeSet<String>) {
+fn collect_connection_roots_from_value(value: &Value, out: &mut BTreeSet<String>) -> Result<()> {
     match value {
         Value::Object(map) => {
-            for item in map.values() {
-                collect_connection_roots_from_value(item, out);
+            for (key, item) in map {
+                if key == "tx_block_template_content" {
+                    continue;
+                }
+                if matches!(key.as_str(), "steps" | "blocks") && value["kind"] == "loop" {
+                    let mut nested = BTreeSet::new();
+                    collect_connection_roots_from_value(item, &mut nested)?;
+                    nested.remove(value["item_variable"].as_str().unwrap_or("item"));
+                    out.extend(nested);
+                } else {
+                    collect_connection_roots_from_value(item, out)?;
+                }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_connection_roots_from_value(item, out);
+                collect_connection_roots_from_value(item, out)?;
             }
         }
         Value::String(text) if text.contains("{{") || text.contains("{%") => {
-            let roots = extract_connection_roots_from_template(text);
-            out.extend(roots);
+            out.extend(extract_connection_roots_from_template(text)?);
         }
-        Value::String(_) => {}
         _ => {}
     }
+    Ok(())
 }
 
-fn extract_connection_roots_from_template(template_text: &str) -> BTreeSet<String> {
-    let mut roots = BTreeSet::new();
-    let mut pos = 0;
-    while pos < template_text.len() {
-        let rest = &template_text[pos..];
-        let open_expr = rest.find("{{");
-        let open_stmt = rest.find("{%");
-        let (open_idx, close_token) = match (open_expr, open_stmt) {
-            (Some(a), Some(b)) => {
-                if a <= b {
-                    (a, "}}")
-                } else {
-                    (b, "%}")
-                }
-            }
-            (Some(a), None) => (a, "}}"),
-            (None, Some(b)) => (b, "%}"),
-            (None, None) => break,
-        };
-        let expr_start = pos + open_idx + 2;
-        let rest_expr = &template_text[expr_start..];
-        let Some(close_idx) = rest_expr.find(close_token) else {
-            break;
-        };
-        let expr = &rest_expr[..close_idx];
-        collect_roots_from_expression(expr, &mut roots);
-        pos = expr_start + close_idx + 2;
-    }
-    roots
-}
-
-fn collect_roots_from_expression(expr: &str, out: &mut BTreeSet<String>) {
-    let mut token = String::new();
-    let flush = |token: &mut String, out: &mut BTreeSet<String>| {
-        if token.is_empty() {
-            return;
-        }
-        if let Some((root, _)) = token.split_once('.')
-            && !root.is_empty()
-            && is_safe_root(root)
-            && !is_reserved_root(root)
-        {
-            out.insert(root.to_string());
-        }
-        token.clear();
-    };
-
-    for ch in expr.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-            token.push(ch);
-        } else {
-            flush(&mut token, out);
-        }
-    }
-    flush(&mut token, out);
-}
-
-fn is_safe_root(root: &str) -> bool {
-    root.chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-}
-
-fn is_reserved_root(root: &str) -> bool {
-    RESERVED_ROOTS.contains(&root)
+fn extract_connection_roots_from_template(template_text: &str) -> Result<BTreeSet<String>> {
+    let references = crate::Renderer::new().undeclared_variables(template_text)?;
+    Ok(references
+        .iter()
+        .filter_map(|path| path.split_once('.'))
+        .filter(|(root, _)| !RESERVED_ROOTS.contains(root))
+        .map(|(root, _)| root.to_owned())
+        .collect())
 }
 
 #[cfg(test)]
@@ -170,8 +127,12 @@ mod tests {
             {{ edge94.host }}
             {% if vars.peer_host %}{{ edge95.password }}{% endif %}
             {{ connection.host }}
+            {% for device in vars.devices %}{{ device.name }}{% endfor %}
+            {{ 'literal.name' }} {# {{ ignored.host }} #}
             "#,
-        );
+        )
+        .unwrap();
+        assert_eq!(roots.len(), 2);
         assert!(roots.contains("edge94"));
         assert!(roots.contains("edge95"));
         assert!(!roots.contains("vars"));

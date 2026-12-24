@@ -56,9 +56,10 @@ pub(crate) async fn detect_connection_facts(
     state: Arc<AppState>,
     req: ConnectionTestRequest,
 ) -> Result<ConnectionFactsDetectResponse, ApiError> {
-    let conn =
-        resolve_autodetect_connection(merge_connection_options(&state.defaults, req.connection)?)
-            .await?;
+    let conn = resolve_autodetect_connection(
+        merge_connection_options(&state.defaults, req.connection).await?,
+    )
+    .await?;
     let handler = template_loader::load_device_profile_for_connection(
         &conn.device_profile,
         conn.linux_shell_flavor,

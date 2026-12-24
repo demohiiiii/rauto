@@ -7,6 +7,85 @@ use sqlx::SqliteConnection;
 #[cfg(feature = "server")]
 use sqlx::{Row, sqlite::SqliteRow};
 
+#[cfg(feature = "agent")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AgentDevice {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub device_profile: String,
+}
+
+#[cfg(feature = "agent")]
+pub(crate) async fn agent_devices(default_profile: &str) -> Result<Vec<AgentDevice>> {
+    read_agent_devices(default_profile, None).await
+}
+
+#[cfg(feature = "agent")]
+pub(crate) async fn read_agent_devices(
+    default_profile: &str,
+    names: Option<&[String]>,
+) -> Result<Vec<AgentDevice>> {
+    use crate::domain::connection::{normalize_optional_text, safe_connection_name};
+    use futures_util::TryStreamExt;
+
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT name, host, port, device_profile FROM connections",
+    );
+    if let Some(names) = names {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        query
+            .push(" WHERE name IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(names)?)
+            .push("))");
+    } else {
+        query.push(" WHERE host IS NOT NULL");
+    }
+    let mut rows = query.push(" ORDER BY name").build().fetch(super::pool());
+    let mut devices = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        let host = normalize_optional_text(row.try_get("host")?);
+        if names.is_none() && host.is_none() {
+            continue;
+        }
+        let name: String = row.try_get("name")?;
+        ensure!(
+            safe_connection_name(&name)? == name,
+            InventoryReadIssue::Identity
+        );
+        let port = match inventory_port(&row) {
+            Ok(port) => port.unwrap_or(22),
+            Err(_) if names.is_some() => continue,
+            Err(error) => return Err(error),
+        };
+        devices.push(AgentDevice {
+            name,
+            host: host.unwrap_or_default(),
+            port,
+            device_profile: normalize_optional_text(row.try_get("device_profile")?)
+                .unwrap_or_else(|| default_profile.to_owned()),
+        });
+    }
+    Ok(devices)
+}
+
+#[cfg(feature = "agent")]
+pub(crate) async fn agent_counts() -> Result<(u32, u32, u32)> {
+    let (connections, templates, profiles): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM connections), (SELECT COUNT(*) FROM command_templates),
+                (SELECT COUNT(*) FROM custom_profiles)",
+    )
+    .fetch_one(super::pool())
+    .await?;
+    Ok((
+        connections.try_into()?,
+        templates.try_into()?,
+        profiles.try_into()?,
+    ))
+}
+
 #[cfg(feature = "server")]
 #[derive(Debug, thiserror::Error)]
 pub enum InventoryReadIssue {
@@ -79,15 +158,21 @@ pub async fn read(connection: &mut SqliteConnection) -> Result<Catalog> {
 }
 
 #[cfg(feature = "server")]
-fn endpoint(row: &SqliteRow) -> Result<(Option<String>, Option<u16>, bool)> {
+fn inventory_port(row: &SqliteRow) -> Result<Option<u16>> {
     use anyhow::Context;
-    let host = crate::domain::connection::normalize_optional_text(row.try_get("host")?);
     let port = row
         .try_get::<Option<i64>, _>("port")?
         .map(u16::try_from)
         .transpose()
         .context(InventoryReadIssue::Port)?;
     crate::domain::connection::validate_persisted_port(port).context(InventoryReadIssue::Port)?;
+    Ok(port)
+}
+
+#[cfg(feature = "server")]
+fn endpoint(row: &SqliteRow) -> Result<(Option<String>, Option<u16>, bool)> {
+    let host = crate::domain::connection::normalize_optional_text(row.try_get("host")?);
+    let port = inventory_port(row)?;
     let enabled: i64 = row.try_get("enabled")?;
     ensure!(matches!(enabled, 0 | 1), InventoryReadIssue::Enabled);
     Ok((host, port, enabled == 1))
@@ -419,25 +504,6 @@ async fn inventory_corrupt_rows_are_classified_without_exposing_values() -> Resu
     Ok(())
 }
 
-pub fn prepare_restore(path: &std::path::Path) -> Result<()> {
-    if !path.is_file() {
-        return Ok(());
-    }
-    super::run_sync(async {
-        use sqlx::{Connection, sqlite::SqliteConnectOptions};
-        let options = SqliteConnectOptions::new().filename(path);
-        let mut connection = SqliteConnection::connect_with(&options).await?;
-        let has_catalog: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='inventory_catalog')",
-        ).fetch_one(&mut connection).await?;
-        if has_catalog {
-            rotate_identity(&mut connection, CatalogRotation::EpochOnly).await?;
-        }
-        connection.close().await?;
-        Ok(())
-    })
-}
-
 pub(super) async fn advance(connection: &mut SqliteConnection) -> Result<()> {
     let updated = sqlx::query(
         "UPDATE inventory_catalog SET catalog_revision = catalog_revision + 1 WHERE singleton = 1",
@@ -477,7 +543,7 @@ pub async fn rotate(rotation: CatalogRotation) -> Result<()> {
     rotate_identity(&mut connection, rotation).await
 }
 
-async fn rotate_identity(
+pub(super) async fn rotate_identity(
     connection: &mut SqliteConnection,
     rotation: CatalogRotation,
 ) -> Result<()> {
@@ -529,7 +595,7 @@ fn inventory_restore_rotates_epoch_and_clone_resets_instance() -> Result<()> {
         db::close_test_db(&path).await;
         Ok(())
     })?;
-    prepare_restore(&path)?;
+    db::backup::prepare_restore(&path)?;
     db::init_sync()?;
     let restored = identity()?;
     assert_eq!(restored.0, original.0);

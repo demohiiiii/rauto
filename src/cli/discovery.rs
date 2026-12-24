@@ -37,7 +37,7 @@ pub(crate) async fn run_device_discovery(
     let use_tui =
         !args.json && !args.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal();
     let show_progress = !args.json && io::stderr().is_terminal();
-    let credential_ids = resolve_probe_credentials(&args, global_opts)?;
+    let credential_ids = resolve_probe_credentials(&args, global_opts).await?;
     let state = AppState::new(global_opts.clone().into());
     let started = start_device_discovery_run(
         state.clone(),
@@ -393,7 +393,7 @@ fn discovery_progress_view(
     }
 }
 
-fn resolve_probe_credentials(
+async fn resolve_probe_credentials(
     args: &DeviceDiscoveryArgs,
     global_opts: &GlobalOpts,
 ) -> Result<Vec<String>> {
@@ -411,11 +411,9 @@ fn resolve_probe_credentials(
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     for selector in selectors {
-        let credential = device_credential_store::find_credential_by_name(&selector)
-            .or_else(|_| device_credential_store::get_credential(&selector))
-            .with_context(|| format!("device credential '{selector}' not found"))?;
-        if seen.insert(credential.id.clone()) {
-            ids.push(credential.id);
+        let id = device_credential_store::select_id(&selector).await?;
+        if seen.insert(id.clone()) {
+            ids.push(id);
         }
     }
     Ok(ids)

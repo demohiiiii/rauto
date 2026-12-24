@@ -102,7 +102,7 @@ impl Client {
             .await
             .unwrap();
         assert_eq!(response.status(), expected, "{path}");
-        if path.starts_with("/api/integrations/v1/") {
+        if path.starts_with("/api/integrations/v1/") || path == "/api/credentials" {
             assert_eq!(response.headers()[header::PRAGMA], "no-cache");
             assert!(
                 response.headers()[header::CACHE_CONTROL]
@@ -126,6 +126,434 @@ impl Client {
         assert_eq!(error.as_object().unwrap().len(), 3);
         error
     }
+}
+
+#[tokio::test]
+async fn credential_edits_require_the_matching_detail_etag_when_supplied() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    let client = Client::login().await;
+    let payload = json!({"name":"fixture", "username":"user", "auth_type":"agent"});
+    let created = client
+        .call("POST", "/api/credentials", payload.clone(), StatusCode::OK)
+        .await;
+    let route = format!("/api/credentials/{}", created["id"].as_str().unwrap());
+    let send = async |method: &str, tags: &[&str], expected: StatusCode| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(&route)
+            .header(header::COOKIE, &client.cookie)
+            .header(header::CONTENT_TYPE, "application/json");
+        for tag in tags {
+            request = request.header(header::IF_MATCH, *tag);
+        }
+        let response = client
+            .app
+            .clone()
+            .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        response.headers().get(header::ETAG).cloned()
+    };
+    assert_eq!(send("GET", &[], StatusCode::OK).await.unwrap(), "\"1\"");
+    send("PUT", &["\"1\""], StatusCode::OK).await;
+    for method in ["PUT", "DELETE"] {
+        send(method, &["\"1\""], StatusCode::PRECONDITION_FAILED).await;
+        for tags in [&["1"][..], &["W/\"2\""], &["\"2\"", "\"2\""], &["\"+2\""]] {
+            send(method, tags, StatusCode::BAD_REQUEST).await;
+        }
+    }
+    assert_eq!(send("GET", &[], StatusCode::OK).await.unwrap(), "\"2\"");
+    send("DELETE", &["\"2\""], StatusCode::OK).await;
+    send("PUT", &["\"2\""], StatusCode::PRECONDITION_FAILED).await;
+    db::close_test_db(&path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_routes_recover_key_access_and_roll_back_failed_rotation() -> anyhow::Result<()>
+{
+    use db::keyring_store::{mock_entry, mock_locked_keyring, with_test_keyring};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    let client = Client::login().await;
+    let entry = mock_entry();
+    let payload = |password: &str| {
+        json!({"name":"ops","username":"lab","password":password,
+        "enable_enabled":true,"enable_password":"fixture-enable"})
+    };
+    let created = with_test_keyring(
+        entry.clone(),
+        client.call(
+            "POST",
+            "/api/credentials",
+            payload("fixture-original"),
+            StatusCode::OK,
+        ),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let route = format!("/api/credentials/{id}");
+    let ciphertexts =
+        async || {
+            sqlx::query_as::<_,(String,String,i64)>(
+        "SELECT password_ref,enable_password_ref,revision FROM device_credentials WHERE id=?")
+        .bind(id).fetch_one(db::pool()).await
+        };
+    let original = ciphertexts().await?;
+    assert!(original.0.starts_with("enc:v1:") && original.1.starts_with("enc:v1:"));
+    assert!(!created.to_string().contains("fixture-"));
+    assert_eq!(created, client.get(&route).await);
+    assert_eq!(revisions().await?, (0, 1));
+    let key = entry.get_password()?;
+    entry
+        .as_any()
+        .downcast_ref::<keyring_core::mock::Cred>()
+        .unwrap()
+        .set_error(mock_locked_keyring());
+    with_test_keyring(entry.clone(), async {
+        let error = client.call("PUT", &route, payload("fixture-new"), StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(error["error"]["code"],"service_unavailable");
+        assert!(!error.to_string().contains("private-system-error"));
+        assert!(!error.to_string().contains("fixture-"));
+        assert!(ciphertexts().await? == original);
+        assert_eq!(revisions().await?, (0,1));
+        sqlx::query("CREATE TRIGGER reject_rotation BEFORE UPDATE ON inventory_catalog BEGIN SELECT RAISE(ABORT, 'fixture-private-sql'); END")
+            .execute(db::pool()).await?;
+        for (method, body) in [("PUT",payload("fixture-new")),("DELETE",Value::Null)] {
+            let error = client.call(method,&route,body,StatusCode::INTERNAL_SERVER_ERROR).await;
+            assert!(!error.to_string().contains("fixture-"));
+            assert!(ciphertexts().await? == original);
+        }
+        assert!(db::keyring_store::load_secret(Some(&original.0)).await?.as_deref() == Some("fixture-original"));
+        sqlx::query("DROP TRIGGER reject_rotation").execute(db::pool()).await?;
+        sqlx::query("INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms) VALUES ('west',?,1,1), ('east',?,1,1)")
+            .bind(id).bind(id).execute(db::pool()).await?;
+        let updated = client.call("PUT",&route,payload("fixture-new"),StatusCode::OK).await;
+        assert_eq!(updated["connection_count"],2);
+        assert_eq!(updated["referencing_connections"],json!(["east","west"]));
+        assert_eq!(updated,client.get(&route).await);
+        let items = client.get("/api/credentials").await;
+        assert_eq!(items[0]["connection_count"],2);
+        assert!(!items.to_string().contains("enc:v1:"));
+        assert!(!updated.to_string().contains("fixture-"));
+        let current = ciphertexts().await?;
+        assert_eq!(current.2,2);
+        assert!(db::keyring_store::load_secret(Some(&current.0)).await?.as_deref() == Some("fixture-new"));
+        assert!(db::keyring_store::load_secret(Some(&current.1)).await?.as_deref() == Some("fixture-enable"));
+        client.call("DELETE",&route,Value::Null,StatusCode::CONFLICT).await;
+        assert_eq!(revisions().await?, (0,2));
+        Ok::<_,anyhow::Error>(())
+    }).await?;
+    assert!(entry.get_password()? == key);
+    db::close_test_db(&path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_writes_merge_current_options_and_return_the_committed_view()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    let client = Client::login().await;
+    sqlx::query(
+        "INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
+        VALUES ('id1','ops','private-user','private-ref',1,1),('id2','old','user','opaque',1,1)",
+    )
+    .execute(db::pool())
+    .await?;
+    let route = "/api/connections/edge";
+    let put = async |input: Value| {
+        client
+            .call("PUT", route, json!({"connection": input}), StatusCode::OK)
+            .await
+    };
+    let created = put(json!({"credential_id":" id1 ","ssh_security":"balanced",
+        "groups":["west"," east ","west"],"labels":["prod","core","prod"]}))
+    .await;
+    assert_eq!(created["connection"]["groups"], json!(["east", "west"]));
+    assert_eq!(created["connection"]["labels"], json!(["core", "prod"]));
+    assert_eq!(created, client.get(route).await);
+    assert_eq!(revisions().await?, (1, 1));
+    let (first, second) = tokio::join!(
+        put(json!({"credential_id":"id1","output_encoding":"gbk","host":"192.0.2.1"})),
+        put(json!({"credential_id":"id1","linux_shell_flavor":"fish","host":"192.0.2.2"})),
+    );
+    assert_eq!(first["connection"]["host"], "192.0.2.1");
+    assert_eq!(second["connection"]["host"], "192.0.2.2");
+    let current = client.get(route).await;
+    assert_eq!(current["connection"]["ssh_security"], "balanced");
+    assert_eq!(current["connection"]["linux_shell_flavor"], "fish");
+    assert_eq!(current["connection"]["output_encoding"], "gbk");
+    assert_eq!(revisions().await?, (3, 1));
+
+    let mut competing = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM device_credentials WHERE id='id2'")
+        .execute(&mut *competing)
+        .await?;
+    let pending = client.call(
+        "PUT",
+        route,
+        json!({"connection":{"credential_id":"id2"}}),
+        StatusCode::BAD_REQUEST,
+    );
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    competing.commit().await?;
+    let rejected = pending.await;
+    assert!(rejected.to_string().contains("Invalid device credential"));
+    for timeout in [0, i64::MAX as u64 + 1] {
+        client
+            .call(
+                "PUT",
+                route,
+                json!({"connection":{"credential_id":"id1","connect_timeout_secs":timeout}}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+    }
+    assert_eq!(current, client.get(route).await);
+    assert_eq!(revisions().await?, (3, 1));
+    let renamed = put(json!({"credential_id":"id1","connection_name":"core.toml","connect_timeout_secs":i64::MAX})).await;
+    assert_eq!(renamed["connection"]["output_encoding"], "gbk");
+    assert_eq!(renamed["connection"]["connect_timeout_secs"], i64::MAX);
+    assert_eq!(renamed, client.get("/api/connections/core").await);
+    assert!(!renamed.to_string().contains("private-"));
+    for deleted in [true, false] {
+        let response = client
+            .call(
+                "DELETE",
+                "/api/connections/core",
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(response["deleted"], deleted);
+    }
+    assert_eq!(revisions().await?, (5, 2));
+    db::close_test_db(&path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_write_failures_hide_storage_details_and_roll_back_memberships()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    let client = Client::login().await;
+    sqlx::raw_sql("INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
+        VALUES ('id1','ops','user','fixture',1,1);
+        INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms) VALUES ('edge','id1',1,1);
+        CREATE TRIGGER reject_membership BEFORE INSERT ON inventory_group_members
+        WHEN NEW.group_name='west' BEGIN SELECT RAISE(IGNORE); END;
+        CREATE TRIGGER reject_delete BEFORE DELETE ON connections BEGIN SELECT RAISE(ABORT, 'private-detail'); END;")
+        .execute(db::pool()).await?;
+    let route = "/api/connections/edge";
+    let before = client.get(route).await;
+    let input = json!({"connection":{"credential_id":"id1","connection_name":"core","groups":["east","west"]}});
+    for (method, body) in [("PUT", input), ("DELETE", Value::Null)] {
+        let error = client
+            .call(method, route, body, StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+        assert!(!error.to_string().contains("private-detail"));
+        assert_eq!(before, client.get(route).await);
+        assert!(inventory_store::list_groups().await?.is_empty());
+        assert_eq!(revisions().await?, (0, 0));
+    }
+    sqlx::query("UPDATE device_credentials SET auth_metadata_json = 'private-detail'")
+        .execute(db::pool())
+        .await?;
+    let error = client
+        .call(
+            "PUT",
+            route,
+            json!({"connection":{"credential_id":"id1"}}),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+    assert!(!error.to_string().contains("private-detail"));
+    assert_eq!(revisions().await?, (0, 0));
+    db::close_test_db(&path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_metadata_and_label_routes_share_a_consistent_view() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    sqlx::query("INSERT INTO device_credentials(id,name,username,password_ref,enable_password_ref,enable_enabled,auth_type,created_at_ms,updated_at_ms)
+        VALUES ('id1','ops','private-user','private-ref','private-enable-ref',1,'password',1,1),
+               ('id2','key','private-user','private-key-ref',NULL,0,'private_key',1,1)")
+        .execute(db::pool()).await?;
+    sqlx::query(
+        "INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms)
+        VALUES ('unbound',NULL,1,1), ('edge','id1',1,1), ('router','id2',1,1)",
+    )
+    .execute(db::pool())
+    .await?;
+    for name in ["west", "east"] {
+        inventory_store::upsert_group(
+            name,
+            &inventory_store::InventoryGroup {
+                name: name.into(),
+                description: None,
+                hosts: vec!["edge".into()],
+            },
+        )
+        .await?;
+    }
+    let client = Client::login().await;
+    let items = client.get("/api/connections").await;
+    assert_eq!(items[0]["name"], "edge");
+    assert_eq!(items[0]["credential_name"], "ops");
+    assert_eq!(items[0]["has_password"], true);
+    assert_eq!(items[0]["has_enable_password"], true);
+    assert_eq!(items[0]["enable_enabled"], true);
+    assert_eq!(items[0]["groups"], json!(["east", "west"]));
+    assert_eq!(items[1]["has_password"], false);
+    assert_eq!(items[1]["credential_required"], false);
+    assert_eq!(items[2]["credential_required"], true);
+    assert!(!items.to_string().contains("private-"));
+    let detail = client.get("/api/connections/edge").await;
+    assert_eq!(detail["credential_name"], "ops");
+    assert_eq!(detail["connection"]["groups"], items[0]["groups"]);
+    assert!(!detail.to_string().contains("private-"));
+    let route = "/api/inventory/labels/prod";
+    let label = client
+        .call(
+            "PUT",
+            route,
+            json!({"hosts":["router", "edge.toml", "router"]}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(label, json!({"name":"prod", "hosts":["edge", "router"]}));
+    client
+        .call(
+            "PUT",
+            route,
+            json!({"hosts":["absent"]}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(client.get(route).await, label);
+    assert_eq!(client.get("/api/inventory/labels").await, json!([label]));
+    for deleted in [true, false] {
+        let result = client
+            .call("DELETE", route, Value::Null, StatusCode::OK)
+            .await;
+        assert_eq!(result["deleted"], deleted);
+    }
+    sqlx::query("UPDATE connections SET labels_json='[\"hidden-value!\"]' WHERE name='router'")
+        .execute(db::pool())
+        .await?;
+    let failure = client
+        .call(
+            "PUT",
+            route,
+            json!({"hosts":["edge"]}),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+    assert!(!failure.to_string().contains("hidden-value"));
+    let failure = client
+        .call(
+            "GET",
+            "/api/connections",
+            Value::Null,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+    assert!(!failure.to_string().contains("hidden-value"));
+    db::close_test_db(&path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_and_group_routes_work_on_a_single_thread_and_hide_sql_errors()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    let client = Client::login().await;
+    let content = "设备 {{ host }}";
+    let template = json!({"name":"edge", "content":content});
+    let templates = "/api/templates";
+    let edge = "/api/templates/edge";
+    assert_eq!(
+        client
+            .call("POST", templates, template.clone(), StatusCode::OK)
+            .await,
+        template
+    );
+    assert_eq!(client.get(templates).await[0]["size_bytes"], content.len());
+    client
+        .call("POST", templates, template.clone(), StatusCode::BAD_REQUEST)
+        .await;
+    assert_eq!(client.get(edge).await, template);
+    client
+        .call("PUT", edge, json!({"content":"updated"}), StatusCode::OK)
+        .await;
+    assert_eq!(client.get(edge).await["content"], "updated");
+    client
+        .call("DELETE", edge, Value::Null, StatusCode::OK)
+        .await;
+    assert_eq!(client.get(templates).await, json!([]));
+
+    let lab = "/api/inventory/groups/lab";
+    let group = client
+        .call(
+            "PUT",
+            lab,
+            json!({"group":{"name":"ignored", "description":" lab ", "hosts":[]}}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        group,
+        json!({"name":"lab", "description":"lab", "hosts":[]})
+    );
+    client
+        .call(
+            "PUT",
+            lab,
+            json!({"group":{"name":"lab", "hosts":["missing"]}}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(client.get(lab).await, group);
+
+    sqlx::query("CREATE TRIGGER reject_template BEFORE INSERT ON command_templates BEGIN SELECT RAISE(ABORT, 'fixture-hidden'); END")
+        .execute(db::pool()).await?;
+    let error = client
+        .call(
+            "POST",
+            templates,
+            template,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+    assert_eq!(error["error"]["code"], "internal_error");
+    assert!(!error.to_string().contains("fixture-hidden"));
+    assert_eq!(client.get(templates).await, json!([]));
+    db::close_test_db(&path).await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -201,9 +629,10 @@ async fn inventory_web_contract_matches_shared_examples() -> anyhow::Result<()> 
             description: None,
             hosts: vec!["edge-new".into()],
         },
-    )?;
+    )
+    .await?;
     assert_eq!(client.get(CONNECTIONS).await, samples["group_only"]);
-    connection_store::delete_connection("edge-new")?;
+    connection_store::delete_connection("edge-new").await?;
     client
         .call("PUT", "/api/connections/edge-new", request, StatusCode::OK)
         .await;
@@ -450,12 +879,137 @@ async fn inventory_credential_access_is_checked_again_on_every_page() -> anyhow:
             .get_error(path, StatusCode::FORBIDDEN, "forbidden")
             .await;
     }
+    for (method, resource) in [
+        ("GET", "workflows"),
+        ("GET", "workflows/id"),
+        ("POST", "workflow-plans"),
+        ("POST", "workflow-runs"),
+        ("GET", "workflow-runs/by-request/id"),
+        ("GET", "tasks/id"),
+        ("POST", "tasks/id/cancel"),
+    ] {
+        let error = client
+            .call(
+                method,
+                &format!("/api/integrations/v1/{resource}"),
+                Value::Null,
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        assert_eq!(error["code"], "forbidden");
+        assert!(error["trace_id"].as_str().unwrap().starts_with("trace_"));
+    }
+    for (method, path) in [
+        ("GET", "/api/credentials"),
+        ("GET", "/api/credentials/first"),
+        ("DELETE", "/api/credentials/first"),
+        ("POST", "/api/credentials"),
+        ("POST", "/api/credentials/import"),
+    ] {
+        let error = client
+            .call(method, path, Value::Null, StatusCode::FORBIDDEN)
+            .await;
+        assert_eq!(error["error"]["code"], "forbidden");
+    }
     client
         .call("POST", "/api/auth/logout", Value::Null, StatusCode::OK)
         .await;
     client
         .get_error(&next_credential, StatusCode::UNAUTHORIZED, "unauthorized")
         .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_catalog_includes_unbound_metadata_and_rejects_stale_snapshots()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("rauto.db");
+    let _guard = db::override_test_db_path(path.clone());
+    db::init().await?;
+    let client = Client::login().await;
+    let read = async |expected: &[&str], status| {
+        let mut request = Request::get("/api/credentials").header(header::COOKIE, &client.cookie);
+        for value in expected {
+            request = request.header("x-rauto-expected-credential-catalog-revision", *value);
+        }
+        let response = client
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let (parts, body) = response.into_parts();
+        assert!(
+            parts.headers[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+        assert_eq!(parts.headers[header::PRAGMA], "no-cache");
+        let bytes = to_bytes(body, 65536).await.unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!payload.to_string().contains("redact-"));
+        (parts.headers, payload)
+    };
+    let (headers, empty) = read(&[], StatusCode::OK).await;
+    assert_eq!(headers["x-rauto-credential-catalog-revision"], "0");
+    assert_eq!(empty, json!([]));
+    sqlx::raw_sql(r#"
+        INSERT INTO device_credentials(id,name,username,password_ref,auth_type,enable_enabled,enable_password_ref,auth_metadata_json,created_at_ms,updated_at_ms)
+        VALUES ('a','Alpha','admin','redact-login','password',1,'redact-enable','{}',1,1),
+               ('b','Bravo','ops','redact-inline','private_key',0,NULL,'{"has_passphrase":true}',1,1),
+               ('c','Charlie','ops','','private_key_file',0,NULL,'{"private_key_path":"/fixture/key"}',1,1),
+               ('d','Delta','ops','','agent',0,NULL,'{}',1,1);
+        INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms) VALUES ('edge','a',1,1);
+        UPDATE inventory_catalog SET credential_catalog_revision=5;
+    "#).execute(db::pool()).await?;
+    let (headers, metadata) = read(&["5"], StatusCode::OK).await;
+    let bound = client.get(CREDENTIALS).await;
+    assert_eq!(bound["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        headers["x-rauto-instance-id"],
+        bound["instance_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        headers["x-rauto-catalog-epoch"],
+        bound["catalog_epoch"].as_str().unwrap()
+    );
+    assert_eq!(headers["x-rauto-credential-catalog-revision"], "5");
+    let items = metadata.as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for (item, kind) in items
+        .iter()
+        .zip(["password", "private_key", "private_key_file", "agent"])
+    {
+        assert_eq!(item["auth_type"], kind);
+        assert_eq!(item["connection_count"], u64::from(kind == "password"));
+        for field in [
+            "password",
+            "private_key",
+            "passphrase",
+            "enable_password",
+            "password_ref",
+            "enable_password_ref",
+        ] {
+            assert!(item.get(field).is_none());
+        }
+    }
+    assert_eq!(items[0]["has_enable_password"], true);
+    assert_eq!(items[1]["has_passphrase"], true);
+    assert_eq!(items[2]["private_key_path"], "/fixture/key");
+    credentials::delete("d", None).await?;
+    let (_, stale) = read(&["5"], StatusCode::CONFLICT).await;
+    assert_eq!(stale["error"]["code"], "snapshot_changed");
+    assert!(stale["data"].is_null());
+    for invalid in [&["-1"][..], &["+6"], &["6", "6"], &["redact-invalid"]] {
+        read(invalid, StatusCode::BAD_REQUEST).await;
+    }
+    let (headers, latest) = read(&[], StatusCode::OK).await;
+    assert_eq!(headers["x-rauto-credential-catalog-revision"], "6");
+    assert_eq!(latest.as_array().unwrap().len(), 3);
+    db::close_test_db(&path).await;
     Ok(())
 }
 
@@ -496,11 +1050,20 @@ async fn credential_export_denies_requests_without_reading_credentials() -> anyh
         )
         .await;
     assert_eq!(invalid["code"], "forbidden");
+    let all = client
+        .call(
+            "POST",
+            CREDENTIAL_EXPORT,
+            json!({"credential_ids":[]}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    assert_eq!(all["code"], "forbidden");
     assert!(!db::pool_initialized());
     logs.rewind()?;
     let mut output = String::new();
     logs.read_to_string(&mut output)?;
-    for response in [anonymous, denied, invalid] {
+    for response in [anonymous, denied, invalid, all] {
         assert_eq!(response.as_object().unwrap().len(), 3);
         assert!(response["message"].is_string());
         let trace = response["trace_id"].as_str().unwrap();
@@ -759,7 +1322,7 @@ async fn inventory_credential_pagination_is_isolated_by_resource_mode_and_snapsh
     let (before, next_credential) = first_page(&client, CREDENTIALS).await;
     let path = db::db_path();
     db::close_test_db(&path).await;
-    db::inventory_catalog::prepare_restore(&path)?;
+    db::backup::prepare_restore(&path)?;
     db::init().await?;
     let after = client.get(CREDENTIALS).await;
     assert_ne!(after["catalog_epoch"], before["catalog_epoch"]);
@@ -823,10 +1386,15 @@ async fn inventory_credential_writes_advance_only_affected_revisions() -> anyhow
     let report = crate::config::device_credential_import::import_credentials_from_web_bytes(
         "credentials.csv",
         b"name,login_username,auth_type\nops-renamed,Ops,agent\nother,user,agent\nbad,,agent\n",
-    )?;
+    )
+    .await?;
     assert_eq!((report.created, report.updated, report.failed), (1, 1, 1));
     assert_eq!(revisions().await?, (1, 9));
-    let other = credentials::find_credential_by_name("other")?.id;
+    let other = credentials::credential_by_name("other")
+        .await?
+        .unwrap()
+        .meta
+        .id;
     connection_store::save_connection("edge", &device)?;
     assert_eq!(revisions().await?, (1, 9));
     connection_store::rename_connection("edge", "renamed", &device)?;
@@ -851,8 +1419,8 @@ async fn inventory_credential_writes_advance_only_affected_revisions() -> anyhow
     );
     assert_eq!(connection["revision"], 4);
     assert_eq!(client.get(CREDENTIALS).await["items"][0]["revision"], 7);
-    assert!(connection_store::delete_connection("renamed")?);
-    assert!(!connection_store::delete_connection("renamed")?);
+    assert!(connection_store::delete_connection("renamed").await?);
+    assert!(!connection_store::delete_connection("renamed").await?);
     assert_eq!(revisions().await?, (5, 13));
     assert!(credentials::delete_credential(&id)?);
     assert_eq!(revisions().await?, (5, 14));
@@ -861,7 +1429,7 @@ async fn inventory_credential_writes_advance_only_affected_revisions() -> anyhow
     assert_eq!(revisions().await?, (5, 15));
     device.credential_id = None;
     connection_store::save_connection("unbound", &device)?;
-    connection_store::delete_connection("unbound")?;
+    connection_store::delete_connection("unbound").await?;
     assert_eq!(revisions().await?, (7, 15));
     Ok(())
 }
@@ -897,16 +1465,16 @@ async fn inventory_credential_counter_exhaustion_rolls_back_entire_write() -> an
     assert!(credentials::delete_credential(&unused.id).is_err());
     assert!(credentials::create_credential(&input).is_err());
     assert_eq!(credentials::get_credential(&unused.id)?.name, "unused");
-    assert!(credentials::find_credential_by_name("changed").is_err());
+    assert!(credentials::credential_by_name("changed").await?.is_none());
     let mut device = connection_store::load_connection_raw("a")?;
     device.credential_id = Some("second".into());
     device.host = Some("192.0.2.10".into());
     device.groups = vec!["east".into()];
     assert!(connection_store::rename_connection("a", "changed", &device).is_err());
     assert!(connection_store::save_connection("new", &device).is_err());
-    assert!(connection_store::delete_connection("a").is_err());
+    assert!(connection_store::delete_connection("a").await.is_err());
     assert_eq!(client.get(BINDINGS).await, bindings);
     assert_eq!(client.get(CREDENTIALS).await, metadata);
-    assert!(inventory_store::get_group("east")?.is_none());
+    assert!(inventory_store::get_group("east").await?.is_none());
     Ok(())
 }

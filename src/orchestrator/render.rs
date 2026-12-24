@@ -1,7 +1,7 @@
 use super::targets as orchestrator_targets;
 #[cfg(feature = "cli")]
 use super::{OrchestrationExecutionResult, StageStatus};
-use super::{OrchestrationPlan, StageStrategy, action_kind_name, job_name, target_label};
+use super::{OrchestrationPlan, StageStrategy, action_kind_name, job_name};
 use crate::domain::orchestration::action_summary;
 use anyhow::Result;
 use std::fmt::Write as _;
@@ -23,7 +23,10 @@ fn stage_status_name(status: StageStatus) -> &'static str {
     }
 }
 
-pub(crate) fn render_plan(plan: &OrchestrationPlan, source: Option<&PathBuf>) -> Result<String> {
+pub(crate) async fn render_plan(
+    plan: &OrchestrationPlan,
+    source: Option<&PathBuf>,
+) -> Result<String> {
     let mut out = String::new();
     let _ = writeln!(&mut out, "# orchestration_plan: {}", plan.name);
     if let Some(path) = source {
@@ -58,7 +61,8 @@ pub(crate) fn render_plan(plan: &OrchestrationPlan, source: Option<&PathBuf>) ->
             let _ = writeln!(&mut out, "max_parallel={}", max_parallel);
         }
         for (job_idx, job) in stage.jobs.iter().enumerate() {
-            let targets = orchestrator_targets::resolve_job_targets(stage.name.as_str(), job)?;
+            let targets =
+                orchestrator_targets::resolve_job_targets(stage.name.as_str(), job).await?;
             let _ = writeln!(
                 &mut out,
                 "  [Job {}/{}] {}",
@@ -84,8 +88,8 @@ pub(crate) fn render_plan(plan: &OrchestrationPlan, source: Option<&PathBuf>) ->
             if !job.target_tags.is_empty() {
                 let _ = writeln!(&mut out, "  target_tags={}", job.target_tags.join(", "));
             }
-            for (target_idx, target) in targets.iter().enumerate() {
-                let _ = writeln!(&mut out, "  - {}", target_label(target, target_idx));
+            for target in targets {
+                let _ = writeln!(&mut out, "  - {}", target);
             }
         }
         let _ = writeln!(&mut out);

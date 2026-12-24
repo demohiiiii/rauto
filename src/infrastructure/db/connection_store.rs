@@ -1,15 +1,14 @@
-use crate::infrastructure::db;
+use crate::infrastructure::db::{self, device_credential_store};
 use anyhow::{Result, anyhow};
-use sqlx::Row;
+use futures_util::TryStreamExt;
+use sqlx::{QueryBuilder, Row, Sqlite, sqlite::SqliteRow};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) mod helpers;
 use self::helpers::{parse_device_encoding, parse_linux_shell_flavor, parse_ssh_security_profile};
 use crate::domain::connection::{
-    SshSecurityProfile, normalize_labels_json, normalize_name_list, normalize_vars_json,
-    parse_labels_json, parse_vars_json, validate_persisted_connect_timeout,
-    validate_persisted_port,
+    SshSecurityProfile, normalize_name_list, normalize_vars_json, parse_labels_json,
+    parse_vars_json, validate_persisted_connect_timeout, validate_persisted_port,
 };
 use crate::domain::device::{DeviceEncoding, LinuxShellFlavor};
 
@@ -24,227 +23,235 @@ pub fn storage_path() -> PathBuf {
     db::db_path()
 }
 
-pub fn list_connections() -> Result<Vec<String>> {
-    db::run_sync(async {
-        let rows = sqlx::query("SELECT name FROM connections ORDER BY name ASC")
+#[cfg(feature = "cli")]
+pub async fn list_connections() -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT name FROM connections ORDER BY name")
             .fetch_all(db::pool())
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| row.get::<String, _>("name"))
-            .collect())
-    })
+            .await?,
+    )
 }
 
-pub fn list_connections_by_endpoint(host: &str, port: u16) -> Result<Vec<String>> {
-    let host = host.trim().to_string();
-    db::run_sync(async move {
-        let rows = sqlx::query(
-            r#"
-            SELECT name
-            FROM connections
-            WHERE TRIM(host) = ? COLLATE NOCASE AND COALESCE(port, 22) = ?
-            ORDER BY name ASC
-            "#,
-        )
-        .bind(host)
-        .bind(i64::from(port))
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| row.get::<String, _>("name"))
-            .collect())
-    })
+pub async fn list_connections_by_endpoint(host: &str, port: u16) -> Result<Vec<String>> {
+    endpoint_names(&mut *db::pool().acquire().await?, host, port).await
 }
 
-pub fn list_connections_by_labels_any(labels: &[String]) -> Result<Vec<String>> {
-    let mut required = labels
+async fn endpoint_names(
+    connection: &mut sqlx::SqliteConnection,
+    host: &str,
+    port: u16,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT name FROM connections
+         WHERE TRIM(host) = ? COLLATE NOCASE AND COALESCE(port, 22) = ? ORDER BY name",
+    )
+    .bind(host.trim())
+    .bind(i64::from(port))
+    .fetch_all(connection)
+    .await?)
+}
+
+pub async fn list_connections_by_labels_any(labels: &[String]) -> Result<Vec<String>> {
+    let required = labels
         .iter()
         .map(|item| item.trim())
         .filter(|item| !item.is_empty())
-        .map(|item| item.to_string())
-        .collect::<Vec<_>>();
-    required.sort();
-    required.dedup();
+        .collect::<std::collections::HashSet<_>>();
     if required.is_empty() {
         return Ok(Vec::new());
     }
 
-    db::run_sync(async move {
-        let rows = sqlx::query("SELECT name, labels_json FROM connections ORDER BY name ASC")
-            .fetch_all(db::pool())
-            .await?;
-        let mut names = Vec::new();
-        for row in rows {
-            let name = row.get::<String, _>("name");
-            let parsed = parse_labels_json(
-                row.try_get::<Option<String>, _>("labels_json")?
-                    .unwrap_or_else(|| "[]".to_string()),
-            )?;
-            if required
-                .iter()
-                .any(|wanted| parsed.iter().any(|label| label == wanted))
-            {
-                names.push(name);
-            }
+    let mut rows = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT name, labels_json FROM connections ORDER BY name",
+    )
+    .fetch(db::pool());
+    let mut names = Vec::new();
+    while let Some((name, raw)) = rows.try_next().await? {
+        let parsed = parse_labels_json(raw.unwrap_or_else(|| "[]".to_string()))?;
+        if parsed.iter().any(|label| required.contains(label.as_str())) {
+            names.push(name);
         }
-        Ok(names)
-    })
+    }
+    Ok(names)
 }
 
-pub fn list_connections_by_groups_any(groups: &[String]) -> Result<Vec<String>> {
-    let mut required = groups
+pub async fn list_connections_by_groups_any(groups: &[String]) -> Result<Vec<String>> {
+    let required = groups
         .iter()
         .map(|item| item.trim())
         .filter(|item| !item.is_empty())
-        .map(|item| item.to_string())
         .collect::<Vec<_>>();
-    required.sort();
-    required.dedup();
     if required.is_empty() {
         return Ok(Vec::new());
     }
 
-    db::run_sync(async move {
-        let mut names = Vec::new();
-        for group in required {
-            let rows = sqlx::query(
-                r#"
-                SELECT connection_name
-                FROM inventory_group_members
-                WHERE group_name = ?
-                ORDER BY connection_name ASC
-                "#,
-            )
-            .bind(group)
-            .fetch_all(db::pool())
-            .await?;
-            for row in rows {
-                names.push(row.get::<String, _>("connection_name"));
-            }
-        }
-        names.sort();
-        names.dedup();
-        Ok(names)
-    })
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT connection_name FROM inventory_group_members
+         WHERE group_name IN (SELECT value FROM json_each(?)) ORDER BY connection_name",
+    )
+    .bind(serde_json::to_string(&required)?)
+    .fetch_all(db::pool())
+    .await?)
 }
 
 pub fn load_connection_raw(name: &str) -> Result<SavedConnection> {
-    find_connection_raw(name)?.ok_or_else(|| anyhow!("saved connection '{name}' not found"))
+    db::run_sync(require_connection(name))
 }
 
-pub fn find_connection_raw(name: &str) -> Result<Option<SavedConnection>> {
-    let safe = safe_connection_name(name)?;
-    db::run_sync(async move {
-        let Some(row) = sqlx::query(
-            r#"
-            SELECT host, credential_id, port, connect_timeout_secs, device_model, software_version,
-                   ssh_security, linux_shell_flavor, output_encoding, device_profile,
-                   enabled, labels_json, vars_json
-            FROM connections
-            WHERE name = ?
-            "#,
-        )
-        .bind(&safe)
+pub(crate) async fn require_connection(name: &str) -> Result<SavedConnection> {
+    find_connection_raw(name)
+        .await?
+        .ok_or_else(|| anyhow!("saved connection '{name}' not found"))
+}
+
+pub(crate) struct ConnectionRecord {
+    pub name: String,
+    pub data: SavedConnection,
+    pub credential: db::device_credential_store::CredentialSummary,
+}
+
+fn connection_query(with_credential: bool) -> QueryBuilder<Sqlite> {
+    let mut query = QueryBuilder::new(
+        "SELECT c.name, c.revision, c.host, c.credential_id, c.port, c.connect_timeout_secs, c.device_model,
+                c.software_version, c.ssh_security, c.linux_shell_flavor, c.output_encoding,
+                c.device_profile, c.enabled, c.labels_json, c.vars_json,
+                (SELECT json_group_array(group_name) FROM (
+                    SELECT group_name FROM inventory_group_members
+                    WHERE connection_name = c.name ORDER BY group_name
+                )) AS groups_json",
+    );
+    if with_credential {
+        query
+            .push(", ")
+            .push(device_credential_store::SUMMARY_COLUMNS)
+            .push(" FROM connections c LEFT JOIN device_credentials d ON d.id = c.credential_id");
+    } else {
+        query.push(" FROM connections c");
+    }
+    query
+}
+
+fn decode_connection(row: &SqliteRow) -> Result<SavedConnection> {
+    Ok(SavedConnection {
+        host: row.try_get("host")?,
+        credential_id: row.try_get("credential_id")?,
+        port: row
+            .try_get::<Option<i64>, _>("port")?
+            .map(u16::try_from)
+            .transpose()?,
+        connect_timeout_secs: row
+            .try_get::<Option<i64>, _>("connect_timeout_secs")?
+            .map(|value| {
+                u64::try_from(value)
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| anyhow!("connect_timeout_secs must be positive"))
+            })
+            .transpose()?,
+        device_model: row.try_get("device_model")?,
+        software_version: row.try_get("software_version")?,
+        ssh_security: row
+            .try_get::<Option<String>, _>("ssh_security")?
+            .map(|value| parse_ssh_security_profile(&value))
+            .transpose()?,
+        linux_shell_flavor: row
+            .try_get::<Option<String>, _>("linux_shell_flavor")?
+            .map(|value| parse_linux_shell_flavor(&value))
+            .transpose()?,
+        output_encoding: parse_device_encoding(&row.try_get::<String, _>("output_encoding")?)?,
+        device_profile: row.try_get("device_profile")?,
+        enabled: row.try_get::<i64, _>("enabled")? != 0,
+        labels: parse_labels_json(
+            row.try_get::<Option<String>, _>("labels_json")?
+                .unwrap_or_else(|| "[]".to_string()),
+        )?,
+        vars: parse_vars_json(
+            row.try_get::<Option<String>, _>("vars_json")?
+                .unwrap_or_else(|| "{}".to_string()),
+        )?,
+        groups: serde_json::from_str(row.try_get("groups_json")?)?,
+    })
+}
+
+fn decode_record(row: SqliteRow) -> Result<ConnectionRecord> {
+    Ok(ConnectionRecord {
+        name: row.try_get("name")?,
+        data: decode_connection(&row)?,
+        credential: db::device_credential_store::connection_summary(&row)?,
+    })
+}
+
+pub(crate) async fn connection_records() -> Result<Vec<ConnectionRecord>> {
+    let mut query = connection_query(true);
+    let mut rows = query.push(" ORDER BY c.name").build().fetch(db::pool());
+    let mut records = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        records.push(decode_record(row)?);
+    }
+    Ok(records)
+}
+
+pub(crate) async fn connection_record(name: &str) -> Result<Option<ConnectionRecord>> {
+    connection_query(true)
+        .push(" WHERE c.name = ")
+        .push_bind(safe_connection_name(name)?)
+        .build()
         .fetch_optional(db::pool())
         .await?
-        else {
-            return Ok(None);
-        };
-        let groups = load_connection_groups_async(&safe).await?;
-
-        Ok(Some(SavedConnection {
-            host: row.try_get("host")?,
-            credential_id: row.try_get("credential_id")?,
-            port: row
-                .try_get::<Option<i64>, _>("port")?
-                .map(u16::try_from)
-                .transpose()?,
-            connect_timeout_secs: row
-                .try_get::<Option<i64>, _>("connect_timeout_secs")?
-                .map(|value| {
-                    u64::try_from(value)
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or_else(|| anyhow!("connect_timeout_secs must be positive"))
-                })
-                .transpose()?,
-            device_model: row.try_get("device_model")?,
-            software_version: row.try_get("software_version")?,
-            ssh_security: row
-                .try_get::<Option<String>, _>("ssh_security")?
-                .map(|value| parse_ssh_security_profile(&value))
-                .transpose()?,
-            linux_shell_flavor: row
-                .try_get::<Option<String>, _>("linux_shell_flavor")?
-                .map(|value| parse_linux_shell_flavor(&value))
-                .transpose()?,
-            output_encoding: parse_device_encoding(&row.try_get::<String, _>("output_encoding")?)?,
-            device_profile: row.try_get("device_profile")?,
-            enabled: row.try_get::<i64, _>("enabled")? != 0,
-            labels: parse_labels_json(
-                row.try_get::<Option<String>, _>("labels_json")?
-                    .unwrap_or_else(|| "[]".to_string()),
-            )?,
-            vars: parse_vars_json(
-                row.try_get::<Option<String>, _>("vars_json")?
-                    .unwrap_or_else(|| "{}".to_string()),
-            )?,
-            groups,
-        }))
-    })
+        .map(decode_record)
+        .transpose()
 }
 
+pub(crate) async fn find_connection_raw(name: &str) -> Result<Option<SavedConnection>> {
+    connection_query(false)
+        .push(" WHERE c.name = ")
+        .push_bind(safe_connection_name(name)?)
+        .build()
+        .fetch_optional(db::pool())
+        .await?
+        .as_ref()
+        .map(decode_connection)
+        .transpose()
+}
+
+pub(crate) async fn store_connection(name: &str, data: SavedConnection) -> Result<PathBuf> {
+    ConnectionWrite::begin(name).await?.save(name, data).await?;
+    Ok(db::db_path())
+}
+
+#[cfg(test)]
 pub fn save_connection(name: &str, data: &SavedConnection) -> Result<PathBuf> {
-    let safe = safe_connection_name(name)?;
-    persist_connection(&safe, &safe, data)?;
-    Ok(db::db_path())
+    db::run_sync(store_connection(name, data.clone()))
 }
 
-#[cfg(feature = "server")]
-pub fn rename_connection(source: &str, target: &str, data: &SavedConnection) -> Result<PathBuf> {
-    persist_connection(
-        &safe_connection_name(source)?,
-        &safe_connection_name(target)?,
-        data,
-    )?;
-    Ok(db::db_path())
-}
-
-pub fn delete_connection(name: &str) -> Result<bool> {
-    let safe = safe_connection_name(name)?;
-    db::run_sync(async move {
-        let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-        let deleted = sqlx::query_scalar::<_, bool>(
-            "DELETE FROM connections WHERE name = ? RETURNING credential_id IS NOT NULL",
-        )
-        .bind(&safe)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(was_bound) = deleted {
-            db::inventory_catalog::advance(&mut transaction).await?;
-            if was_bound {
-                db::inventory_catalog::advance_credentials(&mut transaction).await?;
-            }
-        }
-        transaction.commit().await?;
-        Ok(deleted.is_some())
+#[cfg(all(test, feature = "server"))]
+pub fn rename_connection(source: &str, target: &str, data: &SavedConnection) -> Result<()> {
+    db::run_sync(async {
+        ConnectionWrite::begin(source)
+            .await?
+            .save(target, data.clone())
+            .await?;
+        Ok(())
     })
 }
 
-pub fn has_saved_password(data: &SavedConnection) -> bool {
-    data.credential_id
-        .as_deref()
-        .and_then(|id| crate::infrastructure::db::device_credential_store::get_credential(id).ok())
-        .is_some_and(|credential| credential.has_password)
-}
-
-pub fn has_saved_enable_password(data: &SavedConnection) -> bool {
-    data.credential_id
-        .as_deref()
-        .and_then(|id| crate::infrastructure::db::device_credential_store::get_credential(id).ok())
-        .is_some_and(|credential| credential.has_enable_password)
+pub async fn delete_connection(name: &str) -> Result<bool> {
+    let safe = safe_connection_name(name)?;
+    let mut transaction = db::begin_catalog_write().await?;
+    let deleted = sqlx::query_scalar::<_, bool>(
+        "DELETE FROM connections WHERE name = ? RETURNING credential_id IS NOT NULL",
+    )
+    .bind(&safe)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if let Some(was_bound) = deleted {
+        db::inventory_catalog::advance(&mut transaction).await?;
+        if was_bound {
+            db::inventory_catalog::advance_credentials(&mut transaction).await?;
+        }
+    }
+    transaction.commit().await?;
+    Ok(deleted.is_some())
 }
 
 pub fn safe_connection_name(raw: &str) -> Result<String> {
@@ -261,57 +268,122 @@ pub enum RenameError {
     Referenced,
 }
 
-fn persist_connection(source: &str, name: &str, data: &SavedConnection) -> Result<()> {
-    validate_persisted_port(data.port)?;
-    validate_persisted_connect_timeout(data.connect_timeout_secs)?;
-    let groups = normalize_name_list(&data.groups)?;
+pub(crate) struct ConnectionWrite {
+    pub(super) transaction: sqlx::Transaction<'static, Sqlite>,
+    source: String,
+    previous: Option<SavedConnection>,
+    revision: Option<i64>,
+}
 
-    let timestamp = now_ms()?;
-    db::run_sync(async move {
-        let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
-        let previous = sqlx::query_as::<_, (i64, Option<String>)>(
-            "SELECT revision, credential_id FROM connections WHERE name = ?",
-        )
-        .bind(source)
-        .fetch_optional(&mut *transaction)
-        .await?;
+impl ConnectionWrite {
+    pub(crate) async fn begin(source: &str) -> Result<Self> {
+        let source = safe_connection_name(source)?;
+        let mut transaction = db::begin_catalog_write().await?;
+        let row = connection_query(false)
+            .push(" WHERE c.name = ")
+            .push_bind(&source)
+            .build()
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let previous = row
+            .as_ref()
+            .map(decode_connection)
+            .transpose()
+            .map_err(|_| anyhow!("Unable to read saved connection"))?;
+        let revision = row
+            .as_ref()
+            .map(|row| row.try_get("revision"))
+            .transpose()?;
+        Ok(Self {
+            transaction,
+            source,
+            previous,
+            revision,
+        })
+    }
+
+    pub(crate) fn previous(&self) -> Option<&SavedConnection> {
+        self.previous.as_ref()
+    }
+
+    pub(crate) async fn credential_id(&mut self, name: &str) -> Result<String> {
+        let name = crate::domain::credential::normalize_credential_name(name)
+            .map_err(|_| device_credential_store::UnknownCredential)?;
+        sqlx::query_scalar("SELECT id FROM device_credentials WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&mut *self.transaction)
+            .await?
+            .ok_or_else(|| device_credential_store::UnknownCredential.into())
+    }
+
+    pub(crate) async fn endpoint_names(&mut self, host: &str, port: u16) -> Result<Vec<String>> {
+        endpoint_names(&mut self.transaction, host, port).await
+    }
+
+    pub(crate) async fn save(
+        self,
+        target: &str,
+        mut data: SavedConnection,
+    ) -> Result<ConnectionRecord> {
+        let Self {
+            mut transaction,
+            source,
+            previous,
+            revision,
+        } = self;
+        let name = safe_connection_name(target)?;
+        validate_persisted_port(data.port)?;
+        validate_persisted_connect_timeout(data.connect_timeout_secs)?;
+        data.groups = normalize_name_list(&data.groups)?;
+        data.labels = normalize_name_list(&data.labels)?;
+        let credential = match data.credential_id.as_deref() {
+            Some(id) => device_credential_store::binding_summary(&mut transaction, id).await?,
+            None => Default::default(),
+        };
         let renamed = source != name;
         if renamed {
             anyhow::ensure!(previous.is_some(), RenameError::NotFound);
-            check_rename(&mut transaction, source, name).await?;
+            check_rename(&mut transaction, &source, &name).await?;
         }
-        let old_groups = sqlx::query_scalar::<_, String>(
-            "SELECT group_name FROM inventory_group_members WHERE connection_name = ? ORDER BY group_name",
-        ).bind(source).fetch_all(&mut *transaction).await?;
-        let rewrite_groups = renamed || old_groups != groups;
-        if rewrite_groups {
+        let old_groups = previous
+            .as_ref()
+            .map(|item| item.groups.as_slice())
+            .unwrap_or_default();
+        let rewrite_groups = renamed || old_groups != data.groups;
+        if rewrite_groups && !old_groups.is_empty() {
             sqlx::query("DELETE FROM inventory_group_members WHERE connection_name = ?")
-                .bind(source)
+                .bind(&source)
                 .execute(&mut *transaction)
                 .await?;
         }
         if renamed {
-            sqlx::query("UPDATE connections SET name = ? WHERE name = ?")
-                .bind(name)
-                .bind(source)
+            let updated = sqlx::query("UPDATE connections SET name = ? WHERE name = ?")
+                .bind(&name)
+                .bind(&source)
                 .execute(&mut *transaction)
                 .await?;
+            anyhow::ensure!(updated.rows_affected() == 1, "incomplete connection rename");
         }
-
-        let revision =
-            upsert_connection_row(&mut transaction, name, data, timestamp, rewrite_groups).await?;
-        if rewrite_groups {
-            insert_memberships(&mut transaction, name, &groups, timestamp).await?;
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let new_revision =
+            upsert_connection_row(&mut transaction, &name, &data, timestamp, rewrite_groups)
+                .await?;
+        if rewrite_groups && !data.groups.is_empty() {
+            insert_memberships(&mut transaction, &name, &data.groups, timestamp).await?;
         }
-        if previous.as_ref().map(|(revision, _)| *revision) != Some(revision) {
+        if revision != Some(new_revision) {
             db::inventory_catalog::advance(&mut transaction).await?;
         }
-        if previous.and_then(|(_, binding)| binding) != data.credential_id {
+        if previous.and_then(|item| item.credential_id) != data.credential_id {
             db::inventory_catalog::advance_credentials(&mut transaction).await?;
         }
         transaction.commit().await?;
-        Ok(())
-    })
+        Ok(ConnectionRecord {
+            name,
+            data,
+            credential,
+        })
+    }
 }
 
 async fn upsert_connection_row(
@@ -364,7 +436,7 @@ async fn upsert_connection_row(
         .bind(stored.output_encoding.to_string())
         .bind(&stored.device_profile)
         .bind(i64::from(stored.enabled))
-        .bind(normalize_labels_json(&stored.labels)?)
+        .bind(serde_json::to_string(&stored.labels)?)
         .bind(normalize_vars_json(stored.vars.clone())?)
         .bind(timestamp)
         .bind(timestamp)
@@ -380,28 +452,30 @@ async fn insert_memberships(
     groups: &[String],
     timestamp: i64,
 ) -> Result<()> {
-    for group_name in groups {
-        sqlx::query(
-            "INSERT INTO inventory_groups (name, description, created_at_ms, updated_at_ms)
-                     VALUES (?, NULL, ?, ?)
-                     ON CONFLICT(name) DO UPDATE SET updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(group_name)
-        .bind(timestamp)
-        .bind(timestamp)
-        .execute(&mut *connection)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO inventory_group_members (group_name, connection_name, created_at_ms)
-                     VALUES (?, ?, ?)",
-        )
-        .bind(group_name)
-        .bind(name)
-        .bind(timestamp)
-        .execute(&mut *connection)
-        .await?;
-    }
+    let names = serde_json::to_string(groups)?;
+    sqlx::query(
+        "INSERT INTO inventory_groups (name, description, created_at_ms, updated_at_ms)
+         SELECT value, NULL, ?, ? FROM json_each(?) WHERE true
+         ON CONFLICT(name) DO UPDATE SET updated_at_ms = excluded.updated_at_ms",
+    )
+    .bind(timestamp)
+    .bind(timestamp)
+    .bind(&names)
+    .execute(&mut *connection)
+    .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO inventory_group_members (group_name, connection_name, created_at_ms)
+         SELECT value, ?, ? FROM json_each(?)",
+    )
+    .bind(name)
+    .bind(timestamp)
+    .bind(names)
+    .execute(&mut *connection)
+    .await?;
+    anyhow::ensure!(
+        inserted.rows_affected() == groups.len() as u64,
+        "incomplete membership update"
+    );
     Ok(())
 }
 
@@ -446,25 +520,6 @@ async fn check_rename(
     Ok(())
 }
 
-fn now_ms() -> Result<i64> {
-    Ok(i64::try_from(
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
-    )?)
-}
-
-async fn load_connection_groups_async(name: &str) -> Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT group_name FROM inventory_group_members WHERE connection_name = ? ORDER BY group_name ASC",
-    )
-    .bind(name)
-    .fetch_all(db::pool())
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| row.get::<String, _>("group_name"))
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -476,14 +531,14 @@ mod tests {
     use crate::infrastructure::db;
     use anyhow::Result;
 
-    #[test]
-    fn list_connections_by_labels_any_matches_saved_labels() -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_connections_by_labels_any_matches_saved_labels() -> Result<()> {
         let _env_guard = db::isolated_test_db();
         db::init_sync()?;
         let left = "conn_store_label_left";
         let right = "conn_store_label_right";
-        let _ = delete_connection(left);
-        let _ = delete_connection(right);
+        delete_connection(left).await?;
+        delete_connection(right).await?;
 
         save_connection(
             left,
@@ -524,7 +579,7 @@ mod tests {
             },
         )?;
 
-        let items = list_connections_by_labels_any(&["edge".to_string(), "qa".to_string()])?;
+        let items = list_connections_by_labels_any(&["edge".to_string(), "qa".to_string()]).await?;
         assert_eq!(items, vec![left.to_string()]);
         assert_eq!(
             load_connection_raw(left)?.output_encoding,
@@ -533,14 +588,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn list_connections_by_groups_any_matches_saved_groups() -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_connections_by_groups_any_matches_saved_groups() -> Result<()> {
         let _env_guard = db::isolated_test_db();
         db::init_sync()?;
         let left = "conn_store_group_left";
         let right = "conn_store_group_right";
-        let _ = delete_connection(left);
-        let _ = delete_connection(right);
+        delete_connection(left).await?;
+        delete_connection(right).await?;
 
         save_connection(
             left,
@@ -581,7 +636,13 @@ mod tests {
             },
         )?;
 
-        let items = list_connections_by_groups_any(&["access".to_string(), "core".to_string()])?;
+        let items = list_connections_by_groups_any(&[
+            "access".into(),
+            " core ".into(),
+            "access".into(),
+            "missing".into(),
+        ])
+        .await?;
         assert_eq!(items, vec![left.to_string(), right.to_string()]);
         Ok(())
     }

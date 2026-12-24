@@ -141,6 +141,8 @@ pub fn task_name_to_operation(name: &str) -> TaskOperation {
     match name {
         "exec" => TaskOperation::Exec,
         "template_execute" => TaskOperation::TemplateExecute,
+        "interactive" => TaskOperation::Interactive,
+        "upload" => TaskOperation::Upload,
         "tx_block" => TaskOperation::TxBlock,
         "tx_workflow" => TaskOperation::TxWorkflow,
         "orchestrate" => TaskOperation::Orchestrate,

@@ -81,8 +81,16 @@ pub(crate) async fn start_device_discovery_run(
     let credential_ids = normalize_names(&request.credential_ids);
     validate_discovery_options(&request, &credential_ids)?;
     for credential_id in &credential_ids {
-        device_credential_store::get_credential(credential_id)
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        device_credential_store::credential_detail(credential_id)
+            .await
+            .map_err(
+                |error| match device_credential_store::CredentialError::classify(error) {
+                    error @ device_credential_store::CredentialError::Missing(_) => {
+                        ApiError::bad_request(error.to_string())
+                    }
+                    _ => ApiError::internal("Unable to read device credential"),
+                },
+            )?;
     }
 
     let total_targets = addresses
@@ -115,17 +123,11 @@ pub(crate) async fn start_device_discovery_run(
     };
     if !device_discovery_store::replace_latest_run(&run)
         .await
-        .map_err(ApiError::from)?
+        .map_err(|_| ApiError::internal("Unable to register discovery run"))?
     {
         return Err(ApiError::conflict(
             "a device discovery run is already active",
         ));
-    }
-    if let Err(error) = task_store::save_task_accepted(&run_id, TaskOperation::DeviceDiscovery) {
-        warn!(
-            "failed to register device discovery task '{}': {}",
-            run_id, error
-        );
     }
     let task_state = state.clone();
     let task_run = run.clone();
@@ -263,7 +265,7 @@ pub(crate) async fn import_device_discovery_run_results(
     }
 
     if response.created + response.updated > 0 {
-        state.inventory_changed("discovery import").await;
+        state.inventory_changed();
     }
     Ok(response)
 }
@@ -330,7 +332,8 @@ async fn execute_discovery_run(
         };
         scanned_targets += 1;
         let host = address.to_string();
-        let existing_connection_name = connection_store::list_connections_by_endpoint(&host, port)?
+        let existing_connection_name = connection_store::list_connections_by_endpoint(&host, port)
+            .await?
             .into_iter()
             .next();
         if probe.is_reachable() {
@@ -669,13 +672,18 @@ async fn import_discovery_result(
     run: &DiscoveryRunRecord,
     item: &crate::interfaces::api::models::ImportDiscoveryResultItem,
 ) -> anyhow::Result<String> {
-    let result = device_discovery_store::get_result(&run.id, item.host.trim(), item.port)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("discovery result not found"))?;
+    let connection_name = connection_store::safe_connection_name(&item.connection_name)?;
+    let mut write = connection_store::ConnectionWrite::begin(&connection_name)
+        .await
+        .map_err(|_| anyhow::anyhow!("Unable to read saved connection"))?;
+    let result =
+        device_discovery_store::import_result(&mut write, &run.id, item.host.trim(), item.port)
+            .await
+            .map_err(|_| anyhow::anyhow!("Unable to read discovery result"))?
+            .ok_or_else(|| anyhow::anyhow!("discovery result not found"))?;
     if result.status != "identified" {
         anyhow::bail!("only identified devices can be imported");
     }
-    let connection_name = connection_store::safe_connection_name(&item.connection_name)?;
     let credential_id = item
         .credential_id
         .as_deref()
@@ -684,39 +692,33 @@ async fn import_discovery_result(
         .map(ToOwned::to_owned)
         .or(result.credential_id.clone())
         .ok_or_else(|| anyhow::anyhow!("device credential is required"))?;
-    device_credential_store::get_credential(&credential_id)?;
-
-    let endpoint_connections =
-        connection_store::list_connections_by_endpoint(&result.host, item.port)?;
+    let endpoint_connections = write
+        .endpoint_names(&result.host, item.port)
+        .await
+        .map_err(|_| anyhow::anyhow!("Unable to check saved endpoint"))?;
     if !endpoint_connections.is_empty() {
         anyhow::bail!(
             "endpoint is already saved as '{}'",
             endpoint_connections.join(", ")
         );
     }
-    let existing = connection_store::load_connection_raw(&connection_name).ok();
+    let existing = write.previous();
     if existing.is_some() && !item.overwrite {
         return Ok("skipped".to_string());
     }
+    let updated = existing.is_some();
     let data = SavedConnection {
         host: Some(result.host.clone()),
         credential_id: Some(credential_id),
         port: Some(item.port),
-        connect_timeout_secs: existing
-            .as_ref()
-            .and_then(|connection| connection.connect_timeout_secs),
+        connect_timeout_secs: existing.and_then(|connection| connection.connect_timeout_secs),
         device_model: result.device_model.clone(),
         software_version: result.software_version.clone(),
-        ssh_security: existing
-            .as_ref()
-            .and_then(|connection| connection.ssh_security),
-        linux_shell_flavor: result.linux_shell_flavor.or_else(|| {
-            existing
-                .as_ref()
-                .and_then(|connection| connection.linux_shell_flavor)
-        }),
+        ssh_security: existing.and_then(|connection| connection.ssh_security),
+        linux_shell_flavor: result
+            .linux_shell_flavor
+            .or_else(|| existing.and_then(|connection| connection.linux_shell_flavor)),
         output_encoding: existing
-            .as_ref()
             .map(|connection| connection.output_encoding)
             .unwrap_or_default(),
         device_profile: result.device_profile.clone(),
@@ -726,7 +728,6 @@ async fn import_discovery_result(
             .clone()
             .unwrap_or_else(|| run.default_labels.clone()),
         vars: existing
-            .as_ref()
             .map(|connection| connection.vars.clone())
             .unwrap_or_else(|| serde_json::json!({})),
         groups: item
@@ -734,19 +735,19 @@ async fn import_discovery_result(
             .clone()
             .unwrap_or_else(|| run.default_groups.clone()),
     };
-    connection_store::save_connection(&connection_name, &data)?;
-    device_discovery_store::upsert_result(&DiscoveryResultRecord {
-        imported_connection_name: Some(connection_name.clone()),
-        updated_at_ms: now_ms(),
-        ..result
-    })
-    .await?;
-    Ok(if existing.is_some() {
-        "updated"
-    } else {
-        "created"
-    }
-    .to_string())
+    device_discovery_store::mark_imported(&mut write, &result, &connection_name)
+        .await
+        .map_err(|_| anyhow::anyhow!("Unable to mark discovery result as imported"))?;
+    write.save(&connection_name, data).await.map_err(|error| {
+        if error.is::<device_credential_store::UnknownCredential>()
+            || error.is::<crate::domain::connection::ConnectionRuleError>()
+        {
+            error
+        } else {
+            anyhow::anyhow!("Unable to persist saved connection")
+        }
+    })?;
+    Ok(if updated { "updated" } else { "created" }.to_string())
 }
 
 pub(crate) async fn require_run(run_id: &str) -> Result<DiscoveryRunRecord, ApiError> {
@@ -996,7 +997,7 @@ async fn record_discovery_task(state: &AppState, run_id: &str) -> anyhow::Result
                 .unwrap_or_else(|| "device discovery was cancelled".to_string())
         }),
     };
-    task_store::save_task_callback(&callback, TaskOperation::DeviceDiscovery)
+    task_store::save_task_callback(&callback, TaskOperation::DeviceDiscovery).await
 }
 
 fn timestamp_rfc3339(timestamp_ms: u64) -> String {
@@ -1009,6 +1010,65 @@ fn timestamp_rfc3339(timestamp_ms: u64) -> String {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn discovery_import_serializes_endpoint_checks_and_rolls_back_result_markers()
+    -> anyhow::Result<()> {
+        use crate::infrastructure::db;
+        use crate::interfaces::api::models::ImportDiscoveryResultItem;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rauto.db");
+        let _guard = db::override_test_db_path(path.clone());
+        db::init().await?;
+        sqlx::raw_sql("INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
+            VALUES ('id1','ops','user','fixture',1,1);
+            INSERT INTO device_discovery_runs(id,status,phase,targets_json,ports_json,credential_ids_json,
+                default_groups_json,default_labels_json,concurrency,tcp_timeout_ms,probe_timeout_secs,total_targets,created_at_ms)
+            VALUES ('run','completed','completed','[]','[]','[]','[]','[]',1,100,1,1,1);
+            INSERT INTO device_discovery_results(run_id,host,port,status,credential_id,updated_at_ms)
+            VALUES ('run','192.0.2.1',22,'identified','id1',1);
+            CREATE TRIGGER fail_save BEFORE INSERT ON connections BEGIN SELECT RAISE(ABORT,'private-detail'); END;")
+            .execute(db::pool()).await?;
+        let run = device_discovery_store::get_run("run").await?.unwrap();
+        let item = ImportDiscoveryResultItem {
+            host: "192.0.2.1".into(),
+            port: 22,
+            connection_name: "edge".into(),
+            credential_id: None,
+            groups: None,
+            labels: None,
+            overwrite: false,
+        };
+        let error = import_discovery_result(&run, &item).await.unwrap_err();
+        assert!(!error.to_string().contains("private-detail"));
+        assert!(
+            device_discovery_store::list_results("run").await?[0]
+                .imported_connection_name
+                .is_none()
+        );
+        sqlx::query("DROP TRIGGER fail_save")
+            .execute(db::pool())
+            .await?;
+        let other = ImportDiscoveryResultItem {
+            connection_name: "other".into(),
+            ..item.clone()
+        };
+        let (first, second) = tokio::join!(
+            import_discovery_result(&run, &item),
+            import_discovery_result(&run, &other)
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        let names = connection_store::list_connections_by_endpoint(&item.host, item.port).await?;
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            device_discovery_store::list_results("run").await?[0]
+                .imported_connection_name
+                .as_ref(),
+            Some(&names[0])
+        );
+        db::close_test_db(&path).await;
+        Ok(())
+    }
 
     async fn spawn_identification_peer(response: Option<&'static [u8]>) -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

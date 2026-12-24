@@ -39,7 +39,7 @@ fn default_probe_timeout() -> u32 {
     10
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DeviceProbeResult {
     pub name: String,
     pub host: String,

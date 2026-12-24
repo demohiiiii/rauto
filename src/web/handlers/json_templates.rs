@@ -1,5 +1,5 @@
 use crate::application::storage;
-use crate::config::content_store;
+use crate::config::content_store::Content;
 use crate::template::renderer::Renderer;
 use crate::web::error::ApiError;
 use crate::web::models::{
@@ -115,7 +115,7 @@ pub async fn list_tx_block_templates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<TemplateMeta>>, ApiError> {
     let _ = state;
-    let items = storage::list_tx_block_templates()?;
+    let items = storage::list_tx_block_templates().await?;
     Ok(Json(items))
 }
 
@@ -124,7 +124,10 @@ pub async fn get_tx_block_template(
     Path(name): Path<String>,
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    let Some(stored) = content_store::load_tx_block_template(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::TxBlock
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request("tx block template not found"));
     };
@@ -140,8 +143,10 @@ pub async fn create_tx_block_template(
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&req.name)?;
     let content = normalize_json_template_content(&req.content)?;
-    let created =
-        content_store::create_tx_block_template(&safe_name, &content).map_err(ApiError::from)?;
+    let created = Content::TxBlock
+        .create(&safe_name, &content)
+        .await
+        .map_err(storage::content_error)?;
     if !created {
         return Err(ApiError::bad_request("tx block template already exists"));
     }
@@ -158,8 +163,10 @@ pub async fn update_tx_block_template(
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
     let content = normalize_json_template_content(&req.content)?;
-    let updated =
-        content_store::update_tx_block_template(&safe_name, &content).map_err(ApiError::from)?;
+    let updated = Content::TxBlock
+        .update(&safe_name, &content)
+        .await
+        .map_err(storage::content_error)?;
     if !updated {
         return Err(ApiError::bad_request("tx block template not found"));
     }
@@ -174,7 +181,10 @@ pub async fn delete_tx_block_template(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    content_store::delete_tx_block_template(&safe_name).map_err(ApiError::from)?;
+    Content::TxBlock
+        .delete(&safe_name)
+        .await
+        .map_err(storage::content_error)?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -182,7 +192,7 @@ pub async fn list_tx_workflow_templates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<TemplateMeta>>, ApiError> {
     let _ = state;
-    let items = storage::list_tx_workflow_templates()?;
+    let items = storage::list_tx_workflow_templates().await?;
     Ok(Json(items))
 }
 
@@ -191,8 +201,10 @@ pub async fn get_tx_workflow_template(
     Path(name): Path<String>,
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    let Some(stored) =
-        content_store::load_tx_workflow_template(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::TxWorkflow
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request("tx workflow template not found"));
     };
@@ -208,8 +220,10 @@ pub async fn preview_tx_workflow_template(
     Json(req): Json<TxWorkflowTemplatePreviewRequest>,
 ) -> Result<Json<TxWorkflowTemplatePreviewResponse>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    let Some(stored) =
-        content_store::load_tx_workflow_template(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::TxWorkflow
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request("tx workflow template not found"));
     };
@@ -226,8 +240,10 @@ pub async fn create_tx_workflow_template(
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&req.name)?;
     let content = normalize_json_template_content(&req.content)?;
-    let created =
-        content_store::create_tx_workflow_template(&safe_name, &content).map_err(ApiError::from)?;
+    let created = Content::TxWorkflow
+        .create(&safe_name, &content)
+        .await
+        .map_err(storage::content_error)?;
     if !created {
         return Err(ApiError::bad_request("tx workflow template already exists"));
     }
@@ -244,8 +260,10 @@ pub async fn update_tx_workflow_template(
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
     let content = normalize_json_template_content(&req.content)?;
-    let updated =
-        content_store::update_tx_workflow_template(&safe_name, &content).map_err(ApiError::from)?;
+    let updated = Content::TxWorkflow
+        .update(&safe_name, &content)
+        .await
+        .map_err(storage::content_error)?;
     if !updated {
         return Err(ApiError::bad_request("tx workflow template not found"));
     }
@@ -260,7 +278,10 @@ pub async fn delete_tx_workflow_template(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    content_store::delete_tx_workflow_template(&safe_name).map_err(ApiError::from)?;
+    Content::TxWorkflow
+        .delete(&safe_name)
+        .await
+        .map_err(storage::content_error)?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -268,7 +289,7 @@ pub async fn list_orchestration_templates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<TemplateMeta>>, ApiError> {
     let _ = state;
-    let items = storage::list_orchestration_templates()?;
+    let items = storage::list_orchestration_templates().await?;
     Ok(Json(items))
 }
 
@@ -277,8 +298,10 @@ pub async fn get_orchestration_template(
     Path(name): Path<String>,
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    let Some(stored) =
-        content_store::load_orchestration_template(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::Orchestration
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request("orchestration template not found"));
     };
@@ -294,8 +317,10 @@ pub async fn create_orchestration_template(
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&req.name)?;
     let content = normalize_json_template_content(&req.content)?;
-    let created = content_store::create_orchestration_template(&safe_name, &content)
-        .map_err(ApiError::from)?;
+    let created = Content::Orchestration
+        .create(&safe_name, &content)
+        .await
+        .map_err(storage::content_error)?;
     if !created {
         return Err(ApiError::bad_request(
             "orchestration template already exists",
@@ -314,8 +339,10 @@ pub async fn update_orchestration_template(
 ) -> Result<Json<TemplateDetail>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
     let content = normalize_json_template_content(&req.content)?;
-    let updated = content_store::update_orchestration_template(&safe_name, &content)
-        .map_err(ApiError::from)?;
+    let updated = Content::Orchestration
+        .update(&safe_name, &content)
+        .await
+        .map_err(storage::content_error)?;
     if !updated {
         return Err(ApiError::bad_request("orchestration template not found"));
     }
@@ -330,7 +357,10 @@ pub async fn delete_orchestration_template(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let safe_name = storage::safe_json_template_name(&name)?;
-    content_store::delete_orchestration_template(&safe_name).map_err(ApiError::from)?;
+    Content::Orchestration
+        .delete(&safe_name)
+        .await
+        .map_err(storage::content_error)?;
     Ok(Json(json!({"ok": true})))
 }
 

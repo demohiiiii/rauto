@@ -1,6 +1,6 @@
 use super::inventory_tests::Client;
 use crate::domain::template::workflow_publication::Publication;
-use crate::infrastructure::db::{self, content_store, workflow_catalog};
+use crate::infrastructure::db::{self, content_store::Content, workflow_catalog};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
@@ -511,7 +511,8 @@ async fn workflow_task_requires_login_and_current_instance_ownership() -> anyhow
     db::task_store::save_task_accepted(
         "agent_task",
         crate::domain::task::TaskOperation::TxWorkflow,
-    )?;
+    )
+    .await?;
     sqlx::query("UPDATE inventory_catalog SET instance_id = 'inst_other'")
         .execute(db::pool())
         .await?;
@@ -581,7 +582,9 @@ async fn setup() -> anyhow::Result<(Client, Value)> {
     )
     .execute(db::pool())
     .await?;
-    content_store::create_tx_workflow_template("report", &source().to_string())?;
+    Content::TxWorkflow
+        .create("report", &source().to_string())
+        .await?;
     assert_eq!(client.get(LIST).await, json!([]));
     let publication: Publication = serde_json::from_str(PUBLICATION)?;
     let (id, revision) = workflow_catalog::set_publication("report", Some(&publication)).await?;
@@ -626,7 +629,9 @@ async fn workflow_invalid_publication_is_atomic_and_private_variables_stay_unres
     let publication = serde_json::from_str(PUBLICATION)?;
     let mut template = source();
     template["blocks"][0]["steps"][0]["run"]["command"] = json!("{{ connection.vars.secret }}");
-    content_store::update_tx_workflow_template("report", &template.to_string())?;
+    Content::TxWorkflow
+        .update("report", &template.to_string())
+        .await?;
     let (_, revision) = workflow_catalog::set_publication("report", Some(&publication)).await?;
     request["workflow_revision"] = json!(revision);
     let result = client.call("POST", PLAN, request, StatusCode::OK).await;
@@ -635,7 +640,9 @@ async fn workflow_invalid_publication_is_atomic_and_private_variables_stay_unres
     assert!(result["plan_id"].is_null());
     assert!(!result.to_string().contains("secret"));
     template["blocks"][0] = json!({"tx_block_template_name":"other"});
-    content_store::update_tx_workflow_template("report", &template.to_string())?;
+    Content::TxWorkflow
+        .update("report", &template.to_string())
+        .await?;
     assert!(
         workflow_catalog::set_publication("report", Some(&publication))
             .await
@@ -727,7 +734,9 @@ async fn workflow_publication_withdraws_edits_and_rejects_stale_versions() -> an
     let publication = serde_json::from_str(PUBLICATION)?;
     let (id, revision) = workflow_catalog::set_publication("report", Some(&publication)).await?;
     assert_eq!(revision, 2);
-    content_store::update_tx_workflow_template("report", &source().to_string())?;
+    Content::TxWorkflow
+        .update("report", &source().to_string())
+        .await?;
     assert_eq!(client.get(LIST).await[0]["workflow_revision"], 2);
     let mut edited = source();
     edited["name"] = json!("changed");
@@ -808,7 +817,7 @@ async fn workflow_plan_rejects_invalid_inputs_and_blocks_unavailable_targets() -
     client
         .call("POST", PLAN, invalid, StatusCode::UNPROCESSABLE_ENTITY)
         .await;
-    db::command_blacklist::add_pattern("internal-model")?;
+    db::command_blacklist::add_pattern("internal-model").await?;
     let blocked = client
         .call("POST", PLAN, request.clone(), StatusCode::OK)
         .await;
@@ -851,7 +860,9 @@ async fn workflow_preview_reports_only_safe_failure_categories() -> anyhow::Resu
         let choice = &mut template["blocks"][0]["steps"][1];
         choice["condition"] = json!(condition);
         choice["then"][0]["run"]["command"] = json!(command);
-        content_store::update_tx_workflow_template("report", &template.to_string())?;
+        Content::TxWorkflow
+            .update("report", &template.to_string())
+            .await?;
         let (_, revision) = workflow_catalog::set_publication("report", Some(&publication)).await?;
         request["workflow_revision"] = json!(revision);
         let response = client

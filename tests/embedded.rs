@@ -130,7 +130,7 @@ async fn run_in_isolated_home() -> anyhow::Result<()> {
         if cancel {
             check_credential_metadata(&client, &base, cookie).await?;
         } else {
-            check_online_restore(&client, &base, cookie).await?;
+            check_online_restore(&client, &base, cookie, &root).await?;
         }
         assert!(root.join("rauto.db").exists());
         assert!(!root.join("config.toml").exists());
@@ -307,6 +307,29 @@ async fn check_credential_metadata(
         assert_eq!(bindings[field], credentials[field]);
     }
     assert_eq!(bindings["credential_catalog_revision"], 2);
+    let catalog = client
+        .get(format!("{base}/api/credentials"))
+        .header(COOKIE, cookie)
+        .header("x-rauto-expected-credential-catalog-revision", "2")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        catalog.headers()["x-rauto-instance-id"],
+        caps["instance_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        catalog.headers()["x-rauto-catalog-epoch"],
+        caps["catalog_epoch"].as_str().unwrap()
+    );
+    assert_eq!(
+        catalog.headers()["x-rauto-credential-catalog-revision"],
+        "2"
+    );
+    let items = catalog.json::<Value>().await?;
+    assert_eq!(items[0]["auth_type"], "agent");
+    assert_eq!(items[0]["id"], created["id"]);
+    assert_eq!(items[0]["connection_count"], 1);
     Ok(())
 }
 
@@ -314,6 +337,7 @@ async fn check_online_restore(
     client: &reqwest::Client,
     base: &str,
     cookie: &str,
+    root: &std::path::Path,
 ) -> anyhow::Result<()> {
     let read = || async {
         client
@@ -326,6 +350,9 @@ async fn check_online_restore(
             .await
     };
     let before = read().await?;
+    let mut payload = vec![0_u8; 150_000];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut payload);
+    std::fs::write(root.join("uploads/fixture"), payload)?;
     let backup = client
         .post(format!("{base}/api/backups"))
         .header(reqwest::header::COOKIE, cookie)
@@ -335,6 +362,20 @@ async fn check_online_restore(
         .error_for_status()?
         .json::<serde_json::Value>()
         .await?;
+    let name = backup["path"].as_str().unwrap();
+    let archive = std::fs::read(root.join("backups").join(name))?;
+    let download = client
+        .get(format!("{base}/api/backups/{name}/download"))
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(download.content_length(), Some(archive.len() as u64));
+    assert_eq!(
+        download.headers()[reqwest::header::CONTENT_TYPE],
+        "application/gzip"
+    );
+    assert!(download.bytes().await?.as_ref() == archive);
     for replace in [false, true] {
         let response = client
             .post(format!("{base}/api/backups/restore"))

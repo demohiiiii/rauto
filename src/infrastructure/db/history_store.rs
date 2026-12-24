@@ -1,12 +1,12 @@
 use crate::infrastructure::db;
 use crate::infrastructure::db::connection_store;
 use anyhow::Result;
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite, sqlite::SqliteRow};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use crate::domain::execution::{HistoryBinding, HistoryEntry};
 
-pub fn save_recording(
+pub async fn save_recording(
     binding: HistoryBinding<'_>,
     operation: &str,
     command_label: &str,
@@ -35,7 +35,7 @@ pub fn save_recording(
     };
 
     let op = slug(operation);
-    let id = format!("{}_{}", ts_ms, op);
+    let id = format!("{ts_ms}_{op}_{}", crate::infrastructure::runtime::new_id());
     let entry = HistoryEntry {
         id: id.clone(),
         ts_ms,
@@ -54,71 +54,62 @@ pub fn save_recording(
         record_level: record_level.to_string(),
         record_path: recording_locator(&id),
     };
-    insert_history_entry(&entry, jsonl)?;
+    insert_history_entry(&entry, jsonl).await?;
     Ok(entry)
 }
 
-pub fn list_history_by_connection_name(name: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
-    let key = connection_store::safe_connection_name(name)?;
-    list_history_by_key(&key, limit)
+pub enum HistoryScope<'scope> {
+    All,
+    Saved(&'scope str),
+    #[cfg(any(feature = "server", test))]
+    Temporary(&'scope str, u16),
 }
 
-pub fn list_history(limit: usize) -> Result<Vec<HistoryEntry>> {
-    db::run_sync(async move {
-        let rows = if limit > 0 {
-            sqlx::query(
-                "SELECT * FROM history_entries WHERE record_jsonl <> '' ORDER BY ts_ms DESC LIMIT ?",
-            )
-            .bind(limit as i64)
-            .fetch_all(db::pool())
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT * FROM history_entries WHERE record_jsonl <> '' ORDER BY ts_ms DESC",
-            )
-            .fetch_all(db::pool())
-            .await?
-        };
-        Ok(rows.into_iter().map(row_to_history_entry).collect())
-    })
+const METADATA: &str = "id, ts_ms, connection_key, connection_name, host, port, username,
+    device_profile, operation, command_label, mode, record_level, record_path";
+
+fn restrict_connection(query: &mut QueryBuilder<Sqlite>, name: &str) -> Result<()> {
+    query
+        .push(" AND connection_name IS NOT NULL AND connection_key = ")
+        .push_bind(connection_store::safe_connection_name(name)?);
+    Ok(())
 }
 
-#[cfg(any(feature = "server", test))]
-pub fn list_history_by_temporary_device(
-    host: &str,
-    port: u16,
-    limit: usize,
-) -> Result<Vec<HistoryEntry>> {
-    let host = host.trim().to_string();
-    db::run_sync(async move {
-        let sql = if limit > 0 {
-            "SELECT * FROM history_entries WHERE connection_name IS NULL AND TRIM(host) = ? COLLATE NOCASE AND port = ? AND record_jsonl <> '' ORDER BY ts_ms DESC LIMIT ?"
-        } else {
-            "SELECT * FROM history_entries WHERE connection_name IS NULL AND TRIM(host) = ? COLLATE NOCASE AND port = ? AND record_jsonl <> '' ORDER BY ts_ms DESC"
-        };
-        let rows = if limit > 0 {
-            sqlx::query(sql)
-                .bind(&host)
-                .bind(i64::from(port))
-                .bind(limit as i64)
-                .fetch_all(db::pool())
-                .await?
-        } else {
-            sqlx::query(sql)
-                .bind(&host)
-                .bind(i64::from(port))
-                .fetch_all(db::pool())
-                .await?
-        };
-        Ok(rows.into_iter().map(row_to_history_entry).collect())
-    })
+pub async fn list_history(scope: HistoryScope<'_>, limit: usize) -> Result<Vec<HistoryEntry>> {
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+    query
+        .push(METADATA)
+        .push(" FROM history_entries WHERE record_jsonl <> ''");
+    match scope {
+        HistoryScope::All => {}
+        HistoryScope::Saved(name) => restrict_connection(&mut query, name)?,
+        #[cfg(any(feature = "server", test))]
+        HistoryScope::Temporary(host, port) => {
+            query
+                .push(" AND connection_name IS NULL AND TRIM(host) = ")
+                .push_bind(host.trim())
+                .push(" COLLATE NOCASE AND port = ")
+                .push_bind(i64::from(port));
+        }
+    }
+    query.push(" ORDER BY ts_ms DESC, id DESC");
+    if limit > 0 {
+        query
+            .push(" LIMIT ")
+            .push_bind(i64::try_from(limit).unwrap_or(i64::MAX));
+    }
+    query
+        .build()
+        .try_map(row_to_history_entry)
+        .fetch_all(db::pool())
+        .await
+        .map_err(Into::into)
 }
 
 #[cfg(any(feature = "server", test))]
-pub fn list_history_devices() -> Result<Vec<HistoryEntry>> {
-    db::run_sync(async move {
-        let rows = sqlx::query(
-            r#"
+pub async fn list_history_devices() -> Result<Vec<HistoryEntry>> {
+    sqlx::query(
+        r#"
             SELECT id, ts_ms, connection_key, connection_name, host, port, username,
                    device_profile, operation, command_label, mode, record_level, record_path
             FROM (
@@ -140,140 +131,47 @@ pub fn list_history_devices() -> Result<Vec<HistoryEntry>> {
             WHERE device_rank = 1
             ORDER BY ts_ms DESC, id DESC
             "#,
-        )
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows.into_iter().map(row_to_history_entry).collect())
-    })
+    )
+    .try_map(row_to_history_entry)
+    .fetch_all(db::pool())
+    .await
+    .map_err(Into::into)
 }
 
-pub fn find_history(
+pub async fn recording(
     connection_name: Option<&str>,
     id: Option<&str>,
-) -> Result<Option<HistoryEntry>> {
-    let connection_key = connection_name
-        .map(connection_store::safe_connection_name)
-        .transpose()?;
-    let safe_id = id.map(slug).filter(|value| !value.is_empty());
-    if id.is_some() && safe_id.is_none() {
+) -> Result<Option<(HistoryEntry, String)>> {
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+    query
+        .push(METADATA)
+        .push(", record_jsonl FROM history_entries WHERE record_jsonl <> ''");
+    if let Some(name) = connection_name {
+        restrict_connection(&mut query, name)?;
+    }
+    if let Some(id) = id {
+        query.push(" AND id = ").push_bind(id);
+    } else {
+        query.push(" ORDER BY ts_ms DESC, id DESC LIMIT 1");
+    }
+    let Some(row) = query.build().fetch_optional(db::pool()).await? else {
         return Ok(None);
+    };
+    let jsonl = row.try_get("record_jsonl")?;
+    Ok(Some((row_to_history_entry(row)?, jsonl)))
+}
+
+pub async fn delete_history(connection_name: Option<&str>, id: &str) -> Result<bool> {
+    let mut query = QueryBuilder::<Sqlite>::new("DELETE FROM history_entries WHERE id = ");
+    query.push_bind(id);
+    if let Some(name) = connection_name {
+        restrict_connection(&mut query, name)?;
     }
-
-    db::run_sync(async move {
-        let row = match (connection_key, safe_id) {
-            (Some(key), Some(id)) => sqlx::query(
-                "SELECT * FROM history_entries WHERE connection_key = ? AND id = ? AND record_jsonl <> ''",
-            )
-            .bind(key)
-            .bind(id)
-            .fetch_optional(db::pool())
-            .await?,
-            (Some(key), None) => sqlx::query(
-                "SELECT * FROM history_entries WHERE connection_key = ? AND record_jsonl <> '' ORDER BY ts_ms DESC LIMIT 1",
-            )
-            .bind(key)
-            .fetch_optional(db::pool())
-            .await?,
-            (None, Some(id)) => sqlx::query(
-                "SELECT * FROM history_entries WHERE id = ? AND record_jsonl <> ''",
-            )
-            .bind(id)
-            .fetch_optional(db::pool())
-            .await?,
-            (None, None) => sqlx::query(
-                "SELECT * FROM history_entries WHERE record_jsonl <> '' ORDER BY ts_ms DESC LIMIT 1",
-            )
-            .fetch_optional(db::pool())
-            .await?,
-        };
-        Ok(row.map(row_to_history_entry))
-    })
+    Ok(query.build().execute(db::pool()).await?.rows_affected() > 0)
 }
 
-pub fn delete_history_by_connection_name(name: &str, id: &str) -> Result<bool> {
-    let key = connection_store::safe_connection_name(name)?;
-    delete_history_by_key(&key, id)
-}
-
-pub fn delete_history(id: &str) -> Result<bool> {
-    let safe_id = slug(id);
-    if safe_id.is_empty() {
-        return Ok(false);
-    }
-
-    db::run_sync(async move {
-        let deleted = sqlx::query("DELETE FROM history_entries WHERE id = ?")
-            .bind(&safe_id)
-            .execute(db::pool())
-            .await?
-            .rows_affected()
-            > 0;
-        Ok(deleted)
-    })
-}
-
-pub fn delete_history_by_key(key: &str, id: &str) -> Result<bool> {
-    let safe_id = slug(id);
-    if safe_id.is_empty() {
-        return Ok(false);
-    }
-
-    db::run_sync(async {
-        let deleted =
-            sqlx::query("DELETE FROM history_entries WHERE connection_key = ? AND id = ?")
-                .bind(key)
-                .bind(&safe_id)
-                .execute(db::pool())
-                .await?
-                .rows_affected()
-                > 0;
-        Ok(deleted)
-    })
-}
-
-pub fn list_history_by_key(key: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
-    db::run_sync(async move {
-        let sql = if limit > 0 {
-            "SELECT * FROM history_entries WHERE connection_key = ? AND record_jsonl <> '' ORDER BY ts_ms DESC LIMIT ?"
-        } else {
-            "SELECT * FROM history_entries WHERE connection_key = ? AND record_jsonl <> '' ORDER BY ts_ms DESC"
-        };
-        let rows = if limit > 0 {
-            sqlx::query(sql)
-                .bind(key)
-                .bind(limit as i64)
-                .fetch_all(db::pool())
-                .await?
-        } else {
-            sqlx::query(sql).bind(key).fetch_all(db::pool()).await?
-        };
-        Ok(rows.into_iter().map(row_to_history_entry).collect())
-    })
-}
-
-pub fn load_recording_jsonl(id: &str) -> Result<Option<String>> {
-    let safe_id = slug(id);
-    if safe_id.is_empty() {
-        return Ok(None);
-    }
-
-    db::run_sync(async move {
-        let row = sqlx::query("SELECT record_jsonl FROM history_entries WHERE id = ?")
-            .bind(&safe_id)
-            .fetch_optional(db::pool())
-            .await?;
-        Ok(row.and_then(|row| {
-            let jsonl = row.get::<String, _>("record_jsonl");
-            if jsonl.is_empty() { None } else { Some(jsonl) }
-        }))
-    })
-}
-
-fn insert_history_entry(entry: &HistoryEntry, jsonl: &str) -> Result<()> {
-    let entry = entry.clone();
-    let record_jsonl = jsonl.to_string();
-    db::run_sync(async move {
-        sqlx::query(
+async fn insert_history_entry(entry: &HistoryEntry, jsonl: &str) -> Result<()> {
+    sqlx::query(
             r#"
             INSERT INTO history_entries (
                 id, ts_ms, connection_key, connection_name, host, port, username,
@@ -294,29 +192,28 @@ fn insert_history_entry(entry: &HistoryEntry, jsonl: &str) -> Result<()> {
         .bind(&entry.mode)
         .bind(&entry.record_level)
         .bind(&entry.record_path)
-        .bind(&record_jsonl)
+        .bind(jsonl)
         .execute(db::pool())
         .await?;
-        Ok(())
-    })
+    Ok(())
 }
 
-fn row_to_history_entry(row: sqlx::sqlite::SqliteRow) -> HistoryEntry {
-    HistoryEntry {
-        id: row.get("id"),
-        ts_ms: row.get::<i64, _>("ts_ms") as u128,
-        connection_key: row.get("connection_key"),
-        connection_name: row.get("connection_name"),
-        host: row.get("host"),
-        port: row.get::<i64, _>("port") as u16,
-        username: row.get("username"),
-        device_profile: row.get("device_profile"),
-        operation: row.get("operation"),
-        command_label: row.get("command_label"),
-        mode: row.get("mode"),
-        record_level: row.get("record_level"),
-        record_path: row.get("record_path"),
-    }
+fn row_to_history_entry(row: SqliteRow) -> sqlx::Result<HistoryEntry> {
+    Ok(HistoryEntry {
+        id: row.try_get("id")?,
+        ts_ms: u128::from(row.try_get::<u64, _>("ts_ms")?),
+        connection_key: row.try_get("connection_key")?,
+        connection_name: row.try_get("connection_name")?,
+        host: row.try_get("host")?,
+        port: row.try_get("port")?,
+        username: row.try_get("username")?,
+        device_profile: row.try_get("device_profile")?,
+        operation: row.try_get("operation")?,
+        command_label: row.try_get("command_label")?,
+        mode: row.try_get("mode")?,
+        record_level: row.try_get("record_level")?,
+        record_path: row.try_get("record_path")?,
+    })
 }
 
 fn recording_locator(id: &str) -> String {
@@ -375,7 +272,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn temporary_connection_recordings_are_available_in_global_history() {
         let (guard, path) = setup_test_db("temporary").await;
         let entry = save_recording(
@@ -392,16 +289,21 @@ mod tests {
             "key-events-only",
             r#"{"ts_ms":1,"event":{"kind":"raw_chunk","data":"ok"}}"#,
         )
+        .await
         .expect("save temporary connection history");
 
         assert!(entry.connection_name.is_none());
         assert!(entry.connection_key.starts_with("adhoc_"));
-        let history = list_history(10).expect("list global history");
+        let history = list_history(HistoryScope::All, 10)
+            .await
+            .expect("list global history");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, entry.id);
         assert_eq!(
-            load_recording_jsonl(&entry.id)
+            recording(None, Some(&entry.id))
+                .await
                 .expect("load recording")
+                .map(|(_, jsonl)| jsonl)
                 .as_deref(),
             Some(r#"{"ts_ms":1,"event":{"kind":"raw_chunk","data":"ok"}}"#)
         );
@@ -420,6 +322,7 @@ mod tests {
             "key-events-only",
             r#"{"ts_ms":2,"event":{"kind":"raw_chunk","data":"ok"}}"#,
         )
+        .await
         .expect("save second temporary connection history");
         let saved = save_recording(
             HistoryBinding {
@@ -435,18 +338,47 @@ mod tests {
             "key-events-only",
             r#"{"ts_ms":3,"event":{"kind":"raw_chunk","data":"ok"}}"#,
         )
+        .await
         .expect("save saved connection history");
 
-        let temporary_history = list_history_by_temporary_device("192.0.2.20", 22, 10)
+        let temporary_history = list_history(HistoryScope::Temporary("192.0.2.20", 22), 10)
+            .await
             .expect("list history for one temporary device");
         assert_eq!(temporary_history.len(), 1);
         assert_eq!(temporary_history[0].id, entry.id);
 
-        let devices = list_history_devices().expect("list history devices");
+        let devices = list_history_devices().await.expect("list history devices");
         assert_eq!(devices.len(), 3);
         assert!(devices.iter().any(|device| device.id == entry.id));
         assert!(devices.iter().any(|device| device.id == other_temporary.id));
         assert!(devices.iter().any(|device| device.id == saved.id));
+
+        assert!(
+            recording(Some(&entry.connection_key), Some(&entry.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !delete_history(Some(&entry.connection_key), &entry.id)
+                .await
+                .unwrap()
+        );
+        assert!(!delete_history(Some("other"), &saved.id).await.unwrap());
+        let wrong = saved.id.replacen('_', ".", 1);
+        assert!(!delete_history(None, &wrong).await.unwrap());
+        assert!(recording(None, Some(&wrong)).await.unwrap().is_none());
+        assert_eq!(
+            recording(Some("edge-saved"), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .id,
+            saved.id
+        );
+        assert!(delete_history(Some("edge-saved"), &saved.id).await.unwrap());
+        assert!(recording(None, Some(&saved.id)).await.unwrap().is_none());
 
         cleanup_test_db(guard, &path).await;
     }

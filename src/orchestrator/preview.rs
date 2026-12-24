@@ -4,27 +4,33 @@ use crate::application::options::ConnectionDefaults;
 use crate::domain::orchestration::{RenderedOrchestrationWorkflow, job_name};
 use anyhow::{Context, Result, bail};
 
-pub(crate) fn preview_plan_commands(
-    plan: &OrchestrationPlan,
+pub(crate) async fn preview_plan_commands(
+    plan: &super::ResolvedPlan,
     opts: &ConnectionDefaults,
 ) -> Result<Vec<RenderedOrchestrationWorkflow>> {
-    preview_with_connections(plan, |stage, job| {
-        targets::resolve_job_targets(stage, job)?
-            .iter()
-            .map(|target| targets::resolve_target_connection(opts, target))
-            .collect()
+    preview_with_connections(&plan.0, |job| async move {
+        let mut connections = Vec::with_capacity(job.targets.len());
+        for target in targets::job_targets(job) {
+            connections.push(targets::resolve_target_connection(opts, &target).await?);
+        }
+        Ok(connections)
     })
+    .await
 }
 
-fn preview_with_connections(
-    plan: &OrchestrationPlan,
-    mut resolve: impl FnMut(&str, &OrchestrationJob) -> Result<Vec<EffectiveConnection>>,
-) -> Result<Vec<RenderedOrchestrationWorkflow>> {
+async fn preview_with_connections<'plan, Connections>(
+    plan: &'plan OrchestrationPlan,
+    mut resolve: impl FnMut(&'plan OrchestrationJob) -> Connections,
+) -> Result<Vec<RenderedOrchestrationWorkflow>>
+where
+    Connections: Future<Output = Result<Vec<EffectiveConnection>>>,
+{
     let mut previews = Vec::new();
     for (stage_index, stage) in plan.stages.iter().enumerate() {
         for (job_index, job) in stage.jobs.iter().enumerate() {
             let name = job_name(job, job_index);
-            let connections = resolve(&stage.name, job)
+            let connections = resolve(job)
+                .await
                 .with_context(|| format!("stage '{}' job '{}'", stage.name, name))?;
             if connections.is_empty() {
                 bail!("stage '{}' job '{}' has no targets", stage.name, name);
@@ -32,6 +38,7 @@ fn preview_with_connections(
             let OrchestrationAction::TxWorkflow(action) = &job.action;
             for connection in connections {
                 let workflow = template_resolver::load_workflow_preview(action, &connection)
+                    .await
                     .with_context(|| {
                         format!(
                             "stage '{}' job '{}' target '{}'",
@@ -67,8 +74,9 @@ mod tests {
     fn connection(host: &str) -> EffectiveConnection {
         EffectiveConnection {
             engine: crate::Engine::default(),
+            saved: None,
             connection_name: Some(host.into()),
-            #[cfg(feature = "cli")]
+            keep_alive: None,
             credential_id: None,
             host: host.into(),
             username: "admin".into(),
@@ -83,7 +91,6 @@ mod tests {
             device_profile: "linux".into(),
             vars: json!({}),
             force_autodetect: false,
-            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         }
     }
@@ -116,12 +123,13 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn preview_expands_each_target_with_matching_rollbacks_and_redacted_prompts() {
+    #[tokio::test]
+    async fn preview_expands_each_target_with_matching_rollbacks_and_redacted_prompts() {
         let plan = plan();
-        let previews = preview_with_connections(&plan, |_, _| {
+        let previews = preview_with_connections(&plan, async |_| {
             Ok(vec![connection("device-a"), connection("device-b")])
         })
+        .await
         .unwrap();
         assert_eq!(previews.len(), 2);
         let first = serde_json::to_value(&previews[0]).unwrap();
@@ -160,8 +168,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn preview_keeps_block_local_controls_in_one_transaction_for_each_target() {
+    #[tokio::test]
+    async fn preview_keeps_block_local_controls_in_one_transaction_for_each_target() {
         let block = json!({
         "name":"one-block", "rollback_policy":"per_step", "fail_fast":true, "steps":[
             {"kind":"loop", "iterations":"vars.addresses", "item_variable":"ip", "steps":[
@@ -181,9 +189,10 @@ mod tests {
                 &json!({"vars":{"addresses":["192.0.2.1", "192.0.2.2"]}}),
             )
             .unwrap();
-        let previews = preview_with_connections(&plan, |_, _| {
+        let previews = preview_with_connections(&plan, async |_| {
             Ok(vec![connection("device-a"), connection("device-b")])
         })
+        .await
         .unwrap();
         let first = serde_json::to_value(&previews[0]).unwrap();
         let second = serde_json::to_value(&previews[1]).unwrap();
@@ -209,13 +218,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn preview_reports_unresolved_targets_and_invalid_workflows_with_context() {
+    #[tokio::test]
+    async fn preview_reports_unresolved_targets_and_invalid_workflows_with_context() {
         let plan = plan();
-        let error = preview_with_connections(&plan, |_, _| Ok(vec![])).unwrap_err();
-        assert!(error.to_string().contains("addresses"));
-        let error = preview_with_connections(&plan, |_, _| anyhow::bail!("credential unavailable"))
+        let error = preview_with_connections(&plan, async |_| Ok(vec![]))
+            .await
             .unwrap_err();
+        assert!(error.to_string().contains("addresses"));
+        let error =
+            preview_with_connections(&plan, async |_| anyhow::bail!("credential unavailable"))
+                .await
+                .unwrap_err();
         assert!(format!("{error:#}").contains("deploy"));
         assert!(format!("{error:#}").contains("credential unavailable"));
         let mut invalid = plan;
@@ -224,7 +237,8 @@ mod tests {
             "name":"invalid", "rollback_policy":"none", "fail_fast":true,
             "steps":[{"run":{"kind":"command", "mode":"User", "command":""}}]
         }]}));
-        let error = preview_with_connections(&invalid, |_, _| Ok(vec![connection("device-a")]))
+        let error = preview_with_connections(&invalid, async |_| Ok(vec![connection("device-a")]))
+            .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("target 'device-a'"));
     }

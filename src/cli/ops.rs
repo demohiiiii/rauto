@@ -3,11 +3,9 @@ use crate::cli::{
     InventoryGroupCommands, ProfileCommands,
 };
 use crate::config::connection_import::{self, ConnectionImportReport};
-use crate::config::connection_store::{
-    self, delete_connection, list_connections, load_connection_raw,
-};
+use crate::config::connection_store::{self, delete_connection};
 use crate::config::device_credential_import::{self, DeviceCredentialImportReport};
-use crate::config::{command_blacklist, content_store, inventory_store, template_loader};
+use crate::config::{command_blacklist, content_store::Content, inventory_store, template_loader};
 use crate::device::DeviceClient;
 use anyhow::{Context, Result, anyhow};
 use rneter::session::DetectRequest;
@@ -126,16 +124,14 @@ pub(crate) async fn run_profile_command(
 ) -> Result<()> {
     match cmd {
         ProfileCommands::List => {
-            let mut profiles = template_loader::list_available_profiles()?;
-            profiles.sort();
-            profiles.dedup();
+            let profiles = template_loader::list_available_profiles().await?;
             println!("Available Device Profiles (builtin + custom):");
             for p in profiles {
                 println!("- {}", p);
             }
         }
         ProfileCommands::Autodetect { verbose } => {
-            let conn = crate::resolve_effective_connection(global_opts)?;
+            let conn = crate::resolve_effective_connection(global_opts).await?;
             let request = DetectRequest::new_with_auth(
                 conn.username.clone(),
                 conn.host.clone(),
@@ -150,7 +146,7 @@ pub(crate) async fn run_profile_command(
             let report = autodetect_with_templates_and_context(
                 request,
                 context,
-                template_loader::autodetect_template_definitions()?,
+                template_loader::autodetect_template_definitions().await?,
             )
             .await?;
             let policy = DetectConnectPolicy::default();
@@ -181,7 +177,7 @@ pub(crate) async fn run_profile_command(
             }
 
             let safe_name = name.trim().trim_end_matches(".toml");
-            let stored = content_store::load_custom_profile(safe_name)?;
+            let stored = Content::Profile.load(safe_name).await?;
             let Some(stored) = stored else {
                 return Err(anyhow!("profile '{}' not found", name));
             };
@@ -224,17 +220,13 @@ pub(crate) async fn run_profile_command(
 
             profile.name = normalized.to_string();
             let content = toml::to_string_pretty(&profile)?;
-            let exists = content_store::load_custom_profile(normalized)?.is_some();
-            if exists && !overwrite {
+            if overwrite {
+                Content::Profile.upsert(normalized, &content).await?;
+            } else if !Content::Profile.create(normalized, &content).await? {
                 return Err(anyhow!(
                     "Target profile already exists: {} (use --overwrite to replace)",
                     normalized
                 ));
-            }
-            if exists {
-                content_store::update_custom_profile(normalized, &content)?;
-            } else {
-                content_store::create_custom_profile(normalized, &content)?;
             }
             println!("Copied built-in profile '{}' to '{}'", source, normalized);
         }
@@ -250,7 +242,7 @@ pub(crate) async fn run_profile_command(
                     name
                 ));
             }
-            let deleted = content_store::delete_custom_profile(safe_name)?;
+            let deleted = Content::Profile.delete(safe_name).await?;
             if !deleted {
                 return Err(anyhow!("Custom profile not found: {}", safe_name));
             }
@@ -294,10 +286,8 @@ pub(crate) async fn run_device_command(
 ) -> Result<()> {
     match cmd {
         DeviceCommands::Test => {
-            let conn = crate::resolve_autodetect_connection(crate::resolve_effective_connection(
-                global_opts,
-            )?)
-            .await?;
+            let conn = crate::resolve_effective_connection(global_opts).await?;
+            let conn = crate::resolve_autodetect_connection(conn).await?;
             let handler = template_loader::load_device_profile_for_connection(
                 &conn.device_profile,
                 conn.linux_shell_flavor,
@@ -329,7 +319,7 @@ pub(crate) async fn run_device_command(
                 None,
             )
             .await?;
-            crate::maybe_save_connection_profile(global_opts, &conn)?;
+            crate::maybe_save_connection_profile(global_opts, &conn).await?;
             println!(
                 "Connection OK: {}@{}:{} ({}, ssh_security={}, linux_shell_flavor={})",
                 conn.username,
@@ -343,33 +333,37 @@ pub(crate) async fn run_device_command(
             );
         }
         DeviceCommands::List { json } => {
-            let names = list_connections()?;
             if json {
-                let output = names
-                    .iter()
-                    .map(|name| connection_show_output(name))
-                    .collect::<Result<Vec<_>>>()?;
+                let output = connection_store::connection_records()
+                    .await?
+                    .into_iter()
+                    .map(connection_show_output)
+                    .collect::<Vec<_>>();
                 println!("{}", serde_json::to_string_pretty(&output)?);
-            } else if names.is_empty() {
-                println!("-");
             } else {
+                let names = connection_store::list_connections().await?;
+                if names.is_empty() {
+                    println!("-");
+                }
                 for name in names {
                     println!("- {}", name);
                 }
             }
         }
         DeviceCommands::Show { name, json } => {
-            let safe = connection_store::safe_connection_name(&name)?;
-            let output = connection_show_output(&safe)?;
+            let record = connection_store::connection_record(&name)
+                .await?
+                .ok_or_else(|| anyhow!("saved connection '{name}' not found"))?;
+            let output = connection_show_output(record);
             if json {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
-                println!("# saved device: {}", safe);
+                println!("# saved device: {}", output.name);
                 println!("{}", toml::to_string_pretty(&output)?);
             }
         }
         DeviceCommands::Delete { name } => {
-            let deleted = delete_connection(&name)?;
+            let deleted = delete_connection(&name).await?;
             if deleted {
                 println!("Deleted saved device '{}'", name);
             } else {
@@ -377,12 +371,12 @@ pub(crate) async fn run_device_command(
             }
         }
         DeviceCommands::Add { name } => {
-            let conn = crate::resolve_effective_connection(global_opts)?;
-            let path = crate::save_named_connection(&name, &conn)?;
+            let conn = crate::resolve_effective_connection(global_opts).await?;
+            let path = crate::save_named_connection(&name, &conn).await?;
             println!("Saved device '{}' to '{}'", name, path.to_string_lossy());
         }
         DeviceCommands::Import { file, json } => {
-            let report = connection_import::import_connections_from_path(&file)?;
+            let report = connection_import::import_connections_from_path(&file).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -403,12 +397,15 @@ pub(crate) async fn run_device_command(
     Ok(())
 }
 
-pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
+pub(crate) async fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
     use crate::config::device_credential_store as credentials;
+    use credentials::CredentialError;
 
     match cmd {
         CredentialCommands::List { json } => {
-            let items = credentials::list_credentials()?;
+            let items = credentials::list_credentials()
+                .await
+                .map_err(CredentialError::classify)?;
             let output = items
                 .into_iter()
                 .map(|item| CredentialCliOutput::from_meta(item, Vec::new()))
@@ -432,9 +429,10 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
             }
         }
         CredentialCommands::Show { selector, json } => {
-            let item = resolve_credential_selector(&selector)?;
-            let references = credentials::referencing_connections(&item.id)?;
-            let output = CredentialCliOutput::from_meta(item, references);
+            let record = credentials::select_credential(&selector)
+                .await
+                .map_err(CredentialError::classify)?;
+            let output = CredentialCliOutput::from_meta(record.meta, record.references);
             if json {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
@@ -482,7 +480,7 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
             } else {
                 (false, None)
             };
-            let item = credentials::create_credential(&credentials::DeviceCredentialInput {
+            let item = credentials::create(&credentials::DeviceCredentialInput {
                 name,
                 username,
                 auth_type,
@@ -492,8 +490,10 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
                 passphrase,
                 enable_enabled,
                 enable_password,
-            })?;
-            let output = CredentialCliOutput::from_meta(item, Vec::new());
+            })
+            .await
+            .map_err(CredentialError::classify)?;
+            let output = CredentialCliOutput::from_meta(item.meta, item.references);
             if json {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
@@ -514,7 +514,10 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
             disable_enable,
             json,
         } => {
-            let current = resolve_credential_selector(&selector)?;
+            let record = credentials::select_credential(&selector)
+                .await
+                .map_err(CredentialError::classify)?;
+            let current = record.meta;
 
             let has_explicit_update = name.is_some()
                 || login_username.is_some()
@@ -576,8 +579,10 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
                 }
             };
 
-            let item = credentials::update_credential(&current.id, &input)?;
-            let output = CredentialCliOutput::from_meta(item, Vec::new());
+            let item = credentials::update(&current.id, Some(record.revision), &input)
+                .await
+                .map_err(CredentialError::classify)?;
+            let output = CredentialCliOutput::from_meta(item.meta, item.references);
             if json {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
@@ -585,7 +590,7 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
             }
         }
         CredentialCommands::Import { file, json } => {
-            let report = device_credential_import::import_credentials_from_path(&file)?;
+            let report = device_credential_import::import_credentials_from_path(&file).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -599,30 +604,17 @@ pub(crate) fn run_credential_command(cmd: CredentialCommands) -> Result<()> {
             }
         }
         CredentialCommands::Delete { selector } => {
-            let item = resolve_credential_selector(&selector)?;
-            let references = credentials::referencing_connections(&item.id)?;
-            if !references.is_empty() {
-                return Err(anyhow!(
-                    "device credential '{}' is referenced by connections: {}",
-                    item.name,
-                    references.join(", ")
-                ));
-            }
-            credentials::delete_credential(&item.id)?;
-            println!("Deleted device credential '{}'", item.name);
+            let record = credentials::select_credential(&selector)
+                .await
+                .map_err(CredentialError::classify)?;
+            credentials::delete(&record.meta.id, Some(record.revision))
+                .await
+                .map_err(CredentialError::classify)?;
+            println!("Deleted device credential '{}'", record.meta.name);
         }
     }
 
     Ok(())
-}
-
-fn resolve_credential_selector(
-    selector: &str,
-) -> Result<crate::config::device_credential_store::DeviceCredentialMeta> {
-    crate::config::device_credential_store::find_credential_by_name(selector).or_else(|_| {
-        crate::config::device_credential_store::get_credential(selector)
-            .map_err(|_| anyhow!("device credential '{}' not found", selector))
-    })
 }
 
 fn prompt_required(label: &str, default: Option<&str>) -> Result<String> {
@@ -704,10 +696,10 @@ fn enable_presence(item: &CredentialCliOutput) -> &'static str {
     }
 }
 
-pub(crate) fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
+pub(crate) async fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
     match cmd {
         BlacklistCommands::List => {
-            let patterns = command_blacklist::list_patterns()?;
+            let patterns = command_blacklist::list_patterns().await?;
             if patterns.is_empty() {
                 println!("-");
             } else {
@@ -721,7 +713,7 @@ pub(crate) fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
             );
         }
         BlacklistCommands::Add { pattern } => {
-            let (added, path) = command_blacklist::add_pattern(&pattern)?;
+            let (added, path) = command_blacklist::add_pattern(&pattern).await?;
             if added {
                 println!(
                     "Added blacklist pattern '{}' to '{}'",
@@ -733,7 +725,7 @@ pub(crate) fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
             }
         }
         BlacklistCommands::Delete { pattern } => {
-            let deleted = command_blacklist::delete_pattern(&pattern)?;
+            let deleted = command_blacklist::delete_pattern(&pattern).await?;
             if deleted {
                 println!("Deleted blacklist pattern '{}'", pattern);
             } else {
@@ -741,7 +733,7 @@ pub(crate) fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
             }
         }
         BlacklistCommands::Check { command } => {
-            if let Some(blocked) = command_blacklist::find_blocked_command(&command)? {
+            if let Some(blocked) = command_blacklist::find_blocked_command(&command).await? {
                 println!(
                     "blocked: pattern='{}' command='{}'",
                     blocked.pattern, blocked.command
@@ -755,22 +747,19 @@ pub(crate) fn run_blacklist_command(cmd: BlacklistCommands) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_inventory_command(cmd: InventoryCommands) -> Result<()> {
-    use crate::infrastructure::db::{
-        self,
-        inventory_catalog::{CatalogRotation, rotate},
-    };
+pub(crate) async fn run_inventory_command(cmd: InventoryCommands) -> Result<()> {
+    use crate::infrastructure::db::inventory_catalog::{CatalogRotation, rotate};
     match cmd {
-        InventoryCommands::Group(cmd) => run_inventory_group_command(cmd),
-        InventoryCommands::ResetInstance => db::run_sync(rotate(CatalogRotation::NewInstance)),
-        InventoryCommands::RotateEpoch => db::run_sync(rotate(CatalogRotation::EpochOnly)),
+        InventoryCommands::Group(cmd) => run_inventory_group_command(cmd).await,
+        InventoryCommands::ResetInstance => rotate(CatalogRotation::NewInstance).await,
+        InventoryCommands::RotateEpoch => rotate(CatalogRotation::EpochOnly).await,
     }
 }
 
-fn run_inventory_group_command(cmd: InventoryGroupCommands) -> Result<()> {
+async fn run_inventory_group_command(cmd: InventoryGroupCommands) -> Result<()> {
     match cmd {
         InventoryGroupCommands::List { json } => {
-            let groups = inventory_store::list_groups()?;
+            let groups = inventory_store::list_groups().await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&groups)?);
             } else if groups.is_empty() {
@@ -788,7 +777,8 @@ fn run_inventory_group_command(cmd: InventoryGroupCommands) -> Result<()> {
             Ok(())
         }
         InventoryGroupCommands::Show { name, json } => {
-            let group = inventory_store::get_group(&name)?
+            let group = inventory_store::get_group(&name)
+                .await?
                 .ok_or_else(|| anyhow!("inventory group '{}' not found", name))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&group)?);
@@ -809,12 +799,12 @@ fn run_inventory_group_command(cmd: InventoryGroupCommands) -> Result<()> {
         } => {
             let body = crate::read_required_text_input(file.as_ref(), content.as_deref())?;
             let group = parse_inventory_group_input(&name, &body)?;
-            inventory_store::upsert_group(&name, &group)?;
+            inventory_store::upsert_group(&name, &group).await?;
             println!("Upserted inventory group '{}'", name);
             Ok(())
         }
         InventoryGroupCommands::Delete { name } => {
-            let deleted = inventory_store::delete_group(&name)?;
+            let deleted = inventory_store::delete_group(&name).await?;
             if !deleted {
                 return Err(anyhow!("inventory group '{}' not found", name));
             }
@@ -879,29 +869,23 @@ struct ConnectionShowOutput {
     has_enable_password: bool,
 }
 
-fn connection_show_output(name: &str) -> Result<ConnectionShowOutput> {
-    let safe = connection_store::safe_connection_name(name)?;
-    let data = load_connection_raw(&safe)?;
-    let credential_name = data
-        .credential_id
-        .as_deref()
-        .and_then(|id| crate::config::device_credential_store::get_credential(id).ok())
-        .map(|item| item.name);
-    Ok(ConnectionShowOutput {
-        name: safe,
-        host: data.host.clone(),
-        credential: credential_name,
+fn connection_show_output(record: connection_store::ConnectionRecord) -> ConnectionShowOutput {
+    let data = record.data;
+    ConnectionShowOutput {
+        name: record.name,
+        host: data.host,
+        credential: record.credential.name,
         port: data.port,
         ssh_security: data.ssh_security,
         linux_shell_flavor: data.linux_shell_flavor,
-        device_profile: data.device_profile.clone(),
+        device_profile: data.device_profile,
         enabled: data.enabled,
-        labels: data.labels.clone(),
-        groups: data.groups.clone(),
-        vars: data.vars.clone(),
-        has_password: connection_store::has_saved_password(&data),
-        has_enable_password: connection_store::has_saved_enable_password(&data),
-    })
+        labels: data.labels,
+        groups: data.groups,
+        vars: data.vars,
+        has_password: record.credential.has_password,
+        has_enable_password: record.credential.has_enable_password,
+    }
 }
 
 fn parse_inventory_group_input(name: &str, body: &str) -> Result<inventory_store::InventoryGroup> {

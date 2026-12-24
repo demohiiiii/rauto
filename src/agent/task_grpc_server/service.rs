@@ -1,9 +1,9 @@
 use super::*;
 
-fn execution_response_data<T>(response: crate::web::models::ApiResponse<T>) -> Result<T, Status> {
+fn execution_response_data<T>(response: models::ApiResponse<T>) -> Result<T, Status> {
     response
         .data
-        .ok_or_else(|| Status::internal("completed HTTP execution response is missing data"))
+        .ok_or_else(|| Status::internal("completed execution response is missing data"))
 }
 
 #[tonic::async_trait]
@@ -54,14 +54,17 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ProbeDevicesResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = probe_devices(Json(crate::web::models::DeviceProbeRequest {
-            connections: req.connections,
-            timeout_secs: if req.timeout_secs == 0 {
-                10
-            } else {
-                req.timeout_secs
+        let response = crate::application::device_probe::probe_devices(
+            &self.state,
+            models::DeviceProbeRequest {
+                connections: req.connections,
+                timeout_secs: if req.timeout_secs == 0 {
+                    10
+                } else {
+                    req.timeout_secs
+                },
             },
-        }))
+        )
         .await
         .map_err(api_error_to_status)?;
 
@@ -92,54 +95,36 @@ impl AgentTaskService for AgentTaskGrpcService {
         self.validate_auth(request.metadata())?;
         let _ = request.into_inner();
 
-        let names = connection_store::list_connections().map_err(|err| {
-            Status::internal(format!("failed to list saved connections: {}", err))
-        })?;
-        let mut connections = Vec::new();
-        for name in names {
-            let loaded = match connection_store::load_connection_raw(&name) {
-                Ok(value) => value,
-                Err(err) => {
-                    tracing::warn!(
-                        "skipping saved connection '{}' in gRPC list_connections because it could not be loaded: {}",
-                        name,
-                        err
-                    );
-                    continue;
+        let connections = connection_store::connection_records()
+            .await
+            .map_err(|_| Status::internal("Unable to list saved connections"))?
+            .into_iter()
+            .map(|record| {
+                let loaded = record.data;
+                let credential = record.credential;
+                ConnectionMeta {
+                    name: record.name,
+                    host: loaded.host.unwrap_or_default(),
+                    port: loaded.port.unwrap_or(22).into(),
+                    device_profile: loaded
+                        .device_profile
+                        .unwrap_or_else(|| template_loader::DEFAULT_DEVICE_PROFILE.to_string()),
+                    has_password: credential.has_password,
+                    linux_shell_flavor: loaded
+                        .linux_shell_flavor
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    output_encoding: loaded.output_encoding.to_string(),
+                    device_model: loaded.device_model.unwrap_or_default(),
+                    software_version: loaded.software_version.unwrap_or_default(),
+                    credential_id: loaded.credential_id.unwrap_or_default(),
+                    credential_required: credential.name.is_none(),
+                    credential_name: credential.name.unwrap_or_default(),
+                    has_enable_password: credential.has_enable_password,
+                    enable_enabled: credential.enable_enabled,
                 }
-            };
-            let has_password = connection_store::has_saved_password(&loaded);
-            let credential = loaded
-                .credential_id
-                .as_deref()
-                .and_then(|id| crate::config::device_credential_store::get_credential(id).ok());
-            connections.push(ConnectionMeta {
-                name,
-                host: loaded.host.unwrap_or_default(),
-                port: loaded.port.unwrap_or(22).into(),
-                device_profile: loaded
-                    .device_profile
-                    .unwrap_or_else(|| template_loader::DEFAULT_DEVICE_PROFILE.to_string()),
-                has_password,
-                linux_shell_flavor: loaded
-                    .linux_shell_flavor
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-                output_encoding: loaded.output_encoding.to_string(),
-                device_model: loaded.device_model.unwrap_or_default(),
-                software_version: loaded.software_version.unwrap_or_default(),
-                credential_id: loaded.credential_id.unwrap_or_default(),
-                credential_name: credential
-                    .as_ref()
-                    .map(|item| item.name.clone())
-                    .unwrap_or_default(),
-                credential_required: credential.is_none(),
-                has_enable_password: credential
-                    .as_ref()
-                    .is_some_and(|item| item.has_enable_password),
-                enable_enabled: credential.as_ref().is_some_and(|item| item.enable_enabled),
-            });
-        }
+            })
+            .collect();
 
         Ok(Response::new(ListConnectionsResponse { connections }))
     }
@@ -164,7 +149,7 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<DeviceCredential>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(credential) = get_credential_handler(Path(req.id))
+        let (_, Json(credential)) = get_credential_handler(Path(req.id))
             .await
             .map_err(api_error_to_status)?;
         Ok(Response::new(map_device_credential(credential)))
@@ -196,9 +181,10 @@ impl AgentTaskService for AgentTaskGrpcService {
             enable_enabled: req.enable_enabled,
         };
         let credential = if let Some(id) = id {
-            let Json(credential) = update_credential_handler(Path(id), Json(payload))
-                .await
-                .map_err(api_error_to_status)?;
+            let Json(credential) =
+                update_credential_handler(Path(id), Default::default(), Json(payload))
+                    .await
+                    .map_err(api_error_to_status)?;
             credential
         } else {
             let Json(credential) = create_credential_handler(Json(payload))
@@ -215,7 +201,7 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<DeleteCredentialResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = delete_credential_handler(Path(req.id))
+        let Json(response) = delete_credential_handler(Path(req.id), Default::default())
             .await
             .map_err(api_error_to_status)?;
         Ok(Response::new(DeleteCredentialResponse {
@@ -462,7 +448,6 @@ impl AgentTaskService for AgentTaskGrpcService {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
         let Json(response) = upsert_inventory_label(
-            State(self.state.clone()),
             Path(req.name),
             Json(WebUpsertInventoryLabelRequest { hosts: req.hosts }),
         )
@@ -477,7 +462,7 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<JsonResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = delete_inventory_label(State(self.state.clone()), Path(req.name))
+        let Json(response) = delete_inventory_label(Path(req.name))
             .await
             .map_err(api_error_to_status)?;
         Ok(Response::new(json_response(response)?))
@@ -490,15 +475,10 @@ impl AgentTaskService for AgentTaskGrpcService {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
         let report = connection_import::import_connections_from_bytes(&req.file_name, &req.content)
+            .await
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        if report.imported > 0
-            && let Some(registrar) = self.state.registrar()
-            && let Err(err) = registrar.trigger_device_inventory_sync_if_changed(5).await
-        {
-            tracing::warn!(
-                "failed to schedule device inventory sync after gRPC connection import: {}",
-                err
-            );
+        if report.imported > 0 {
+            self.state.inventory_changed();
         }
         Ok(Response::new(json_response(report)?))
     }
@@ -680,35 +660,10 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<GrpcInteractiveTemplateDetail>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let exists = content_store::load_interactive_template(req.name.trim())
-            .map_err(|err| {
-                Status::internal(format!(
-                    "failed to load interactive command template: {}",
-                    err
-                ))
-            })?
-            .is_some();
-
-        let Json(response) = if exists {
-            update_interactive_template_handler(
-                State(self.state.clone()),
-                axum::extract::Path(req.name),
-                Json(UpdateInteractiveTemplateRequest {
-                    content: req.content,
-                }),
-            )
+        use crate::application::storage::{InteractiveWrite, save_interactive_template};
+        let response = save_interactive_template(&req.name, &req.content, InteractiveWrite::Upsert)
             .await
-        } else {
-            create_interactive_template_handler(
-                State(self.state.clone()),
-                Json(CreateInteractiveTemplateRequest {
-                    name: req.name,
-                    content: req.content,
-                }),
-            )
-            .await
-        }
-        .map_err(api_error_to_status)?;
+            .map_err(api_error_to_status)?;
 
         Ok(Response::new(map_interactive_template_detail(response)?))
     }
@@ -985,8 +940,9 @@ impl AgentTaskService for AgentTaskGrpcService {
         let Json(response) = profiles_overview_handler(State(self.state.clone()))
             .await
             .map_err(api_error_to_status)?;
-        let all = template_loader::list_available_profiles()
-            .map_err(|err| Status::internal(err.to_string()))?;
+        let all = template_loader::available_profiles(
+            response.custom.iter().map(|item| item.name.clone()),
+        );
 
         Ok(Response::new(ListDeviceProfilesResponse {
             builtins: response
@@ -1149,14 +1105,14 @@ impl AgentTaskService for AgentTaskGrpcService {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
         let connection = req.connection.map(connection_ref_to_request).transpose()?;
-        let Json(response) = render_template(
-            State(self.state.clone()),
-            Json(RenderRequest {
+        let response = execution::render_template(
+            self.state.clone(),
+            RenderRequest {
                 template: Some(req.template),
                 template_content: None,
                 vars: parse_json_value(&req.vars_json, "vars_json", Value::Null)?,
                 connection,
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1172,9 +1128,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ListShowObjectsResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = list_show_objects(Query(WebShowObjectsQuery {
+        let response = execution::list_show_objects(execution::ShowObjectsQuery {
             device_profile: optional_string(req.device_profile),
-        }))
+        })
         .await
         .map_err(api_error_to_status)?;
 
@@ -1194,9 +1150,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ExecuteShowResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = execute_show(
-            State(self.state.clone()),
-            Json(WebShowExecuteRequest {
+        let response = execution::execute_show(
+            self.state.clone(),
+            WebShowExecuteRequest {
                 object: req.object,
                 mode: optional_string(req.mode),
                 no_parse: req.no_parse,
@@ -1204,7 +1160,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 retry: None,
                 target: map_execution_target_options(req.connection, &req.record_level)?,
                 task: map_managed_task_options(req.task_id),
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1219,9 +1175,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ExecuteShowBatchResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = execute_show_batch(
-            State(self.state.clone()),
-            Json(WebShowBatchExecuteRequest {
+        let response = execution::execute_show_batch(
+            self.state.clone(),
+            WebShowBatchExecuteRequest {
                 object: req.object,
                 objects: req.objects,
                 mode: optional_string(req.mode),
@@ -1234,7 +1190,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 retry: None,
                 record_level: parse_record_level(&req.record_level)?,
                 task: map_managed_task_options(req.task_id),
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1249,9 +1205,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ExecuteExecBatchResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = execute_exec_batch(
-            State(self.state.clone()),
-            Json(WebExecBatchExecuteRequest {
+        let response = execution::execute_exec_batch(
+            self.state.clone(),
+            WebExecBatchExecuteRequest {
                 command: req.command,
                 template_content: req.template_content,
                 vars: parse_json_value(&req.vars_json, "vars_json", Value::Null)?,
@@ -1272,7 +1228,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 retry: None,
                 record_level: parse_record_level(&req.record_level)?,
                 task: map_managed_task_options(req.task_id),
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1287,9 +1243,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ExecuteInteractiveBatchResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = execute_interactive_batch(
-            State(self.state.clone()),
-            Json(WebInteractiveBatchExecuteRequest {
+        let response = execution::execute_interactive_batch(
+            self.state.clone(),
+            WebInteractiveBatchExecuteRequest {
                 template_name: optional_string(req.template_name),
                 builtin_template_name: optional_string(req.builtin_template_name),
                 content: optional_string(req.content),
@@ -1309,7 +1265,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 retry: None,
                 record_level: parse_record_level(&req.record_level)?,
                 task: map_managed_task_options(req.task_id),
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1326,9 +1282,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<FetchConfigBatchResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = fetch_config_batch(
-            State(self.state.clone()),
-            Json(WebConfigBatchFetchRequest {
+        let response = execution::fetch_config_batch(
+            self.state.clone(),
+            WebConfigBatchFetchRequest {
                 kind: if req.kind.trim().is_empty() {
                     "running".to_string()
                 } else {
@@ -1346,7 +1302,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 retry: None,
                 record_level: parse_record_level(&req.record_level)?,
                 task: map_managed_task_options(req.task_id),
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1360,21 +1316,9 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<ExecuteCommandRequest>,
     ) -> Result<Response<ExecuteCommandResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let req = request.into_inner();
-        let Json(response) = exec_command_handler(
-            State(self.state.clone()),
-            Json(ExecRequest {
-                command: req.command,
-                mode: optional_string(req.mode),
-                multiline_mode: parse_multiline_mode(&req.multiline_mode)?,
-                textfsm_template: optional_string(req.textfsm_template),
-                parse_textfsm: req.parse_textfsm,
-                textfsm_vendor: optional_string(req.textfsm_vendor),
-                textfsm_strict_errors: req.textfsm_strict_errors,
-                retry: None,
-                target: map_execution_target_options(req.connection, &req.record_level)?,
-                task: map_managed_task_options(req.task_id),
-            }),
+        let response = execution::exec_command(
+            self.state.clone(),
+            map_execute_command_request(request.into_inner())?,
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1403,25 +1347,12 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<ExecuteCommandRequest>,
     ) -> Result<Response<AcceptedTaskResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let req = request.into_inner();
-        let (_, Json(response)) = exec_command_async(
-            State(self.state.clone()),
-            Json(ExecRequest {
-                command: req.command,
-                mode: optional_string(req.mode),
-                multiline_mode: parse_multiline_mode(&req.multiline_mode)?,
-                textfsm_template: optional_string(req.textfsm_template),
-                parse_textfsm: req.parse_textfsm,
-                textfsm_vendor: optional_string(req.textfsm_vendor),
-                textfsm_strict_errors: req.textfsm_strict_errors,
-                retry: None,
-                target: map_execution_target_options(req.connection, &req.record_level)?,
-                task: map_managed_task_options(req.task_id),
-            }),
+        let response = execution::queue_exec_async_task(
+            self.state.clone(),
+            map_execute_command_request(request.into_inner())?,
         )
         .await
         .map_err(api_error_to_status)?;
-        let response = execution_response_data(response)?;
 
         Ok(Response::new(map_async_response(response)))
     }
@@ -1431,26 +1362,9 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<GrpcExecuteTemplateRequest>,
     ) -> Result<Response<ExecuteTemplateResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let req = request.into_inner();
-        let Json(response) = execute_template_handler(
-            State(self.state.clone()),
-            Json(WebExecuteTemplateRequest {
-                template: Some(req.template),
-                template_content: None,
-                vars: parse_json_value(&req.vars_json, "vars_json", Value::Null)?,
-                mode: optional_string(req.mode),
-                multiline_mode: parse_multiline_mode(&req.multiline_mode)?,
-                textfsm_template: optional_string(req.textfsm_template),
-                parse_textfsm: req.parse_textfsm,
-                textfsm_vendor: optional_string(req.textfsm_vendor),
-                textfsm_strict_errors: req.textfsm_strict_errors,
-                retry: None,
-                run: DryRunOptions {
-                    dry_run: Some(req.dry_run),
-                },
-                target: map_execution_target_options(req.connection, &req.record_level)?,
-                task: map_managed_task_options(req.task_id),
-            }),
+        let response = execution::execute_template(
+            self.state.clone(),
+            map_execute_template_request(request.into_inner())?,
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1476,30 +1390,12 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<GrpcExecuteTemplateRequest>,
     ) -> Result<Response<AcceptedTaskResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let req = request.into_inner();
-        let (_, Json(response)) = execute_template_async(
-            State(self.state.clone()),
-            Json(WebExecuteTemplateRequest {
-                template: Some(req.template),
-                template_content: None,
-                vars: parse_json_value(&req.vars_json, "vars_json", Value::Null)?,
-                mode: optional_string(req.mode),
-                multiline_mode: parse_multiline_mode(&req.multiline_mode)?,
-                textfsm_template: optional_string(req.textfsm_template),
-                parse_textfsm: req.parse_textfsm,
-                textfsm_vendor: optional_string(req.textfsm_vendor),
-                textfsm_strict_errors: req.textfsm_strict_errors,
-                retry: None,
-                run: DryRunOptions {
-                    dry_run: Some(req.dry_run),
-                },
-                target: map_execution_target_options(req.connection, &req.record_level)?,
-                task: map_managed_task_options(req.task_id),
-            }),
+        let response = execution::queue_template_async_task(
+            self.state.clone(),
+            map_execute_template_request(request.into_inner())?,
         )
         .await
         .map_err(api_error_to_status)?;
-        let response = execution_response_data(response)?;
 
         Ok(Response::new(map_async_response(response)))
     }
@@ -1510,9 +1406,9 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ExecuteInteractiveResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = execute_interactive_handler(
-            State(self.state.clone()),
-            Json(WebExecuteInteractiveRequest {
+        let response = execution::execute_interactive(
+            self.state.clone(),
+            WebExecuteInteractiveRequest {
                 template_name: req.template_name.and_then(optional_string),
                 builtin_template_name: req.builtin_template_name.and_then(optional_string),
                 content: req.content.and_then(optional_string),
@@ -1527,7 +1423,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 textfsm_strict_errors: req.textfsm_strict_errors,
                 retry: None,
                 target: map_execution_target_options(req.connection, &req.record_level)?,
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1555,16 +1451,16 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<ExecuteUploadResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = execute_upload_handler(
-            State(self.state.clone()),
-            Json(WebExecuteUploadRequest {
+        let response = execution::execute_upload(
+            self.state.clone(),
+            WebExecuteUploadRequest {
                 local_path: req.local_path,
                 remote_path: req.remote_path,
                 timeout_secs: req.timeout_secs,
                 buffer_size: req.buffer_size.map(|value| value as usize),
                 show_progress: req.show_progress,
                 target: map_execution_target_options(req.connection, &req.record_level)?,
-            }),
+            },
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1587,9 +1483,9 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<GrpcExecuteTxWorkflowRequest>,
     ) -> Result<Response<ExecuteTxWorkflowResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let Json(response) = execute_tx_workflow(
-            State(self.state.clone()),
-            Json(map_execute_tx_workflow_request(request.into_inner())?),
+        let response = execution::execute_tx_workflow(
+            self.state.clone(),
+            map_execute_tx_workflow_request(request.into_inner())?,
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1603,10 +1499,11 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<GrpcExecuteTxWorkflowRequest>,
     ) -> Result<Response<AcceptedTaskResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let response = queue_tx_workflow_async_task(
+        let response = execution::queue_tx_workflow_async_task(
             self.state.clone(),
             map_execute_tx_workflow_request(request.into_inner())?,
         )
+        .await
         .map_err(api_error_to_status)?;
         Ok(Response::new(map_async_response(response)))
     }
@@ -1616,9 +1513,9 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<GrpcExecuteOrchestrationRequest>,
     ) -> Result<Response<ExecuteOrchestrationResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let Json(response) = execute_orchestration(
-            State(self.state.clone()),
-            Json(map_execute_orchestration_request(request.into_inner())?),
+        let response = execution::execute_orchestration(
+            self.state.clone(),
+            map_execute_orchestration_request(request.into_inner())?,
         )
         .await
         .map_err(api_error_to_status)?;
@@ -1632,10 +1529,11 @@ impl AgentTaskService for AgentTaskGrpcService {
         request: Request<GrpcExecuteOrchestrationRequest>,
     ) -> Result<Response<AcceptedTaskResponse>, Status> {
         self.validate_auth(request.metadata())?;
-        let response = queue_orchestration_async_task(
+        let response = execution::queue_orchestration_async_task(
             self.state.clone(),
             map_execute_orchestration_request(request.into_inner())?,
         )
+        .await
         .map_err(api_error_to_status)?;
         Ok(Response::new(map_async_response(response)))
     }
@@ -1974,11 +1872,11 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<JsonResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = list_task_runs(Query(TaskRunsQuery {
+        let response = task_runs::list(TaskRunsQuery {
             limit: (req.limit != 0).then_some(req.limit as usize),
             operation: optional_string(req.operation),
             status: optional_string(req.status),
-        }))
+        })
         .await
         .map_err(api_error_to_status)?;
         Ok(Response::new(json_response(response)?))
@@ -1990,7 +1888,7 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<JsonResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let Json(response) = get_task_run_detail(Path(req.task_id))
+        let response = task_runs::detail(&req.task_id)
             .await
             .map_err(api_error_to_status)?;
         Ok(Response::new(json_response(response)?))
@@ -2046,8 +1944,9 @@ impl AgentTaskService for AgentTaskGrpcService {
         let req = request.into_inner();
         let path = backup::backup_path_by_name(&req.name)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        let data = std::fs::read(&path)
-            .map_err(|err| Status::internal(format!("failed to read backup: {err}")))?;
+        let data = tokio::fs::read(&path)
+            .await
+            .map_err(|_| Status::internal("failed to read backup"))?;
         let filename = path
             .file_name()
             .and_then(|value| value.to_str())

@@ -9,9 +9,8 @@ impl AgentRegistrar {
         Self {
             grpc: NetfactGrpcClient::new(config.clone()),
             config,
-            runtime: Arc::new(Mutex::new(RegistrarRuntime::default())),
-            syncing_inventory: Arc::new(AtomicBool::new(false)),
-            updating_status: Arc::new(AtomicBool::new(false)),
+            runtime: Mutex::new(RegistrarRuntime::default()),
+            inventory_updates: watch::Sender::new(0),
         }
     }
 
@@ -23,30 +22,38 @@ impl AgentRegistrar {
         }
     }
 
-    pub async fn register(&self, bind: &str, port: u16) -> Result<()> {
-        {
-            let mut runtime = self.runtime.lock().await;
-            runtime.bind = Some(bind.to_string());
-            runtime.port = Some(port);
+    pub(crate) async fn run(self: Arc<Self>, state: Arc<AppState>, bind: String, port: u16) {
+        let mut shutdown = state.subscribe_shutdown();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return,
+            () = self.register(&bind, port) => (),
         }
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(Arc::clone(&self).start_control_loop(Arc::clone(&state)));
+        workers.spawn(Arc::clone(&self).start_heartbeat_loop(state, bind, port));
+        workers.spawn(self.start_device_sync_loop());
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => (),
+            _ = workers.join_next() => (),
+        }
+        workers.shutdown().await;
+    }
 
+    async fn register(&self, bind: &str, port: u16) {
         let mut delay_secs = 5u64;
         let mut attempts = 0u64;
         loop {
             attempts += 1;
             match self.try_register_once(bind, port).await {
                 Ok(()) => {
-                    if let Err(err) = self.sync_device_inventory().await {
-                        warn!("initial device inventory sync failed: {}", err);
-                    }
-                    if let Err(err) = self.update_device_statuses(5).await {
-                        warn!("initial device status update failed: {}", err);
-                    }
+                    self.inventory_updates
+                        .send_modify(|generation| *generation = generation.wrapping_add(1));
                     info!(
                         "agent '{}' registered to netfact-db over gRPC",
                         self.config.agent.name
                     );
-                    return Ok(());
+                    return;
                 }
                 Err(err) => {
                     warn!("agent registration attempt {} failed: {}", attempts, err);
@@ -57,8 +64,9 @@ impl AgentRegistrar {
         }
     }
 
-    pub async fn start_heartbeat_loop(self: Arc<Self>, state: Arc<AppState>) {
+    async fn start_heartbeat_loop(self: Arc<Self>, state: Arc<AppState>, bind: String, port: u16) {
         let mut ticker = interval(Duration::from_secs(self.config.agent.heartbeat_interval));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut consecutive_failures = 0u32;
 
         loop {
@@ -66,9 +74,7 @@ impl AgentRegistrar {
             match self.send_heartbeat(&state).await {
                 Ok(()) => {
                     consecutive_failures = 0;
-                    if let Err(err) = self.trigger_device_inventory_sync_if_changed(5).await {
-                        warn!("device inventory change detection failed: {}", err);
-                    }
+                    self.inventory_changed();
                 }
                 Err(err) => {
                     consecutive_failures += 1;
@@ -81,17 +87,8 @@ impl AgentRegistrar {
                             "agent heartbeat failed {} times, retrying registration: {}",
                             consecutive_failures, err
                         );
-                        let (bind, port) = {
-                            let runtime = self.runtime.lock().await;
-                            (runtime.bind.clone(), runtime.port)
-                        };
-                        if let (Some(bind), Some(port)) = (bind, port) {
-                            if let Err(register_err) = self.register(&bind, port).await {
-                                error!("agent re-registration failed: {}", register_err);
-                            } else {
-                                consecutive_failures = 0;
-                            }
-                        }
+                        self.register(&bind, port).await;
+                        consecutive_failures = 0;
                     } else if consecutive_failures >= 3 {
                         error!(
                             "agent heartbeat failed {} times: {}",
@@ -105,41 +102,12 @@ impl AgentRegistrar {
         }
     }
 
-    pub async fn start_probe_report_loop(self: Arc<Self>) {
-        let interval_secs = self.config.agent.probe_report_interval;
-        if interval_secs == 0 {
-            info!(
-                "periodic device probe reporting disabled for agent '{}'",
-                self.config.agent.name
-            );
-            return;
-        }
-
-        info!(
-            "periodic device probe reporting enabled for agent '{}' every {}s",
-            self.config.agent.name, interval_secs
-        );
-        let mut ticker = interval(Duration::from_secs(interval_secs));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        ticker.tick().await;
-
-        loop {
-            ticker.tick().await;
-            match self.update_device_statuses_if_idle(5).await {
-                Ok(true) => {}
-                Ok(false) => {}
-                Err(err) => warn!("periodic device probe report failed: {}", err),
-            }
-        }
-    }
-
     async fn try_register_once(&self, bind: &str, port: u16) -> Result<()> {
         let advertise_host = resolve_advertise_host(bind, &self.config.netfact.endpoint)
             .with_context(|| format!("failed to resolve advertise host from bind '{}'", bind))?;
         let version = env!("CARGO_PKG_VERSION").to_string();
-        let capabilities = list_agent_capabilities()?;
-        let connections_count = count_connections()?;
-        let templates_count = count_templates().map_err(|e| anyhow!(e.message))?;
+        let capabilities = list_agent_capabilities().await?;
+        let (connections_count, templates_count, _) = agent_counts().await?;
 
         let payload = GrpcRegisterAgentRequest {
             name: self.config.agent.name.clone(),
@@ -151,7 +119,10 @@ impl AgentRegistrar {
             templates_count,
             heartbeat_interval_seconds: self.config.agent.heartbeat_interval as u32,
         };
-        self.grpc.register_agent(payload).await?;
+        anyhow::ensure!(
+            self.grpc.register_agent(payload).await?.success,
+            "Agent registration rejected"
+        );
 
         info!(
             "agent '{}' registration advertised address {}:{}",
@@ -165,8 +136,7 @@ impl AgentRegistrar {
     async fn send_heartbeat(&self, state: &Arc<AppState>) -> Result<()> {
         let running_tasks = state.running_task_count();
         let status = "online".to_string();
-        let connections_count = count_connections()?;
-        let templates_count = count_templates().map_err(|e| anyhow!(e.message))?;
+        let (connections_count, templates_count, _) = agent_counts().await?;
         let uptime_seconds = state.uptime_seconds();
 
         let payload = GrpcHeartbeatRequest {
@@ -177,7 +147,10 @@ impl AgentRegistrar {
             templates_count,
             uptime_seconds,
         };
-        self.grpc.send_heartbeat(payload).await?;
+        anyhow::ensure!(
+            self.grpc.send_heartbeat(payload).await?.success,
+            "Agent heartbeat rejected"
+        );
 
         let mut runtime = self.runtime.lock().await;
         runtime.last_heartbeat_at = Some(Utc::now().to_rfc3339());

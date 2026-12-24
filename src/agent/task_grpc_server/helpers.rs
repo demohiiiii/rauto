@@ -5,9 +5,11 @@ pub(super) fn api_error_to_status(err: ApiError) -> Status {
     match err.kind {
         ErrorKind::InvalidRequest => Status::invalid_argument(err.message),
         ErrorKind::Unauthorized => Status::unauthenticated(err.message),
+        ErrorKind::PreconditionFailed => Status::failed_precondition(err.message),
         ErrorKind::NotFound => Status::not_found(err.message),
         ErrorKind::Conflict => Status::already_exists(err.message),
-        ErrorKind::Unavailable | ErrorKind::Internal => Status::internal(err.message),
+        ErrorKind::Unavailable => Status::unavailable(err.message),
+        ErrorKind::Internal => Status::internal(err.message),
     }
 }
 
@@ -111,35 +113,11 @@ fn parse_output_encoding(
 fn map_connection_ref(
     connection: Option<ConnectionRef>,
 ) -> Result<Option<ConnectionRequest>, Status> {
-    let Some(connection) = connection else {
-        return Ok(None);
-    };
-    Ok(Some(ConnectionRequest {
-        keep_alive: None,
-        connection_name: optional_string(connection.connection_name),
-        host: optional_string(connection.host),
-        credential_id: optional_string(connection.credential_id),
-        port: connection.port.map(|value| value as u16),
-        connect_timeout_secs: None,
-        device_model: optional_string(connection.device_model),
-        software_version: optional_string(connection.software_version),
-        ssh_security: parse_ssh_security(&connection.ssh_security)?,
-        linux_shell_flavor: parse_linux_shell_flavor(&connection.linux_shell_flavor)?,
-        output_encoding: parse_output_encoding(&connection.output_encoding)?,
-        device_profile: optional_string(connection.device_profile),
-        enabled: connection.enabled.unwrap_or(true),
-        labels: connection.labels,
-        groups: connection.groups,
-        vars: parse_json_value(
-            &connection.vars_json,
-            "connection.vars_json",
-            serde_json::json!({}),
-        )?,
-    }))
+    connection.map(connection_ref_to_request).transpose()
 }
 
 pub(super) fn map_async_response(
-    response: crate::web::models::AsyncTaskAcceptedResponse,
+    response: models::AsyncTaskAcceptedResponse,
 ) -> AcceptedTaskResponse {
     AcceptedTaskResponse {
         accepted: response.accepted,
@@ -147,6 +125,45 @@ pub(super) fn map_async_response(
         operation: response.operation.to_string(),
         status: response.status.to_string(),
     }
+}
+
+pub(super) fn map_execute_command_request(
+    req: ExecuteCommandRequest,
+) -> Result<ExecRequest, Status> {
+    Ok(ExecRequest {
+        command: req.command,
+        mode: optional_string(req.mode),
+        multiline_mode: parse_multiline_mode(&req.multiline_mode)?,
+        textfsm_template: optional_string(req.textfsm_template),
+        parse_textfsm: req.parse_textfsm,
+        textfsm_vendor: optional_string(req.textfsm_vendor),
+        textfsm_strict_errors: req.textfsm_strict_errors,
+        retry: None,
+        target: map_execution_target_options(req.connection, &req.record_level)?,
+        task: map_managed_task_options(req.task_id),
+    })
+}
+
+pub(super) fn map_execute_template_request(
+    req: GrpcExecuteTemplateRequest,
+) -> Result<WebExecuteTemplateRequest, Status> {
+    Ok(WebExecuteTemplateRequest {
+        template: Some(req.template),
+        template_content: None,
+        vars: parse_json_value(&req.vars_json, "vars_json", Value::Null)?,
+        mode: optional_string(req.mode),
+        multiline_mode: parse_multiline_mode(&req.multiline_mode)?,
+        textfsm_template: optional_string(req.textfsm_template),
+        parse_textfsm: req.parse_textfsm,
+        textfsm_vendor: optional_string(req.textfsm_vendor),
+        textfsm_strict_errors: req.textfsm_strict_errors,
+        retry: None,
+        run: DryRunOptions {
+            dry_run: Some(req.dry_run),
+        },
+        target: map_execution_target_options(req.connection, &req.record_level)?,
+        task: map_managed_task_options(req.task_id),
+    })
 }
 
 pub(super) fn map_execute_tx_workflow_request(
@@ -226,7 +243,7 @@ pub(super) fn serialize_json(value: &Value, field_name: &str) -> Result<String, 
         .map_err(|err| Status::internal(format!("failed to serialize {field_name}: {err}")))
 }
 
-pub(super) fn map_show_object_entry(entry: crate::web::models::ShowObjectEntry) -> ShowObjectEntry {
+pub(super) fn map_show_object_entry(entry: models::ShowObjectEntry) -> ShowObjectEntry {
     ShowObjectEntry {
         object: entry.object,
         command: entry.command,
@@ -238,7 +255,7 @@ pub(super) fn map_show_object_entry(entry: crate::web::models::ShowObjectEntry) 
 }
 
 pub(super) fn map_execute_show_response(
-    response: crate::web::models::ShowExecuteResponse,
+    response: models::ShowExecuteResponse,
 ) -> Result<ExecuteShowResponse, Status> {
     Ok(ExecuteShowResponse {
         object: response.object,
@@ -260,7 +277,7 @@ pub(super) fn map_execute_show_response(
 }
 
 pub(super) fn map_execute_show_batch_response(
-    response: crate::web::models::ShowBatchExecuteResponse,
+    response: models::ShowBatchExecuteResponse,
 ) -> Result<ExecuteShowBatchResponse, Status> {
     Ok(ExecuteShowBatchResponse {
         object: response.object,
@@ -274,7 +291,7 @@ pub(super) fn map_execute_show_batch_response(
 }
 
 pub(super) fn map_execute_exec_batch_response(
-    response: crate::web::models::ExecBatchExecuteResponse,
+    response: models::ExecBatchExecuteResponse,
 ) -> Result<ExecuteExecBatchResponse, Status> {
     Ok(ExecuteExecBatchResponse {
         command: response.command,
@@ -288,7 +305,7 @@ pub(super) fn map_execute_exec_batch_response(
 }
 
 pub(super) fn map_fetch_config_batch_response(
-    response: crate::web::models::ConfigBatchFetchResponse,
+    response: models::ConfigBatchFetchResponse,
 ) -> Result<FetchConfigBatchResponse, Status> {
     Ok(FetchConfigBatchResponse {
         kind: response.kind,
@@ -303,7 +320,7 @@ pub(super) fn map_fetch_config_batch_response(
 }
 
 pub(super) fn map_execute_interactive_batch_response(
-    response: crate::web::models::InteractiveBatchExecuteResponse,
+    response: models::InteractiveBatchExecuteResponse,
 ) -> Result<ExecuteInteractiveBatchResponse, Status> {
     Ok(ExecuteInteractiveBatchResponse {
         template_name: response.template_name,
@@ -318,7 +335,7 @@ pub(super) fn map_execute_interactive_batch_response(
 }
 
 pub(super) fn map_execute_tx_workflow_response(
-    response: crate::web::models::ExecuteTxWorkflowResponse,
+    response: models::ExecuteTxWorkflowResponse,
 ) -> Result<ExecuteTxWorkflowResponse, Status> {
     Ok(ExecuteTxWorkflowResponse {
         workflow_json: serialize_json(&response.workflow, "workflow")?,
@@ -334,7 +351,7 @@ pub(super) fn map_execute_tx_workflow_response(
 }
 
 pub(super) fn map_execute_orchestration_response(
-    response: crate::web::models::ExecuteOrchestrationResponse,
+    response: models::ExecuteOrchestrationResponse,
 ) -> Result<ExecuteOrchestrationResponse, Status> {
     Ok(ExecuteOrchestrationResponse {
         rendered_workflows_json: response
@@ -430,12 +447,23 @@ pub(super) fn map_interactive_template_detail(
 pub(super) fn connection_ref_to_request(
     connection: ConnectionRef,
 ) -> Result<ConnectionRequest, Status> {
+    let port = connection
+        .port
+        .map(u16::try_from)
+        .transpose()
+        .map_err(|_| {
+            Status::invalid_argument(
+                crate::domain::connection::ConnectionRuleError::InvalidPort.to_string(),
+            )
+        })?;
+    crate::domain::connection::validate_persisted_port(port)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
     Ok(ConnectionRequest {
         keep_alive: None,
         connection_name: optional_string(connection.connection_name),
         host: optional_string(connection.host),
         credential_id: optional_string(connection.credential_id),
-        port: connection.port.map(|value| value as u16),
+        port,
         connect_timeout_secs: None,
         device_model: optional_string(connection.device_model),
         software_version: optional_string(connection.software_version),
@@ -488,7 +516,7 @@ pub(super) fn sanitize_connection_ref(
 }
 
 pub(super) fn map_device_credential(
-    response: crate::web::models::DeviceCredentialResponse,
+    response: models::DeviceCredentialResponse,
 ) -> DeviceCredential {
     DeviceCredential {
         id: response.id,
@@ -521,25 +549,24 @@ mod tests {
         .unwrap();
         assert!(request.preview_commands);
         assert_eq!(request.run.dry_run, Some(true));
-        let response =
-            map_execute_orchestration_response(crate::web::models::ExecuteOrchestrationResponse {
-                plan: serde_json::json!({"name":"preview"}),
-                rendered_workflows: Some(Vec::new()),
-                orchestration_result: None,
-                result_summary: crate::domain::task::build_result_summary(
-                    crate::domain::task::TaskOperation::Orchestrate,
-                    crate::domain::task::TaskResultOutcome::DryRun,
-                    "Preview",
-                ),
-            })
-            .unwrap();
+        let response = map_execute_orchestration_response(models::ExecuteOrchestrationResponse {
+            plan: serde_json::json!({"name":"preview"}),
+            rendered_workflows: Some(Vec::new()),
+            orchestration_result: None,
+            result_summary: crate::domain::task::build_result_summary(
+                crate::domain::task::TaskOperation::Orchestrate,
+                crate::domain::task::TaskResultOutcome::DryRun,
+                "Preview",
+            ),
+        })
+        .unwrap();
         assert_eq!(response.rendered_workflows_json.as_deref(), Some("[]"));
         assert!(response.orchestration_result_json.is_none());
     }
 
     #[test]
     fn credential_response_mapping_exposes_metadata_without_secrets() {
-        let response = crate::web::models::DeviceCredentialResponse {
+        let response = models::DeviceCredentialResponse {
             id: "credential-1".to_string(),
             name: "network-admin".to_string(),
             username: "operator".to_string(),

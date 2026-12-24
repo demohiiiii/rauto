@@ -1,14 +1,18 @@
-use crate::application::storage;
-use crate::config::content_store;
-use crate::config::interactive_template::{
-    InteractiveTemplate, cisco_like_copy_interactive_template, normalize_interactive_template_body,
-    parse_interactive_template,
+use crate::application::runtime::{
+    builtin_interactive_template_by_name, normalize_builtin_interactive_template_name,
+    parse_builtin_interactive_template_token,
 };
-use crate::config::interactive_vars::interactive_runtime_var_names;
+use crate::application::storage::{
+    self, InteractiveWrite, interactive_detail, save_interactive_template,
+};
+use crate::config::content_store::Content;
+use crate::config::interactive_template::{
+    cisco_like_copy_interactive_template, parse_interactive_template,
+};
 use crate::web::error::ApiError;
 use crate::web::models::{
     CreateInteractiveTemplateRequest, InspectInteractiveTemplateRequest, InteractiveTemplateDetail,
-    InteractiveTemplateMeta, InteractiveTemplateVarField, UpdateInteractiveTemplateRequest,
+    InteractiveTemplateMeta, UpdateInteractiveTemplateRequest,
 };
 use crate::web::state::AppState;
 use axum::Json;
@@ -17,16 +21,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const BUILTIN_FLOW_TEMPLATE_CISCO_LIKE_COPY: &str = "cisco-like-copy";
-
-fn normalize_interactive_template_content(name: &str, content: &str) -> Result<String, ApiError> {
-    normalize_interactive_template_body(name, content)
-        .map_err(|error| ApiError::bad_request(error.to_string()))
-}
-
-use crate::application::runtime::{
-    builtin_interactive_template_by_name, normalize_builtin_interactive_template_name,
-    parse_builtin_interactive_template_token,
-};
 
 fn builtin_interactive_template_metas() -> Vec<InteractiveTemplateMeta> {
     let Ok(template) = cisco_like_copy_interactive_template() else {
@@ -44,31 +38,13 @@ fn builtin_interactive_template_metas() -> Vec<InteractiveTemplateMeta> {
     }]
 }
 
-fn interactive_template_var_fields(
-    template: &InteractiveTemplate,
-    builtin: bool,
-) -> Vec<InteractiveTemplateVarField> {
-    interactive_runtime_var_names(template)
-        .into_iter()
-        .map(|name| {
-            let allow_empty =
-                builtin && matches!(name.as_str(), "transfer_username" | "transfer_password");
-            InteractiveTemplateVarField::inferred(name, allow_empty)
-        })
-        .collect()
-}
-
 fn interactive_template_detail_from_content(
     name: &str,
-    content: String,
+    content: &str,
 ) -> Result<InteractiveTemplateDetail, ApiError> {
-    let content = normalize_interactive_template_body(name, &content).map_err(ApiError::from)?;
-    let template = parse_interactive_template(&content, Some(name)).map_err(ApiError::from)?;
-    Ok(InteractiveTemplateDetail {
-        name: name.to_string(),
-        vars_schema: interactive_template_var_fields(&template, false),
-        content,
-    })
+    let template = parse_interactive_template(content, Some(name))
+        .map_err(|_| ApiError::internal("Invalid stored interactive command template"))?;
+    interactive_detail(template, false)
 }
 
 fn inspect_interactive_template_content(
@@ -76,32 +52,14 @@ fn inspect_interactive_template_content(
 ) -> Result<InteractiveTemplateDetail, ApiError> {
     let template = parse_interactive_template(content, None)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let normalized_content =
-        normalize_interactive_template_body(&template.name, content).map_err(ApiError::from)?;
-    Ok(InteractiveTemplateDetail {
-        name: template.name.clone(),
-        vars_schema: interactive_template_var_fields(&template, false),
-        content: normalized_content,
-    })
-}
-
-fn interactive_template_detail_from_template(
-    template: InteractiveTemplate,
-) -> Result<InteractiveTemplateDetail, ApiError> {
-    let name = template.name.clone();
-    let content = toml::to_string_pretty(&template).map_err(ApiError::from)?;
-    Ok(InteractiveTemplateDetail {
-        name,
-        vars_schema: interactive_template_var_fields(&template, true),
-        content,
-    })
+    interactive_detail(template, false)
 }
 
 pub async fn list_interactive_templates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<InteractiveTemplateMeta>>, ApiError> {
     let _ = state;
-    let items = storage::list_interactive_templates()?;
+    let items = storage::list_interactive_templates().await?;
     Ok(Json(items))
 }
 
@@ -124,8 +82,10 @@ pub async fn get_interactive_template(
     Path(name): Path<String>,
 ) -> Result<Json<InteractiveTemplateDetail>, ApiError> {
     let safe_name = storage::safe_interactive_template_name(&name)?;
-    let Some(stored) =
-        content_store::load_interactive_template(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::Interactive
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request(
             "interactive command template not found",
@@ -133,7 +93,7 @@ pub async fn get_interactive_template(
     };
     Ok(Json(interactive_template_detail_from_content(
         &safe_name,
-        stored.content,
+        &stored.content,
     )?))
 }
 
@@ -150,25 +110,16 @@ pub async fn get_builtin_interactive_template(
     }
     let template = builtin_interactive_template_by_name(&normalized)
         .ok_or_else(|| ApiError::bad_request("builtin interactive command template not found"))?;
-    Ok(Json(interactive_template_detail_from_template(template)?))
+    Ok(Json(interactive_detail(template, true)?))
 }
 
 pub async fn create_interactive_template(
     State(_state): State<Arc<AppState>>,
     Json(req): Json<CreateInteractiveTemplateRequest>,
 ) -> Result<Json<InteractiveTemplateDetail>, ApiError> {
-    let safe_name = storage::safe_interactive_template_name(&req.name)?;
-    let content = normalize_interactive_template_content(&safe_name, &req.content)?;
-    let created =
-        content_store::create_interactive_template(&safe_name, &content).map_err(ApiError::from)?;
-    if !created {
-        return Err(ApiError::bad_request(
-            "interactive command template already exists",
-        ));
-    }
-    Ok(Json(interactive_template_detail_from_content(
-        &safe_name, content,
-    )?))
+    save_interactive_template(&req.name, &req.content, InteractiveWrite::Create)
+        .await
+        .map(Json)
 }
 
 pub async fn update_interactive_template(
@@ -176,18 +127,9 @@ pub async fn update_interactive_template(
     Path(name): Path<String>,
     Json(req): Json<UpdateInteractiveTemplateRequest>,
 ) -> Result<Json<InteractiveTemplateDetail>, ApiError> {
-    let safe_name = storage::safe_interactive_template_name(&name)?;
-    let content = normalize_interactive_template_content(&safe_name, &req.content)?;
-    let updated =
-        content_store::update_interactive_template(&safe_name, &content).map_err(ApiError::from)?;
-    if !updated {
-        return Err(ApiError::bad_request(
-            "interactive command template not found",
-        ));
-    }
-    Ok(Json(interactive_template_detail_from_content(
-        &safe_name, content,
-    )?))
+    save_interactive_template(&name, &req.content, InteractiveWrite::Update)
+        .await
+        .map(Json)
 }
 
 pub async fn delete_interactive_template(
@@ -195,7 +137,10 @@ pub async fn delete_interactive_template(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let safe_name = storage::safe_interactive_template_name(&name)?;
-    content_store::delete_interactive_template(&safe_name).map_err(ApiError::from)?;
+    Content::Interactive
+        .delete(&safe_name)
+        .await
+        .map_err(storage::content_error)?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -211,8 +156,7 @@ mod tests {
 name = "deploy"
 
 command = "scp {{local_path}} {{peer.username}}@{{peer.host}}:{{remote_path}} {{host}} {{api_token}}"
-"#
-            .to_string(),
+"#,
         )
         .expect("template detail");
 
@@ -236,7 +180,7 @@ command = "scp {{local_path}} {{peer.username}}@{{peer.host}}:{{remote_path}} {{
     fn builtin_copy_schema_keeps_explicit_empty_credentials() {
         let template =
             builtin_interactive_template_by_name("cisco-like-copy").expect("builtin copy template");
-        let detail = interactive_template_detail_from_template(template).expect("detail");
+        let detail = interactive_detail(template, true).expect("detail");
 
         let username = detail
             .vars_schema

@@ -1,4 +1,4 @@
-use super::connections::{upsert_connection_target_name, validate_persisted_connect_timeout};
+use super::connections::upsert_connection_target_name;
 use super::saved_connection_detail_response;
 use crate::application::device_facts::connection_facts_response;
 #[cfg(feature = "agent")]
@@ -64,6 +64,7 @@ fn saved_connection_detail_response_redacts_secrets() {
             vars: serde_json::json!({"site":"lab"}),
             groups: vec!["access".to_string()],
         },
+        Default::default(),
     );
 
     assert!(!detail.has_password);
@@ -105,19 +106,6 @@ fn upsert_connection_target_name_prefers_request_connection_name() {
         upsert_connection_target_name("edge-old", None).expect("safe name"),
         "edge-old"
     );
-}
-
-#[test]
-fn persisted_connection_timeout_accepts_blank_and_database_range() {
-    assert!(validate_persisted_connect_timeout(None).is_ok());
-    assert!(validate_persisted_connect_timeout(Some(1)).is_ok());
-    assert!(validate_persisted_connect_timeout(Some(i64::MAX as u64)).is_ok());
-}
-
-#[test]
-fn persisted_connection_timeout_rejects_zero_and_values_above_database_range() {
-    assert!(validate_persisted_connect_timeout(Some(0)).is_err());
-    assert!(validate_persisted_connect_timeout(Some(i64::MAX as u64 + 1)).is_err());
 }
 
 #[test]
@@ -190,6 +178,7 @@ fn managed_async_task_requires_agent_mode_and_task_id() {
 fn json_template_context_supports_flat_lookup_with_runtime_precedence() {
     let conn = ResolvedConnection {
         engine: crate::Engine::default(),
+        saved: None,
         credential_id: None,
         keep_alive: None,
         connection_name: None,

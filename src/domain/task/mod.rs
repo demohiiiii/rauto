@@ -10,7 +10,9 @@ mod summary;
 pub(crate) mod workflow;
 
 pub use envelope::{AsyncTaskAcceptedResponse, TaskCallback, TaskEvent, TaskResultEnvelope};
-pub use records::{TaskArtifactRecord, TaskEventRecord, TaskRunRecord, extract_task_artifacts};
+pub use records::{
+    TaskArtifactRecord, TaskEventRecord, TaskRunListItem, TaskRunRecord, extract_task_artifacts,
+};
 pub use summary::{
     TaskResultOutcome, TaskResultSummary, build_error_result_summary, build_result_summary,
     extract_result_summary, result_counts, result_counts_with_skipped, task_name_to_operation,

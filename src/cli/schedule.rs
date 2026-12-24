@@ -45,7 +45,7 @@ pub(crate) async fn run_schedule_command(command: ScheduleCommands) -> Result<()
         ScheduleCommands::Create(args) => {
             let json = args.json;
             let definition = read_definition(args)?;
-            validate_schedule_definition(&definition)?;
+            validate_schedule_definition(&definition).await?;
             let schedule = schedule_store::create_schedule(definition).await?;
             print_mutation("Created", &schedule, json)?;
         }
@@ -56,7 +56,7 @@ pub(crate) async fn run_schedule_command(command: ScheduleCommands) -> Result<()
             let existing = resolve_schedule(&selector).await?;
             let json = definition.json;
             let definition = read_definition(definition)?;
-            validate_schedule_definition(&definition)?;
+            validate_schedule_definition(&definition).await?;
             let schedule = schedule_store::update_schedule(&existing.id, definition)
                 .await?
                 .ok_or_else(|| anyhow!("schedule '{}' not found", selector.trim()))?;

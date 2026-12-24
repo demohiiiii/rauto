@@ -3,12 +3,16 @@ use super::OrchestrationPlan;
 use super::TxWorkflowAction;
 use super::targets as orchestrator_targets;
 use anyhow::{Result, anyhow};
+use std::sync::Arc;
 
-pub(crate) fn validate_plan(plan: &OrchestrationPlan) -> Result<()> {
-    crate::domain::orchestration::validate_plan(plan)?;
-    for stage in &plan.stages {
-        for (job_idx, job) in stage.jobs.iter().enumerate() {
-            let resolved_targets = orchestrator_targets::resolve_job_targets(&stage.name, job)?;
+pub(crate) struct ResolvedPlan(pub(super) Arc<OrchestrationPlan>);
+
+pub(crate) async fn resolve_plan(mut plan: OrchestrationPlan) -> Result<ResolvedPlan> {
+    crate::domain::orchestration::validate_plan(&plan)?;
+    for stage in &mut plan.stages {
+        for (job_idx, job) in stage.jobs.iter_mut().enumerate() {
+            let resolved_targets =
+                orchestrator_targets::resolve_job_targets(&stage.name, job).await?;
             if resolved_targets.is_empty() {
                 return Err(anyhow!(
                     "stage '{}' job {} resolved no targets",
@@ -16,9 +20,12 @@ pub(crate) fn validate_plan(plan: &OrchestrationPlan) -> Result<()> {
                     job_idx + 1
                 ));
             }
+            job.targets = resolved_targets;
+            job.target_groups.clear();
+            job.target_tags.clear();
         }
     }
-    Ok(())
+    Ok(ResolvedPlan(Arc::new(plan)))
 }
 
 #[cfg(test)]

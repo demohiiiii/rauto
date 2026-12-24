@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::session_recording;
 
-pub(crate) fn persist_history_jsonl(
+pub(crate) async fn persist_history_jsonl(
     conn: &crate::application::state::ResolvedConnection,
     operation: &str,
     command_label: &str,
@@ -10,7 +10,7 @@ pub(crate) fn persist_history_jsonl(
     jsonl: &str,
 ) {
     let jsonl = normalize_recording_jsonl_for_web_level(level, jsonl);
-    if let Err(e) = history_store::save_recording(
+    if history_store::save_recording(
         HistoryBinding {
             connection_name: conn.connection_name.as_deref(),
             host: &conn.host,
@@ -23,8 +23,11 @@ pub(crate) fn persist_history_jsonl(
         mode,
         record_level_name(level),
         &jsonl,
-    ) {
-        warn!("failed to persist execution history: {}", e);
+    )
+    .await
+    .is_err()
+    {
+        warn!("failed to persist execution history");
     }
 }
 
@@ -67,7 +70,7 @@ pub(crate) fn record_level_name(level: Option<RecordLevel>) -> &'static str {
     }
 }
 
-pub(crate) fn persist_history_if_recorded(
+pub(crate) async fn persist_history_if_recorded(
     conn: &crate::application::state::ResolvedConnection,
     client: &DeviceClient,
     operation: &str,
@@ -78,23 +81,7 @@ pub(crate) fn persist_history_if_recorded(
     let Some(jsonl) = client.recording_jsonl().ok().flatten() else {
         return;
     };
-    let jsonl = normalize_recording_jsonl_for_web_level(level, &jsonl);
-    if let Err(e) = history_store::save_recording(
-        HistoryBinding {
-            connection_name: conn.connection_name.as_deref(),
-            host: &conn.host,
-            port: conn.port,
-            username: &conn.username,
-            device_profile: &conn.device_profile,
-        },
-        operation,
-        command_label,
-        mode,
-        record_level_name(level),
-        &jsonl,
-    ) {
-        warn!("failed to persist execution history: {}", e);
-    }
+    persist_history_jsonl(conn, operation, command_label, mode, level, &jsonl).await;
 }
 
 pub(crate) fn resolve_effective_mode(
@@ -106,7 +93,7 @@ pub(crate) fn resolve_effective_mode(
         .map_err(|e| ApiError::bad_request(e.to_string()))
 }
 
-pub(crate) fn persist_auto_recording_history_jsonl(
+pub(crate) async fn persist_auto_recording_history_jsonl(
     jsonl: &str,
     conn: &crate::application::connection::EffectiveConnection,
     operation: &str,
@@ -127,7 +114,8 @@ pub(crate) fn persist_auto_recording_history_jsonl(
         mode,
         record_level_name(Some(record_level)),
         jsonl,
-    );
+    )
+    .await;
     match result {
         Ok(entry) => {
             tracing::info!(
@@ -136,8 +124,8 @@ pub(crate) fn persist_auto_recording_history_jsonl(
                 entry.record_path
             );
         }
-        Err(e) => {
-            tracing::error!("Failed to auto-save recording history: {}", e);
+        Err(_) => {
+            tracing::error!("Failed to auto-save recording history");
         }
     }
 }

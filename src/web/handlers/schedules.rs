@@ -33,7 +33,7 @@ pub async fn create_schedule(
     State(state): State<Arc<AppState>>,
     Json(definition): Json<ScheduleDefinition>,
 ) -> Result<(StatusCode, Json<StoredSchedule>), ApiError> {
-    validate_definition(&definition)?;
+    validate_definition(&definition).await?;
     let schedule = schedule_store::create_schedule(definition)
         .await
         .map_err(map_store_error)?;
@@ -46,7 +46,7 @@ pub async fn update_schedule(
     Path(id): Path<String>,
     Json(definition): Json<ScheduleDefinition>,
 ) -> Result<Json<StoredSchedule>, ApiError> {
-    validate_definition(&definition)?;
+    validate_definition(&definition).await?;
     let schedule = schedule_store::update_schedule(&id, definition)
         .await
         .map_err(map_store_error)?
@@ -145,8 +145,10 @@ async fn set_enabled(
     Ok(Json(schedule))
 }
 
-fn validate_definition(definition: &ScheduleDefinition) -> Result<(), ApiError> {
-    validate_schedule_definition(definition).map_err(map_validation_error)
+async fn validate_definition(definition: &ScheduleDefinition) -> Result<(), ApiError> {
+    validate_schedule_definition(definition)
+        .await
+        .map_err(map_validation_error)
 }
 
 fn map_validation_error(error: ScheduleDefinitionValidationError) -> ApiError {
@@ -154,8 +156,8 @@ fn map_validation_error(error: ScheduleDefinitionValidationError) -> ApiError {
         ScheduleDefinitionValidationError::Invalid(error) => {
             ApiError::bad_request(error.to_string())
         }
-        ScheduleDefinitionValidationError::Infrastructure(error) => {
-            ApiError::internal(error.to_string())
+        ScheduleDefinitionValidationError::Infrastructure(_) => {
+            ApiError::internal("Unable to validate schedule dependencies")
         }
     }
 }

@@ -112,6 +112,14 @@ export function credentialErrorMessage(
   translate: CredentialTranslate = identityTranslate,
 ): string {
   const message = credentialErrorText(error).trim();
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    error.status === 412
+  ) {
+    return translate("credentialChanged");
+  }
   const invalidNameMatch = message.match(invalidCredentialNameError);
   if (invalidNameMatch) {
     return invalidNameMatch[1].trim()

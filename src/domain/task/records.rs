@@ -1,6 +1,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Serialize)]
+pub struct TaskRunListItem {
+    pub task_id: String,
+    pub operation: String,
+    pub status: String,
+    pub outcome: Option<String>,
+    pub summary: String,
+    pub success: bool,
+    pub agent_name: Option<String>,
+    pub source: Option<String>,
+    pub target_label: Option<String>,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+    pub execution_time_ms: Option<u64>,
+    pub has_recording: bool,
+    pub has_error: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRunRecord {
     pub task_id: String,
@@ -60,6 +78,10 @@ pub fn extract_task_artifacts(
     let Some(result) = result else {
         return artifacts;
     };
+    let payload = result
+        .get("data")
+        .filter(|data| data.is_object() && result.get("success").is_some_and(Value::is_boolean))
+        .unwrap_or(result);
 
     push_text_artifact(
         &mut artifacts,
@@ -67,7 +89,7 @@ pub fn extract_task_artifacts(
         completed_at,
         "recording_jsonl",
         "Session Recording",
-        result.get("recording_jsonl").and_then(Value::as_str),
+        payload.get("recording_jsonl").and_then(Value::as_str),
         Some("application/jsonl"),
     );
     push_text_artifact(
@@ -76,7 +98,7 @@ pub fn extract_task_artifacts(
         completed_at,
         "rendered_commands",
         "Rendered Commands",
-        result.get("rendered_commands").and_then(Value::as_str),
+        payload.get("rendered_commands").and_then(Value::as_str),
         Some("text/plain"),
     );
     push_json_artifact(
@@ -85,7 +107,7 @@ pub fn extract_task_artifacts(
         completed_at,
         "tx_result_json",
         "Tx Result",
-        result.get("tx_result"),
+        payload.get("tx_result"),
     );
     push_json_artifact(
         &mut artifacts,
@@ -93,7 +115,9 @@ pub fn extract_task_artifacts(
         completed_at,
         "workflow_result_json",
         "Workflow Result",
-        result.get("workflow_result"),
+        payload
+            .get("tx_workflow_result")
+            .or_else(|| payload.get("workflow_result")),
     );
     push_json_artifact(
         &mut artifacts,
@@ -101,7 +125,9 @@ pub fn extract_task_artifacts(
         completed_at,
         "orchestration_result_json",
         "Orchestration Result",
-        result.get("result"),
+        payload
+            .get("orchestration_result")
+            .or_else(|| payload.get("result")),
     );
     push_json_artifact(
         &mut artifacts,

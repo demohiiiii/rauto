@@ -32,8 +32,9 @@ pub async fn execute_claimed_run(
         }
         ScheduledAction::TxWorkflow { .. } => TaskOperation::TxWorkflow,
     };
-    task_store::save_task_accepted(&task_id, operation).map_err(|error| error.to_string())?;
-    task_store::set_task_source(&task_id, "cron").map_err(|error| error.to_string())?;
+    task_store::save_scheduled_task_accepted(&task_id, operation)
+        .await
+        .map_err(|error| error.to_string())?;
 
     let started_at = Utc::now();
     let started_instant = Instant::now();
@@ -67,6 +68,7 @@ pub async fn execute_claimed_run(
                     error: None,
                 };
                 task_store::save_task_callback(&callback, TaskOperation::Exec)
+                    .await
                     .map_err(|error| error.to_string())?;
                 Ok(())
             }
@@ -173,8 +175,11 @@ pub async fn execute_claimed_run(
         result: None,
         error: Some(failure.clone()),
     };
-    if let Err(error) = task_store::save_task_callback(&callback, operation) {
-        return Err(format!("{failure}; failed to persist task result: {error}"));
+    if task_store::finish_scheduled_if_pending(&callback, operation)
+        .await
+        .is_err()
+    {
+        return Err(format!("{failure}; failed to persist task result"));
     }
     Err(failure)
 }

@@ -11,6 +11,7 @@ import {
 } from "../model/credentials.js";
 import type {
   CredentialForm,
+  CredentialDetail,
   CredentialImportReport,
   CredentialsApi,
   CredentialsPageState,
@@ -24,6 +25,9 @@ export function createCredentialsPageWorkspace(
 ): CredentialsPageWorkspace {
   const api = Object.assign({}, credentialsApi, options.api) as CredentialsApi;
   const stateStore = writable<CredentialsPageState>(newCredentialsPageState());
+  let detail: CredentialDetail | undefined;
+  let selection = 0;
+  let listRequest = 0;
   const displayStateStore = derived(
     [stateStore, currentLanguageState],
     ([$state]) => credentialsPagePresentation($state),
@@ -36,11 +40,18 @@ export function createCredentialsPageWorkspace(
   }
 
   async function selectCredential(id: string): Promise<void> {
+    const generation = ++selection;
+    detail = undefined;
     updateState((state) => {
       state.selectedId = id;
+      state.deleteTarget = null;
+      state.form = newCredentialForm();
     });
     try {
-      const row = credentialRow(await api.getCredential(id));
+      const loaded = await api.getCredential(id);
+      if (generation !== selection || loaded.id !== id) return;
+      const row = credentialRow(loaded);
+      detail = loaded;
       updateState((state) => {
         if (state.selectedId !== id) return;
         state.form = newCredentialForm(row);
@@ -48,7 +59,7 @@ export function createCredentialsPageWorkspace(
       });
     } catch (error) {
       updateState((state) => {
-        if (state.selectedId !== id) return;
+        if (generation !== selection || state.selectedId !== id) return;
         state.status = {
           text: credentialErrorMessage(error, t),
           tone: "error",
@@ -58,7 +69,10 @@ export function createCredentialsPageWorkspace(
   }
 
   function resetForm(): void {
+    selection++;
+    detail = undefined;
     updateState((state) => {
+      state.deleteTarget = null;
       state.form = newCredentialForm();
       state.selectedId = "";
       state.status = { text: "", tone: "info" };
@@ -66,20 +80,25 @@ export function createCredentialsPageWorkspace(
   }
 
   async function loadCredentials(selectId = ""): Promise<void> {
+    const request = ++listRequest;
+    const generation = selection;
     updateState((state) => {
       state.loading = true;
     });
     try {
       const payload = await api.listCredentials();
+      if (request !== listRequest) return;
       const credentials = payload.map(credentialRow);
       const current = get(stateStore);
       const nextId = selectId || current.selectedId || credentials[0]?.id || "";
       updateState((state) => {
         state.credentials = credentials;
       });
+      if (generation !== selection) return;
       if (nextId) await selectCredential(nextId);
       else resetForm();
     } catch (error) {
+      if (request !== listRequest || generation !== selection) return;
       updateState((state) => {
         state.status = {
           text: credentialErrorMessage(error, t),
@@ -87,14 +106,24 @@ export function createCredentialsPageWorkspace(
         };
       });
     } finally {
-      updateState((state) => {
-        state.loading = false;
-      });
+      if (request === listRequest) {
+        updateState((state) => {
+          state.loading = false;
+        });
+      }
     }
   }
 
   async function save(): Promise<void> {
     const current = get(stateStore);
+    if (
+      current.saving ||
+      current.deleting ||
+      current.loading ||
+      (current.selectedId && current.selectedId !== detail?.id)
+    )
+      return;
+    const generation = selection;
     const validationMessage = credentialFormValidationMessage(current.form, {
       editing: Boolean(current.selectedId),
       translate: t,
@@ -111,17 +140,25 @@ export function createCredentialsPageWorkspace(
     try {
       const payload = credentialSavePayload(current.form);
       const response = current.selectedId
-        ? await api.updateCredential(current.selectedId, payload)
+        ? await api.updateCredential(current.selectedId, payload, detail?.etag)
         : await api.createCredential(payload);
+      if (generation !== selection) return;
       const row = credentialRow(response);
+      detail = undefined;
       updateState((state) => {
         state.selectedId = row.id;
       });
       await loadCredentials(row.id);
+      if (
+        get(stateStore).selectedId !== row.id ||
+        get(stateStore).status.tone === "error"
+      )
+        return;
       updateState((state) => {
         state.status = { text: t("credentialSaved"), tone: "success" };
       });
     } catch (error) {
+      if (generation !== selection) return;
       updateState((state) => {
         state.status = {
           text: credentialErrorMessage(error, t),
@@ -137,8 +174,14 @@ export function createCredentialsPageWorkspace(
 
   async function remove(): Promise<void> {
     const current = get(stateStore);
+    const generation = selection;
     const target = current.deleteTarget;
-    if (!target || current.deleting || current.saving) {
+    if (
+      !target ||
+      target.id !== detail?.id ||
+      current.deleting ||
+      current.saving
+    ) {
       return;
     }
     updateState((state) => {
@@ -146,7 +189,16 @@ export function createCredentialsPageWorkspace(
       state.status = { text: "", tone: "info" };
     });
     try {
-      await api.deleteCredential(target.id);
+      await api.deleteCredential(target.id, detail.etag);
+      if (generation !== selection) {
+        updateState((state) => {
+          state.credentials = state.credentials.filter(
+            (row) => row.id !== target.id,
+          );
+        });
+        return;
+      }
+      detail = undefined;
       updateState((state) => {
         state.deleteTarget = null;
         if (state.selectedId === target.id) {
@@ -155,10 +207,12 @@ export function createCredentialsPageWorkspace(
         }
       });
       await loadCredentials();
+      if (get(stateStore).status.tone === "error") return;
       updateState((state) => {
         state.status = { text: t("credentialDeleted"), tone: "success" };
       });
     } catch (error) {
+      if (generation !== selection) return;
       updateState((state) => {
         state.status = {
           text: credentialErrorMessage(error, t),
@@ -201,10 +255,13 @@ export function createCredentialsPageWorkspace(
     requestRemove() {
       const current = get(stateStore);
       if (current.deleting || current.saving || current.loading) return;
-      const target = current.credentials.find(
-        (row) => row.id === current.selectedId,
-      );
-      if (!target || target.referencingConnections.length) return;
+      if (
+        !detail ||
+        detail.id !== current.selectedId ||
+        detail.referencing_connections.length
+      )
+        return;
+      const target = credentialRow(detail);
       updateState((state) => {
         state.deleteTarget = target;
         state.status = { text: "", tone: "info" };

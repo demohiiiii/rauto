@@ -1,13 +1,15 @@
 use crate::cli::InteractiveTemplateCommands;
-use crate::config::content_store;
+use crate::config::content_store::Content;
 use crate::config::interactive_template::normalize_interactive_template_body;
 use anyhow::Result;
 use std::path::PathBuf;
 
-pub(crate) fn run_interactive_template_command(cmd: InteractiveTemplateCommands) -> Result<()> {
+pub(crate) async fn run_interactive_template_command(
+    cmd: InteractiveTemplateCommands,
+) -> Result<()> {
     match cmd {
         InteractiveTemplateCommands::List => {
-            let names = content_store::list_interactive_template_names()?;
+            let names = Content::Interactive.names().await?;
             if names.is_empty() {
                 println!("-");
             } else {
@@ -18,8 +20,10 @@ pub(crate) fn run_interactive_template_command(cmd: InteractiveTemplateCommands)
         }
         InteractiveTemplateCommands::Show { name } => {
             let safe_name = safe_interactive_template_name(&name)?;
-            let stored =
-                content_store::load_interactive_template(&safe_name)?.ok_or_else(|| {
+            let stored = Content::Interactive
+                .load(&safe_name)
+                .await?
+                .ok_or_else(|| {
                     anyhow::anyhow!("interactive command template '{}' not found", safe_name)
                 })?;
             println!("{}", stored.content);
@@ -31,7 +35,7 @@ pub(crate) fn run_interactive_template_command(cmd: InteractiveTemplateCommands)
         } => {
             let safe_name = safe_interactive_template_name(&name)?;
             let body = normalize_interactive_template_body_from_input(&safe_name, file, content)?;
-            let created = content_store::create_interactive_template(&safe_name, &body)?;
+            let created = Content::Interactive.create(&safe_name, &body).await?;
             if !created {
                 return Err(anyhow::anyhow!(
                     "interactive command template '{}' already exists",
@@ -47,7 +51,7 @@ pub(crate) fn run_interactive_template_command(cmd: InteractiveTemplateCommands)
         } => {
             let safe_name = safe_interactive_template_name(&name)?;
             let body = normalize_interactive_template_body_from_input(&safe_name, file, content)?;
-            let updated = content_store::update_interactive_template(&safe_name, &body)?;
+            let updated = Content::Interactive.update(&safe_name, &body).await?;
             if !updated {
                 return Err(anyhow::anyhow!(
                     "interactive command template '{}' not found",
@@ -58,7 +62,7 @@ pub(crate) fn run_interactive_template_command(cmd: InteractiveTemplateCommands)
         }
         InteractiveTemplateCommands::Delete { name } => {
             let safe_name = safe_interactive_template_name(&name)?;
-            let deleted = content_store::delete_interactive_template(&safe_name)?;
+            let deleted = Content::Interactive.delete(&safe_name).await?;
             if !deleted {
                 return Err(anyhow::anyhow!(
                     "interactive command template '{}' not found",

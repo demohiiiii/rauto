@@ -168,6 +168,24 @@ pub async fn web_logout(
     Ok(response)
 }
 
+pub(super) async fn require_web_manager(
+    Extension(access): Extension<InventoryAccess>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if access != InventoryAccess::WebManager {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(crate::web::models::ApiResponse::failure(
+                "forbidden",
+                "Web management access required",
+            )),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 pub async fn web_auth_middleware(
     State(auth): State<Arc<WebAuth>>,
     mut request: Request,

@@ -1,12 +1,12 @@
 use super::*;
-pub use crate::application::execution::ShowObjectsQuery;
+use crate::application::execution::ShowObjectsQuery;
 
 #[cfg(feature = "agent")]
 pub async fn execute_orchestration_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecuteOrchestrationRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<AsyncTaskAcceptedResponse>>), ApiError> {
-    let response = queue_orchestration_async_task(state, req)?;
+    let response = queue_orchestration_async_task(state, req).await?;
     Ok((StatusCode::ACCEPTED, Json(ApiResponse::accepted(response))))
 }
 
@@ -24,7 +24,7 @@ pub async fn exec_command_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<AsyncTaskAcceptedResponse>>), ApiError> {
-    let response = queue_exec_async_task(state, req)?;
+    let response = queue_exec_async_task(state, req).await?;
     Ok((StatusCode::ACCEPTED, Json(ApiResponse::accepted(response))))
 }
 
@@ -33,7 +33,7 @@ pub async fn execute_template_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecuteTemplateRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<AsyncTaskAcceptedResponse>>), ApiError> {
-    let response = queue_template_async_task(state, req)?;
+    let response = queue_template_async_task(state, req).await?;
     Ok((StatusCode::ACCEPTED, Json(ApiResponse::accepted(response))))
 }
 
@@ -96,7 +96,7 @@ pub async fn execute_tx_workflow_async(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExecuteTxWorkflowRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<AsyncTaskAcceptedResponse>>), ApiError> {
-    let response = queue_tx_workflow_async_task(state, req)?;
+    let response = queue_tx_workflow_async_task(state, req).await?;
     Ok((StatusCode::ACCEPTED, Json(ApiResponse::accepted(response))))
 }
 

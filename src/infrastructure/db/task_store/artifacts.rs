@@ -1,16 +1,14 @@
-use super::*;
-use crate::domain::task::extract_task_artifacts;
-use serde_json::Value;
+use crate::domain::task::TaskArtifactRecord;
+use anyhow::Result;
 
 pub(super) async fn replace_task_artifacts(
+    connection: &mut sqlx::SqliteConnection,
     task_id: &str,
-    completed_at: &str,
-    result: Option<&Value>,
+    artifacts: &[TaskArtifactRecord],
 ) -> Result<()> {
-    let artifacts = extract_task_artifacts(task_id, completed_at, result);
     sqlx::query("DELETE FROM task_artifacts WHERE task_id = ?")
         .bind(task_id)
-        .execute(db::pool())
+        .execute(&mut *connection)
         .await?;
     for artifact in artifacts {
         sqlx::query(
@@ -28,7 +26,7 @@ pub(super) async fn replace_task_artifacts(
         .bind(artifact.size_bytes.map(|value| value as i64))
         .bind(&artifact.content_text)
         .bind(&artifact.created_at)
-        .execute(db::pool())
+        .execute(&mut *connection)
         .await?;
     }
     Ok(())

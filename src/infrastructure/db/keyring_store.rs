@@ -7,6 +7,7 @@ use rand::{TryRng, rngs::SysRng};
 
 mod backend;
 mod master_key;
+pub(super) use master_key::validate_restored_key;
 use master_key::{Access, master_key};
 #[cfg(test)]
 pub(crate) use master_key::{forget_test_cache, mock_entry, with_test_keyring};

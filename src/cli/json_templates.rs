@@ -1,5 +1,5 @@
 use crate::cli::JsonTemplateCommands;
-use crate::config::content_store;
+use crate::config::content_store::Content;
 use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -19,22 +19,24 @@ impl JsonTemplateKind {
     }
 }
 
-pub(crate) fn run_orchestration_template_command(cmd: JsonTemplateCommands) -> Result<()> {
+pub(crate) async fn run_orchestration_template_command(cmd: JsonTemplateCommands) -> Result<()> {
     match cmd {
         JsonTemplateCommands::List => {
-            let items = content_store::list_orchestration_templates()?;
+            let items = Content::Orchestration.names().await?;
             if items.is_empty() {
                 println!("-");
             } else {
                 for item in items {
-                    println!("- {}", item.name);
+                    println!("- {}", item);
                 }
             }
         }
         JsonTemplateCommands::Show { name } => {
             let safe_name = safe_json_template_name(&name)?;
-            let stored =
-                content_store::load_orchestration_template(&safe_name)?.ok_or_else(|| {
+            let stored = Content::Orchestration
+                .load(&safe_name)
+                .await?
+                .ok_or_else(|| {
                     anyhow::anyhow!("orchestration template '{}' not found", safe_name)
                 })?;
             println!("{}", stored.content);
@@ -46,7 +48,7 @@ pub(crate) fn run_orchestration_template_command(cmd: JsonTemplateCommands) -> R
         } => {
             let safe_name = safe_json_template_name(&name)?;
             let body = read_json_template_body(JsonTemplateKind::Orchestration, file, content)?;
-            let created = content_store::create_orchestration_template(&safe_name, &body)?;
+            let created = Content::Orchestration.create(&safe_name, &body).await?;
             if !created {
                 return Err(anyhow::anyhow!(
                     "orchestration template '{}' already exists",
@@ -62,7 +64,7 @@ pub(crate) fn run_orchestration_template_command(cmd: JsonTemplateCommands) -> R
         } => {
             let safe_name = safe_json_template_name(&name)?;
             let body = read_json_template_body(JsonTemplateKind::Orchestration, file, content)?;
-            let updated = content_store::update_orchestration_template(&safe_name, &body)?;
+            let updated = Content::Orchestration.update(&safe_name, &body).await?;
             if !updated {
                 return Err(anyhow::anyhow!(
                     "orchestration template '{}' not found",
@@ -73,7 +75,7 @@ pub(crate) fn run_orchestration_template_command(cmd: JsonTemplateCommands) -> R
         }
         JsonTemplateCommands::Delete { name } => {
             let safe_name = safe_json_template_name(&name)?;
-            let deleted = content_store::delete_orchestration_template(&safe_name)?;
+            let deleted = Content::Orchestration.delete(&safe_name).await?;
             if !deleted {
                 return Err(anyhow::anyhow!(
                     "orchestration template '{}' not found",

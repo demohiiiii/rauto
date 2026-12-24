@@ -1,4 +1,5 @@
-use crate::config::{connection_store, connection_store::SavedConnection};
+use crate::config::connection_store::SavedConnection;
+use crate::config::device_credential_store::CredentialSummary;
 use crate::web::error::ApiError;
 use crate::web::models::{
     ApiResponse, ConfigBatchFetchRequest, ConfigBatchFetchResponse, ConfigFetchRequest,
@@ -20,8 +21,6 @@ use axum::{
 };
 use std::sync::Arc;
 
-#[cfg(feature = "agent")]
-mod async_tasks;
 mod command_templates;
 mod config_catalog;
 mod connections;
@@ -30,7 +29,7 @@ mod device_config_history;
 mod device_discovery;
 mod execute;
 pub(crate) mod integrations;
-pub(crate) mod interactive_templates;
+mod interactive_templates;
 mod json_templates;
 mod maintenance;
 mod netfact;
@@ -41,11 +40,12 @@ mod show_objects_custom;
 mod textfsm_custom;
 mod textfsm_exports;
 #[cfg(feature = "agent")]
-use crate::application::execution::{queue_exec_async_task, queue_template_async_task};
+use crate::application::execution::{
+    queue_exec_async_task, queue_orchestration_async_task, queue_template_async_task,
+    queue_tx_workflow_async_task,
+};
 #[cfg(feature = "agent")]
 use crate::interfaces::api::models::AsyncTaskAcceptedResponse;
-#[cfg(feature = "agent")]
-pub(crate) use async_tasks::{queue_orchestration_async_task, queue_tx_workflow_async_task};
 pub use command_templates::{
     create_template, delete_template, get_template, inspect_command_template, list_templates,
     update_template,
@@ -68,8 +68,10 @@ pub use connections::{
     list_session_history_devices, test_connection, upsert_connection, upsert_inventory_group,
     upsert_inventory_label,
 };
+#[cfg(any(feature = "agent", test))]
+pub use credentials::list_credentials;
 pub use credentials::{
-    create_credential, delete_credential, get_credential, import_credentials, list_credentials,
+    create_credential, credential_catalog, delete_credential, get_credential, import_credentials,
     update_credential,
 };
 pub use device_config_history::{
@@ -80,15 +82,15 @@ pub use device_discovery::{
     cancel_device_discovery_run, create_device_discovery_run, get_device_discovery_run,
     import_device_discovery_results, list_device_discovery_runs,
 };
-#[cfg(feature = "agent")]
-pub use execute::{
-    ShowObjectsQuery, exec_command_async, execute_orchestration_async, execute_template_async,
-    execute_tx_workflow_async,
-};
 pub use execute::{
     exec_command, execute_exec_batch, execute_interactive, execute_interactive_batch,
     execute_orchestration, execute_show, execute_show_batch, execute_template, execute_tx_workflow,
     execute_upload, fetch_config, fetch_config_batch, list_show_objects, render_template,
+};
+#[cfg(feature = "agent")]
+pub use execute::{
+    exec_command_async, execute_orchestration_async, execute_template_async,
+    execute_tx_workflow_async,
 };
 pub use interactive_templates::{
     create_interactive_template, delete_interactive_template, get_builtin_interactive_template,
@@ -163,22 +165,15 @@ fn saved_connection_detail_response(
     name: &str,
     path: &std::path::Path,
     data: &SavedConnection,
+    credential: CredentialSummary,
 ) -> SavedConnectionDetail {
     SavedConnectionDetail {
         name: name.to_string(),
         path: path.to_string_lossy().to_string(),
-        has_password: connection_store::has_saved_password(data),
-        has_enable_password: connection_store::has_saved_enable_password(data),
-        credential_name: data
-            .credential_id
-            .as_deref()
-            .and_then(|id| crate::config::device_credential_store::get_credential(id).ok())
-            .map(|credential| credential.name),
-        credential_required: data
-            .credential_id
-            .as_deref()
-            .and_then(|id| crate::config::device_credential_store::get_credential(id).ok())
-            .is_none(),
+        has_password: credential.has_password,
+        has_enable_password: credential.has_enable_password,
+        credential_required: credential.name.is_none(),
+        credential_name: credential.name,
         connection: ConnectionRequest {
             keep_alive: None,
             connection_name: Some(name.to_string()),

@@ -1,15 +1,13 @@
 #[cfg(feature = "agent")]
 use crate::agent::registration::AgentRegistrar;
+pub use crate::application::connection::EffectiveConnection as ResolvedConnection;
 use crate::application::error::ApiError;
 use crate::application::options::ConnectionDefaults;
-use crate::config::connection_resolver::ResolvedConnection as SavedResolvedConnection;
+#[cfg(feature = "agent")]
+use crate::application::{async_tasks::AgentTasks, task_events::TaskReportContext};
 use crate::config::connection_store;
-use crate::config::linux_shell::LinuxShellFlavor;
-use crate::config::ssh_security::SshSecurityProfile;
 use crate::config::template_loader::DEFAULT_DEVICE_PROFILE;
-use crate::domain::device::DeviceEncoding;
 use crate::interfaces::api::models::{ConnectionRequest, SessionRetryOptions};
-use rneter::session::{DetectRequest, SshAuthMethod};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::OnceLock;
@@ -31,6 +29,8 @@ pub struct AppState {
     pub api_token: Option<String>,
     #[cfg(feature = "agent")]
     registrar: Option<Arc<AgentRegistrar>>,
+    #[cfg(feature = "agent")]
+    pub(crate) accepted_task: Option<TaskReportContext>,
     runtime: Arc<RuntimeState>,
 }
 
@@ -40,6 +40,10 @@ struct DiscoveryTask {
 }
 
 struct RuntimeState {
+    #[cfg(feature = "agent")]
+    probes: tokio::sync::Semaphore,
+    #[cfg(feature = "agent")]
+    agent_tasks: AgentTasks,
     #[cfg(feature = "agent")]
     started_at: Instant,
     netfact: OnceLock<Option<crate::domain::netfact::Sink>>,
@@ -90,8 +94,14 @@ impl AppState {
             #[cfg(feature = "agent")]
             registrar: None,
             #[cfg(feature = "agent")]
+            accepted_task: None,
+            #[cfg(feature = "agent")]
             api_token: None,
             runtime: Arc::new(RuntimeState {
+                #[cfg(feature = "agent")]
+                probes: tokio::sync::Semaphore::new(super::device_probe::MAX_MANUAL_PROBES),
+                #[cfg(feature = "agent")]
+                agent_tasks: AgentTasks::default(),
                 #[cfg(feature = "agent")]
                 started_at: Instant::now(),
                 netfact: OnceLock::new(),
@@ -155,16 +165,10 @@ impl AppState {
         self.runtime.running_tasks.fetch_sub(1, Ordering::Relaxed);
     }
 
-    pub async fn inventory_changed(&self, _operation: &str) {
+    pub fn inventory_changed(&self) {
         #[cfg(feature = "agent")]
-        if let Some(registrar) = self.registrar()
-            && let Err(error) = registrar.trigger_device_inventory_sync_if_changed(5).await
-        {
-            tracing::warn!(
-                "failed to schedule device inventory sync after {}: {}",
-                _operation,
-                error
-            );
+        if let Some(registrar) = &self.registrar {
+            registrar.inventory_changed();
         }
     }
 
@@ -192,7 +196,7 @@ impl AppState {
         self.runtime.shutdown_tx.subscribe()
     }
 
-    pub fn resolve_connection(
+    pub async fn resolve_connection(
         &self,
         incoming: Option<ConnectionRequest>,
     ) -> Result<ResolvedConnection, ApiError> {
@@ -219,7 +223,7 @@ impl AppState {
                 incoming.vars = overrides.vars.clone();
             }
         }
-        merge_connection_options(&self.defaults, Some(incoming))
+        merge_connection_options(&self.defaults, Some(incoming)).await
     }
 
     #[cfg(feature = "server")]
@@ -259,13 +263,25 @@ impl AppState {
         self.registrar.clone()
     }
 
+    #[cfg(feature = "agent")]
+    pub(super) fn probe_slots(&self) -> &tokio::sync::Semaphore {
+        &self.runtime.probes
+    }
+
+    #[cfg(feature = "agent")]
+    pub(crate) fn agent_tasks(&self) -> &AgentTasks {
+        &self.runtime.agent_tasks
+    }
+
     pub fn acquire_task_guard(self: &Arc<Self>, enabled: bool) -> Option<RunningTaskGuard> {
         if !enabled {
             return None;
         }
         self.inc_running_tasks();
         Some(RunningTaskGuard {
-            state: Some(self.clone()),
+            state: self.clone(),
+            #[cfg(feature = "agent")]
+            interrupted: None,
         })
     }
 
@@ -312,48 +328,22 @@ impl AppState {
 }
 
 pub struct RunningTaskGuard {
-    state: Option<Arc<AppState>>,
+    state: Arc<AppState>,
+    #[cfg(feature = "agent")]
+    pub(crate) interrupted: Option<TaskReportContext>,
 }
 
 impl Drop for RunningTaskGuard {
     fn drop(&mut self) {
-        if let Some(state) = self.state.take() {
-            state.dec_running_tasks();
+        self.state.dec_running_tasks();
+        #[cfg(feature = "agent")]
+        if let Some(context) = self.interrupted.take()
+            && !context.is_finished()
+        {
+            self.state
+                .agent_tasks()
+                .interrupt(self.state.clone(), context);
         }
-    }
-}
-
-pub struct ResolvedConnection {
-    pub(crate) engine: crate::Engine,
-    pub credential_id: Option<String>,
-    pub keep_alive: Option<crate::domain::connection::ConnectionKeepAlive>,
-    pub connection_name: Option<String>,
-    pub host: String,
-    pub username: String,
-    pub auth: SshAuthMethod,
-    pub password: String,
-    pub port: u16,
-    pub connect_timeout_secs: Option<u64>,
-    pub enable_password: Option<String>,
-    pub ssh_security: SshSecurityProfile,
-    pub linux_shell_flavor: Option<LinuxShellFlavor>,
-    pub output_encoding: DeviceEncoding,
-    pub device_profile: String,
-    pub vars: serde_json::Value,
-    pub force_autodetect: bool,
-    pub retry_policy: rneter::session::RetryPolicy,
-}
-
-impl ResolvedConnection {
-    pub fn execution_context(&self) -> rneter::session::ExecutionContext {
-        crate::device::configure_keep_alive(
-            crate::manager_execution_context_with_security(
-                None,
-                self.ssh_security,
-                self.connect_timeout_secs,
-            ),
-            self.keep_alive,
-        )
     }
 }
 
@@ -423,7 +413,7 @@ fn resolve_session_retry_policy(
     Ok(policy)
 }
 
-pub fn merge_connection_options(
+pub async fn merge_connection_options(
     defaults: &ConnectionDefaults,
     incoming: Option<ConnectionRequest>,
 ) -> Result<ResolvedConnection, ApiError> {
@@ -450,15 +440,21 @@ pub fn merge_connection_options(
         .clone()
         .or_else(|| defaults.connection.clone());
     let saved = if let Some(name) = connection_name.as_ref() {
+        connection_store::safe_connection_name(name)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
         Some(
-            connection_store::load_connection(name)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
+            connection_store::find_connection_raw(name)
+                .await
+                .map_err(|_| ApiError::internal("Unable to load saved connection"))?
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!("saved connection '{name}' not found"))
+                })?,
         )
     } else {
         None
     };
 
-    merge_connection_sources(defaults, incoming, saved, connection_name)
+    merge_connection_sources(defaults, incoming, saved, connection_name).await
 }
 
 pub async fn resolve_autodetect_connection(
@@ -471,35 +467,17 @@ pub async fn resolve_autodetect_connection_with_mode(
     mut conn: ResolvedConnection,
     connection_mode: rneter::session::ConnectionMode,
 ) -> Result<ResolvedConnection, ApiError> {
-    let request = DetectRequest::new_with_auth(
-        conn.username.clone(),
-        conn.host.clone(),
-        conn.port,
-        conn.auth.clone(),
-    )
-    .with_output_encoding(conn.output_encoding.to_text_encoding());
     let context = conn
         .execution_context()
         .with_connection_mode(connection_mode);
-    (conn.device_profile, conn.linux_shell_flavor) =
-        crate::application::autodetect::resolve_connection_profile(
-            &conn.engine,
-            request,
-            conn.enable_password.clone(),
-            context,
-            conn.device_profile,
-            conn.linux_shell_flavor,
-            conn.force_autodetect,
-        )
-        .await
-        .map_err(ApiError::from)?;
+    conn.autodetect(context).await?;
     Ok(conn)
 }
 
-fn merge_connection_sources(
+async fn merge_connection_sources(
     defaults: &ConnectionDefaults,
     incoming: ConnectionRequest,
-    saved: Option<SavedResolvedConnection>,
+    snapshot: Option<connection_store::SavedConnection>,
     connection_name: Option<String>,
 ) -> Result<ResolvedConnection, ApiError> {
     if incoming.connect_timeout_secs == Some(0) {
@@ -510,49 +488,21 @@ fn merge_connection_sources(
     if let Some(options) = incoming.keep_alive {
         options.validate().map_err(ApiError::bad_request)?;
     }
-    let saved = saved.as_ref();
+    let saved = snapshot.as_ref();
     let incoming_vars = incoming.vars;
-    let requested_credential_id = incoming.credential_id.clone().or_else(|| {
-        defaults.credential.as_deref().and_then(|selector| {
-            crate::config::device_credential_store::find_credential_by_name(selector)
-                .or_else(|_| crate::config::device_credential_store::get_credential(selector))
-                .ok()
-                .map(|item| item.id)
-        })
-    });
-    let credential = requested_credential_id
-        .as_deref()
-        .map(crate::config::device_credential_store::resolve_credential)
-        .transpose()
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let credential_id = requested_credential_id
-        .or_else(|| saved.and_then(|connection| connection.credential_id.clone()));
-    if credential_id.is_none() {
-        return Err(ApiError::bad_request("device credential is required"));
-    }
+    let credential = crate::config::connection_resolver::resolve_authentication(
+        incoming.credential_id.as_deref(),
+        defaults.credential.as_deref(),
+        saved,
+    )
+    .await
+    .map_err(ApiError::credential)?;
 
     let host = incoming
         .host
         .or_else(|| saved.and_then(|s| s.host.clone()))
         .or_else(|| defaults.host.clone())
         .ok_or_else(|| ApiError::bad_request("host is required"))?;
-
-    let username = credential
-        .as_ref()
-        .map(|value| value.username.clone())
-        .or_else(|| saved.and_then(|s| s.username.clone()))
-        .ok_or_else(|| ApiError::bad_request("device credential is required"))?;
-
-    let password = credential
-        .as_ref()
-        .map(|value| value.password.clone())
-        .or_else(|| saved.and_then(|s| s.password.clone()))
-        .unwrap_or_default();
-    let auth = credential
-        .as_ref()
-        .map(|value| value.auth.clone())
-        .or_else(|| saved.and_then(|connection| connection.auth.clone()))
-        .ok_or_else(|| ApiError::bad_request("device credential is required"))?;
 
     let port = incoming
         .port
@@ -570,10 +520,7 @@ fn merge_connection_sources(
             .filter(has_non_empty_json_object)
             .unwrap_or_else(|| serde_json::json!({}))
     };
-    let enable_password = credential
-        .as_ref()
-        .and_then(|value| value.runtime_enable_password())
-        .or_else(|| saved.and_then(|s| s.enable_password.clone()));
+    let enable_password = credential.runtime_enable_password();
     let ssh_security = incoming
         .ssh_security
         .or_else(|| saved.and_then(|s| s.ssh_security))
@@ -594,13 +541,14 @@ fn merge_connection_sources(
         .unwrap_or_else(|| DEFAULT_DEVICE_PROFILE.to_string());
     Ok(ResolvedConnection {
         engine: defaults.engine.clone(),
-        credential_id,
+        saved: snapshot.map(Box::new),
+        credential_id: Some(credential.id),
         keep_alive: incoming.keep_alive,
         connection_name,
         host,
-        username,
-        auth,
-        password,
+        username: credential.username,
+        auth: credential.auth,
+        password: credential.password,
         port,
         connect_timeout_secs,
         enable_password,
@@ -624,7 +572,6 @@ fn has_non_empty_json_object(value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::AppState;
-    use super::SavedResolvedConnection;
     use super::merge_connection_sources;
     use crate::application::error::ApiError;
     use crate::application::error::ErrorKind;
@@ -729,33 +676,40 @@ mod tests {
         }
     }
 
-    fn saved_connection(enable_password: Option<&str>) -> SavedResolvedConnection {
-        SavedResolvedConnection {
-            saved: SavedConnection {
-                credential_id: Some("credential-1".to_string()),
-                host: Some("saved-host".to_string()),
-                port: Some(2022),
-                connect_timeout_secs: Some(45),
-                device_model: None,
-                software_version: None,
-                ssh_security: Some(SshSecurityProfile::Secure),
-                linux_shell_flavor: None,
-                output_encoding: DeviceEncoding::Gbk,
-                device_profile: Some("saved-profile".to_string()),
-                enabled: true,
-                labels: vec!["core".to_string()],
-                groups: vec!["access".to_string()],
-                vars: serde_json::json!({"site":"lab-a"}),
-            },
-            username: Some("saved-user".to_string()),
-            auth: Some(rneter::session::SshAuthMethod::password("saved-pass")),
-            password: Some("saved-pass".to_string()),
+    fn saved_connection(enable_password: Option<&str>) -> SavedConnection {
+        use crate::config::device_credential_store::{DeviceCredentialInput, create_credential};
+        let credential = create_credential(&DeviceCredentialInput {
+            name: "saved".into(),
+            username: "saved-user".into(),
+            password: Some("saved-pass".into()),
+            enable_enabled: true,
             enable_password: enable_password.map(ToOwned::to_owned),
+            ..Default::default()
+        })
+        .unwrap();
+        SavedConnection {
+            credential_id: Some(credential.id),
+            host: Some("saved-host".to_string()),
+            port: Some(2022),
+            connect_timeout_secs: Some(45),
+            device_model: None,
+            software_version: None,
+            ssh_security: Some(SshSecurityProfile::Secure),
+            linux_shell_flavor: None,
+            output_encoding: DeviceEncoding::Gbk,
+            device_profile: Some("saved-profile".to_string()),
+            enabled: true,
+            labels: vec!["core".to_string()],
+            groups: vec!["access".to_string()],
+            vars: serde_json::json!({"site":"lab-a"}),
         }
     }
 
-    #[test]
-    fn merge_connection_sources_uses_saved_runtime_credential_and_explicit_connection_fields() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_connection_sources_uses_saved_runtime_credential_and_explicit_connection_fields()
+    {
+        let _guard = crate::db::isolated_test_db();
+        crate::db::init_sync().unwrap();
         let incoming = ConnectionRequest {
             keep_alive: None,
             connection_name: Some("lab1".to_string()),
@@ -780,6 +734,7 @@ mod tests {
             Some(saved_connection(Some("saved-enable"))),
             Some("lab1".to_string()),
         )
+        .await
         .expect("resolved connection");
 
         assert_eq!(resolved.connection_name.as_deref(), Some("lab1"));
@@ -795,8 +750,65 @@ mod tests {
         assert_eq!(resolved.vars, serde_json::json!({"site":"lab-a"}));
     }
 
-    #[test]
-    fn merge_connection_sources_preserves_enabled_stage_without_password() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credential_override_never_inherits_saved_enable_secret() -> anyhow::Result<()> {
+        use crate::config::device_credential_store::{DeviceCredentialInput, create_credential};
+        let _guard = crate::db::isolated_test_db();
+        crate::db::init_sync()?;
+        let saved = saved_connection(Some("fixture-enable"));
+        let selected = create_credential(&DeviceCredentialInput {
+            name: "selected".into(),
+            username: "other-user".into(),
+            password: Some("fixture-other".into()),
+            ..Default::default()
+        })?;
+        let mut options = defaults();
+        options.credential = Some("missing".into());
+        assert!(
+            merge_connection_sources(
+                &options,
+                ConnectionRequest::default(),
+                Some(saved.clone()),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let request = ConnectionRequest {
+            credential_id: Some(selected.id.clone()),
+            ..Default::default()
+        };
+        let resolved = merge_connection_sources(&options, request, Some(saved.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(resolved.username, "other-user");
+        assert!(resolved.enable_password.is_none());
+        assert_eq!(resolved.credential_id, Some(selected.id));
+        #[cfg(feature = "cli")]
+        {
+            use clap::Parser;
+            crate::config::connection_store::save_connection("edge", &saved)?;
+            let cli = crate::cli::Cli::try_parse_from([
+                "rauto",
+                "device",
+                "test",
+                "--device",
+                "edge",
+                "--credential",
+                "selected",
+            ])?;
+            let resolved =
+                crate::cli::runtime::resolve_effective_connection(&cli.global_opts).await?;
+            assert_eq!(resolved.username, "other-user");
+            assert!(resolved.enable_password.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_connection_sources_preserves_enabled_stage_without_password() {
+        let _guard = crate::db::isolated_test_db();
+        crate::db::init_sync().unwrap();
         let resolved = merge_connection_sources(
             &defaults(),
             ConnectionRequest {
@@ -806,6 +818,7 @@ mod tests {
             Some(saved_connection(Some(""))),
             Some("lab1".to_string()),
         )
+        .await
         .expect("resolved connection");
         assert_eq!(resolved.enable_password, Some(String::new()));
     }

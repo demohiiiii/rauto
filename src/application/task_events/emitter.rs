@@ -13,7 +13,7 @@ pub(crate) fn spawn_recording_event_forwarder(
     plan: RecordingEventPlan,
 ) -> Option<RecordingEventForwarder> {
     let task_ctx = task_ctx.clone()?;
-    let registrar = state.registrar()?;
+    let reporter = task_ctx.reporter.clone()?;
     let agent_name = current_agent_name(state);
     // The recorder may already contain connection setup entries before we subscribe.
     // The forwarder only observes entries emitted after subscription, so finish()
@@ -50,7 +50,7 @@ pub(crate) fn spawn_recording_event_forwarder(
                                     details: event_input.details,
                                     occurred_at: recording_entry_occurred_at(entry.ts_ms),
                                 };
-                                registrar.report_task_event_best_effort(event).await;
+                                reporter.event(event);
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -69,7 +69,7 @@ pub(crate) fn spawn_recording_event_forwarder(
                                 details: Some(json!({ "skipped_events": skipped })),
                                 occurred_at: Utc::now().to_rfc3339(),
                             };
-                            registrar.report_task_event_best_effort(event).await;
+                            reporter.event(event);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -91,12 +91,12 @@ pub(crate) fn spawn_recording_event_forwarder(
     })
 }
 
-pub(crate) fn emit_task_event(
+pub(crate) async fn emit_task_event(
     state: &Arc<AppState>,
     task_ctx: &Option<TaskReportContext>,
     event: TaskEventInput,
 ) {
-    let Some(task_ctx) = task_ctx.clone() else {
+    let Some(task_ctx) = task_ctx else {
         return;
     };
     let event = TaskEvent {
@@ -110,18 +110,14 @@ pub(crate) fn emit_task_event(
         details: event.details,
         occurred_at: Utc::now().to_rfc3339(),
     };
-    let persist = move |event: &TaskEvent| {
-        if let Err(err) = task_store::append_task_event(&event.task_id, task_ctx.operation, event) {
-            warn!("failed to persist task event {}: {}", event.task_id, err);
-        }
-    };
-    #[cfg(feature = "agent")]
-    if let Some(registrar) = state.registrar() {
-        tokio::spawn(async move {
-            persist(&event);
-            registrar.report_task_event_best_effort(event).await;
-        });
-        return;
+    if task_store::append_task_event(&event.task_id, task_ctx.operation, &event)
+        .await
+        .is_err()
+    {
+        warn!(operation = %task_ctx.operation, "failed to persist task event");
     }
-    persist(&event);
+    #[cfg(feature = "agent")]
+    if let Some(reporter) = &task_ctx.reporter {
+        reporter.event(event);
+    }
 }

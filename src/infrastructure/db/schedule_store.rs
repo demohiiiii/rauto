@@ -327,7 +327,12 @@ pub async fn claim_pending_runs(
     let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     let rows = sqlx::query(
         r#"
-        SELECT r.id
+        SELECT r.id, r.schedule_id, r.task_id, r.status,
+               (s.owner_key IS NOT NULL AND s.action_type = 'netfact_collect'
+                AND NOT EXISTS (
+                    SELECT 1 FROM task_runs t
+                    WHERE t.task_id = r.task_id AND t.source = 'cron' AND t.completed_at IS NOT NULL
+                )) AS resumable
         FROM schedule_runs r
         JOIN schedules s ON s.id = r.schedule_id
         WHERE (r.status = 'queued'
@@ -347,7 +352,25 @@ pub async fn claim_pending_runs(
 
     let mut claimed = Vec::new();
     for row in rows {
-        let run_id: String = row.get("id");
+        let run_id: String = row.try_get("id")?;
+        if row.try_get::<&str, _>("status")? == "running" && !row.try_get::<bool, _>("resumable")? {
+            let (status, error) = super::task_store::recover_scheduled_task(
+                &mut transaction,
+                row.try_get("task_id")?,
+                now,
+            )
+            .await?;
+            complete_run(
+                &mut transaction,
+                &run_id,
+                row.try_get("schedule_id")?,
+                status,
+                error,
+                now,
+            )
+            .await?;
+            continue;
+        }
         let schedule_row = sqlx::query(
             r#"
             SELECT s.*
@@ -440,7 +463,7 @@ pub async fn finish_run(
     let now = now_ms();
     let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
     let schedule_id = sqlx::query_scalar::<_, String>(
-        "SELECT schedule_id FROM schedule_runs WHERE id = ? AND lease_owner = ?",
+        "SELECT schedule_id FROM schedule_runs WHERE id = ? AND lease_owner = ? AND status = 'running'",
     )
     .bind(run_id)
     .bind(owner)
@@ -449,29 +472,41 @@ pub async fn finish_run(
     let Some(schedule_id) = schedule_id else {
         return Ok(false);
     };
+    complete_run(&mut transaction, run_id, &schedule_id, status, error, now).await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
+#[cfg(any(feature = "server", test))]
+async fn complete_run(
+    transaction: &mut Transaction<'_, Sqlite>,
+    run_id: &str,
+    schedule_id: &str,
+    status: ScheduleRunStatus,
+    error: Option<&str>,
+    now: i64,
+) -> Result<()> {
     sqlx::query(
         r#"
         UPDATE schedule_runs
         SET status = ?, error = ?, completed_at_ms = ?, lease_owner = NULL,
             lease_until_ms = NULL
-        WHERE id = ? AND lease_owner = ?
+        WHERE id = ? AND status = 'running'
         "#,
     )
     .bind(status.as_str())
     .bind(error)
     .bind(now)
     .bind(run_id)
-    .bind(owner)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await?;
     sqlx::query("UPDATE schedules SET last_run_at_ms = ?, updated_at_ms = ? WHERE id = ?")
         .bind(now)
         .bind(now)
         .bind(schedule_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
-    transaction.commit().await?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(feature = "server")]
@@ -715,6 +750,77 @@ mod tests {
         );
 
         cleanup_test_db(guard, &path).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_ordinary_runs_are_reconciled_without_replaying_commands() -> Result<()> {
+        let (guard, path) = setup_test_db("interruption").await;
+        let schedule = create_schedule(definition("manual", false)).await?;
+        for previous in ["running", "success", "failed", "missing"] {
+            let queued = enqueue_manual_run(&schedule.id).await?.unwrap();
+            let now = now_ms();
+            let claimed = claim_pending_runs("original", now, 4).await?;
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].run.id, queued.id);
+            let task_id = queued.task_id.unwrap();
+            if previous != "missing" {
+                sqlx::query("INSERT INTO task_runs(task_id,operation,status,summary,success,source,started_at,completed_at,created_at,updated_at)
+                    VALUES (?, 'orchestrate', ?, 'original', ?, 'cron', 'start', ?, 'start', 'start')")
+                    .bind(&task_id).bind(previous).bind(previous == "success")
+                    .bind((previous != "running").then_some("done"))
+                    .execute(db::pool()).await?;
+            }
+            assert!(claim_pending_runs("new", now + 1, 4).await?.is_empty());
+            assert_eq!(
+                list_schedule_runs(&schedule.id, 4)
+                    .await?
+                    .iter()
+                    .find(|run| run.id == queued.id)
+                    .unwrap()
+                    .status,
+                ScheduleRunStatus::Running
+            );
+            assert!(
+                claim_pending_runs("new", now + 400_000, 4)
+                    .await?
+                    .is_empty()
+            );
+            assert!(!finish_run(&queued.id, "original", ScheduleRunStatus::Success, None).await?);
+            let runs = list_schedule_runs(&schedule.id, 4).await?;
+            let run = runs.iter().find(|run| run.id == queued.id).unwrap();
+            let expected = if previous == "success" {
+                ScheduleRunStatus::Success
+            } else {
+                ScheduleRunStatus::Failed
+            };
+            assert_eq!(run.status, expected);
+            assert!(run.completed_at.is_some());
+            if matches!(previous, "running" | "missing") {
+                assert!(
+                    run.error
+                        .as_deref()
+                        .unwrap()
+                        .contains("verify device state")
+                );
+            }
+            if previous != "missing" {
+                let (status, summary, completed): (String, String, String) = sqlx::query_as(
+                    "SELECT status, summary, completed_at FROM task_runs WHERE task_id=?",
+                )
+                .bind(&task_id)
+                .fetch_one(db::pool())
+                .await?;
+                assert_eq!(status, expected.as_str());
+                if previous == "running" {
+                    assert_eq!(run.error.as_deref(), Some(summary.as_str()));
+                } else {
+                    assert_eq!(summary, "original");
+                    assert_eq!(completed, "done");
+                }
+            }
+        }
+        cleanup_test_db(guard, &path).await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -38,7 +38,7 @@ pub(crate) async fn execute_config_fetch_request(
     req: ConfigFetchRequest,
     collection: Option<CollectionPlan>,
 ) -> Result<ApiResponse<ConfigFetchResponse>, ApiError> {
-    let (task_ctx, task_guard) = begin_reported_task_with_tracking(
+    let (task_ctx, task_guard) = begin_reported_task(
         &state,
         TaskOperation::Exec,
         req.task.task_id.clone(),
@@ -46,8 +46,8 @@ pub(crate) async fn execute_config_fetch_request(
             .with_stage("precheck")
             .with_progress(Some(0))
             .with_details(Some(json!({ "kind": &req.kind }))),
-        state.is_managed(),
-    );
+    )
+    .await?;
 
     let options = ConfigFetchTaskOptions {
         netfact_bound: state.netfact_is_bound(),
@@ -85,7 +85,8 @@ pub(crate) async fn execute_config_fetch_request(
                         "kind": &req.kind,
                         "target": &target.name
                     }))),
-            );
+            )
+            .await;
             let target = if options.collection.is_some() {
                 fetch_config_target_inner(&target, &options).await?
             } else {
@@ -123,10 +124,8 @@ pub(crate) async fn execute_config_fetch_request(
             stage: "precheck",
             message_prefix: "Config fetch failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Config fetch completed")
                     .with_stage("command")
                     .with_level(if response.target.error.is_none() {
@@ -140,7 +139,7 @@ pub(crate) async fn execute_config_fetch_request(
                         "target": response.target.target,
                         "success": response.target.error.is_none()
                     }))),
-            )
+            ]
         },
         |response| {
             response
@@ -150,6 +149,7 @@ pub(crate) async fn execute_config_fetch_request(
                 .map(|_| "Config fetch command failed")
         },
     )
+    .await
 }
 
 pub async fn fetch_config_batch(
@@ -185,12 +185,14 @@ async fn execute_config_batch_request(
                 "groups": &req.groups,
                 "labels": &req.labels
             }))),
-        force_tracking || state.is_managed(),
-    );
+        force_tracking,
+    )
+    .await?;
 
     let result: Result<ConfigBatchFetchResponse, ApiError> = state
         .run_until_shutdown(async {
-            let target_names = resolve_batch_target_names(&req.targets, &req.groups, &req.labels)?;
+            let target_names =
+                resolve_batch_target_names(&req.targets, &req.groups, &req.labels).await?;
             if target_names.is_empty() {
                 return Err(ApiError::bad_request(
                     "batch config fetch resolved no saved connections",
@@ -224,7 +226,8 @@ async fn execute_config_batch_request(
                         "kind": &req.kind,
                         "target_count": resolved_targets.len()
                     }))),
-            );
+            )
+            .await;
 
             let options = ConfigFetchTaskOptions {
                 collection: None,
@@ -314,10 +317,8 @@ async fn execute_config_batch_request(
             stage: "precheck",
             message_prefix: "Batch config fetch failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Batch config fetch completed")
                     .with_stage("command")
                     .with_level(if response.result_summary.success {
@@ -331,10 +332,11 @@ async fn execute_config_batch_request(
                         "target_count": response.targets.len(),
                         "counts": response.result_summary.counts.as_ref()
                     }))),
-            )
+            ]
         },
         |_| None,
     )
+    .await
 }
 
 async fn resolve_config_fetch_target(
@@ -357,14 +359,15 @@ async fn resolve_config_fetch_connection_target(
     retry: Option<&SessionRetryOptions>,
 ) -> Result<ResolvedConfigFetchTarget, ApiError> {
     let conn = resolve_autodetect_connection(apply_session_retry_options(
-        state.resolve_connection(connection)?,
+        state.resolve_connection(connection).await?,
         retry,
     )?)
     .await?;
     let fetch_command = config_catalog::resolve_config_command(&conn.device_profile, kind)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
-    command_blacklist::ensure_command_allowed(&fetch_command.command, "config fetch")
-        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    command_blacklist::ensure_commands_allowed([fetch_command.command.as_str()], "config fetch")
+        .await
+        .map_err(ApiError::command_policy)?;
     let effective_mode = resolve_effective_mode(
         fetch_command.mode.as_deref(),
         &conn.device_profile,
@@ -453,7 +456,8 @@ async fn fetch_config_target_inner(
         &target.fetch_command.command,
         Some(target.effective_mode.as_str()),
         options.record_level,
-    );
+    )
+    .await;
     if !success {
         let error = match exit_code {
             Some(code) if code != 0 => format!(

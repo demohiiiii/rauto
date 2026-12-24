@@ -1,61 +1,29 @@
 use crate::application::connection::{EffectiveConnection, manager_retry_policy};
 use crate::cli::GlobalOpts;
-use crate::config::connection_store::{SavedConnection, load_connection, save_connection};
+use crate::config::connection_store::{SavedConnection, require_connection, store_connection};
 use crate::config::template_loader::AUTODETECT_DEVICE_PROFILE;
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 
-pub(crate) fn resolve_effective_connection(opts: &GlobalOpts) -> Result<EffectiveConnection> {
+pub(crate) async fn resolve_effective_connection(opts: &GlobalOpts) -> Result<EffectiveConnection> {
     let saved = if let Some(name) = &opts.connection {
-        Some(load_connection(name)?)
+        Some(require_connection(name).await?)
     } else {
         None
     };
 
-    let direct_credential = opts
-        .credential
-        .as_deref()
-        .map(|selector| {
-            crate::config::device_credential_store::find_credential_by_name(selector)
-                .or_else(|_| crate::config::device_credential_store::get_credential(selector))
-        })
-        .transpose()?;
-    let resolved_credential = if let Some(meta) = direct_credential.as_ref() {
-        Some(crate::config::device_credential_store::resolve_credential(
-            &meta.id,
-        )?)
-    } else {
-        None
-    };
-    let credential_id = resolved_credential
-        .as_ref()
-        .map(|credential| credential.id.clone())
-        .or_else(|| saved.as_ref().and_then(|s| s.credential_id.clone()));
+    let credential = crate::config::connection_resolver::resolve_authentication(
+        None,
+        opts.credential.as_deref(),
+        saved.as_ref(),
+    )
+    .await?;
     let host = opts
         .host
         .clone()
         .or_else(|| saved.as_ref().and_then(|s| s.host.clone()))
         .ok_or_else(|| anyhow::anyhow!("host is required"))?;
-    let username = resolved_credential
-        .as_ref()
-        .map(|c| c.username.clone())
-        .or_else(|| saved.as_ref().and_then(|s| s.username.clone()))
-        .ok_or_else(|| anyhow::anyhow!("device credential is required"))?;
-    let password = resolved_credential
-        .as_ref()
-        .map(|c| c.password.clone())
-        .or_else(|| saved.as_ref().and_then(|s| s.password.clone()))
-        .unwrap_or_default();
-    let auth = resolved_credential
-        .as_ref()
-        .map(|credential| credential.auth.clone())
-        .or_else(|| {
-            saved
-                .as_ref()
-                .and_then(|connection| connection.auth.clone())
-        })
-        .ok_or_else(|| anyhow::anyhow!("device credential is required"))?;
     let port = opts
         .port
         .or_else(|| saved.as_ref().and_then(|s| s.port))
@@ -83,22 +51,21 @@ pub(crate) fn resolve_effective_connection(opts: &GlobalOpts) -> Result<Effectiv
         .as_ref()
         .map(|s| s.vars.clone())
         .unwrap_or_else(|| serde_json::json!({}));
-    let enable_password = resolved_credential
-        .as_ref()
-        .and_then(|c| c.runtime_enable_password())
-        .or_else(|| saved.as_ref().and_then(|s| s.enable_password.clone()));
+    let enable_password = credential.runtime_enable_password();
 
     Ok(EffectiveConnection {
         engine: crate::Engine::default(),
+        saved: saved.map(Box::new),
+        keep_alive: None,
         connection_name: opts
             .connection
             .clone()
             .or_else(|| opts.save_connection.clone()),
-        credential_id,
+        credential_id: Some(credential.id),
         host,
-        username,
-        auth,
-        password,
+        username: credential.username,
+        auth: credential.auth,
+        password: credential.password,
         port,
         connect_timeout_secs,
         enable_password,
@@ -112,7 +79,7 @@ pub(crate) fn resolve_effective_connection(opts: &GlobalOpts) -> Result<Effectiv
     })
 }
 
-pub(crate) fn maybe_save_connection_profile(
+pub(crate) async fn maybe_save_connection_profile(
     opts: &GlobalOpts,
     conn: &EffectiveConnection,
 ) -> Result<()> {
@@ -120,12 +87,15 @@ pub(crate) fn maybe_save_connection_profile(
         return Ok(());
     };
 
-    let path = save_named_connection(name, conn)?;
+    let path = save_named_connection(name, conn).await?;
     println!("Saved device '{}' to '{}'", name, path.to_string_lossy());
     Ok(())
 }
 
-pub(crate) fn save_named_connection(name: &str, conn: &EffectiveConnection) -> Result<PathBuf> {
+pub(crate) async fn save_named_connection(
+    name: &str,
+    conn: &EffectiveConnection,
+) -> Result<PathBuf> {
     let data = SavedConnection {
         credential_id: conn.credential_id.clone(),
         host: Some(conn.host.clone()),
@@ -143,7 +113,7 @@ pub(crate) fn save_named_connection(name: &str, conn: &EffectiveConnection) -> R
         groups: vec![],
     };
 
-    save_connection(name, &data)
+    store_connection(name, data).await
 }
 
 pub(crate) fn read_required_text_input(

@@ -1,10 +1,10 @@
 use super::*;
 
-pub(crate) fn load_json_template_from_input(
+pub(crate) async fn load_json_template_from_input(
     template_name: Option<&str>,
     template_content: Option<&str>,
     inline_value: &Value,
-    load_by_name: impl Fn(&str) -> Result<Option<String>, ApiError>,
+    source: content_store::Content,
     missing_error: &'static str,
 ) -> Result<Value, ApiError> {
     match (
@@ -16,9 +16,13 @@ pub(crate) fn load_json_template_from_input(
             .filter(|value| !value.is_empty()),
     ) {
         (Some(name), None) => {
-            let content =
-                load_by_name(name)?.ok_or_else(|| ApiError::bad_request(missing_error))?;
-            serde_json::from_str(&content).map_err(ApiError::from)
+            let safe_name = storage::safe_json_template_name(name)?;
+            let stored = source
+                .load(&safe_name)
+                .await
+                .map_err(storage::content_error)?
+                .ok_or_else(|| ApiError::bad_request(missing_error))?;
+            serde_json::from_str(&stored.content).map_err(ApiError::from)
         }
         (None, Some(content)) => serde_json::from_str(content).map_err(ApiError::from),
         (Some(_), Some(_)) => Err(ApiError::bad_request(
@@ -56,9 +60,7 @@ pub(crate) fn build_json_template_context(
             "device_profile": conn.device_profile,
             "vars": conn.vars
         });
-        if let Some(name) = conn.connection_name.as_deref()
-            && let Ok(saved) = connection_store::load_connection(name)
-        {
+        if let Some(saved) = &conn.saved {
             connection["saved"] = json!({
                 "enabled": saved.enabled,
                 "labels": saved.labels,
@@ -120,12 +122,15 @@ pub(crate) fn build_json_template_context(
     Value::Object(root)
 }
 
-pub(crate) fn render_json_template_value(
+pub(crate) async fn render_json_template_value(
     input: &Value,
     context: &mut Value,
     renderer: &Renderer<'_>,
+    redactor: &mut Redactor,
 ) -> Result<Value, ApiError> {
-    enrich_context_with_connection_refs_from_value(context, input).map_err(ApiError::from)?;
+    enrich_context_with_connection_refs_from_value(context, input, redactor)
+        .await
+        .map_err(ApiError::from)?;
     renderer
         .render_json_value(input, context)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))
@@ -148,40 +153,35 @@ pub(crate) fn current_connection_param_context(
     )
 }
 
-pub(crate) fn resolve_runtime_vars_with_connection(
+pub(crate) async fn resolve_runtime_vars_with_connection(
     vars: Value,
     conn: Option<&ResolvedConnection>,
-) -> Result<Value, ApiError> {
+) -> anyhow::Result<ResolvedRuntimeVars> {
     let context = conn.map(current_connection_param_context);
-    resolve_runtime_var_aliases(vars, context).map_err(ApiError::from)
+    resolve_runtime_var_aliases(vars, context).await
 }
 
-fn resolve_template_runtime_vars_with_connection(
+async fn resolve_template_runtime_vars_with_connection(
     vars: Value,
     conn: Option<&ResolvedConnection>,
-) -> Result<Value, ApiError> {
+) -> Result<ResolvedRuntimeVars, ApiError> {
     if !vars.is_null() && !vars.is_object() {
         return Err(ApiError::bad_request("template vars must be a JSON object"));
     }
     resolve_runtime_vars_with_connection(vars, conn)
+        .await
+        .map_err(ApiError::from)
 }
 
+#[cfg(all(test, feature = "server"))]
 pub(crate) use crate::domain::template::redaction::sanitize_rendered_output as sanitize_rendered_output_for_response;
 
-#[cfg(feature = "server")]
-pub(crate) fn resolve_render_connection_context_fallback(
-    defaults: &crate::application::options::ConnectionDefaults,
-    incoming: Option<ConnectionRequest>,
-) -> Option<ResolvedConnection> {
-    merge_connection_options(defaults, incoming).ok()
-}
-
-pub(crate) fn render_commands_with_runtime_context(
+pub(crate) async fn render_commands_with_runtime_context(
     template_name: Option<&str>,
     template_content: Option<&str>,
     vars: Value,
     conn: Option<&ResolvedConnection>,
-) -> Result<(String, String), ApiError> {
+) -> Result<(String, String, Redactor), ApiError> {
     let template_name = template_name
         .map(str::trim)
         .filter(|value| !value.is_empty());
@@ -192,35 +192,43 @@ pub(crate) fn render_commands_with_runtime_context(
         ));
     }
 
-    let resolved_vars = resolve_template_runtime_vars_with_connection(vars, conn)?;
-    let mut render_context = build_json_template_context(resolved_vars, conn);
-    let renderer = Renderer::new();
+    let ResolvedRuntimeVars {
+        values,
+        mut redactor,
+    } = resolve_template_runtime_vars_with_connection(vars, conn).await?;
+    let mut render_context = build_json_template_context(values, conn);
     let rendered = match (template_name, template_content) {
         (Some(name), None) => {
-            if let Some(stored) =
-                content_store::load_command_template(name).map_err(ApiError::from)?
-            {
+            let stored = content_store::Content::Command
+                .load(name)
+                .await
+                .map_err(storage::content_error)?;
+            if let Some(stored) = &stored {
                 enrich_context_with_connection_refs_from_template(
                     &mut render_context,
                     &stored.content,
                 )
+                .await
                 .map_err(ApiError::from)?;
             }
-            renderer
+            Renderer::with_root(name.to_owned(), stored.map(|item| item.content))
                 .render_file(name, render_context.clone())
                 .map_err(ApiError::from)?
         }
         (None, Some(content)) => {
             enrich_context_with_connection_refs_from_template(&mut render_context, content)
+                .await
                 .map_err(ApiError::from)?;
-            renderer
+            Renderer::new()
                 .render_string(content, render_context.clone())
                 .map_err(ApiError::from)?
         }
         _ => unreachable!("template source validation handled above"),
     };
-    let masked = sanitize_rendered_output_for_response(&rendered, &render_context);
-    Ok((rendered, masked))
+    redactor.include(&render_context);
+    let mut masked = rendered.clone();
+    redactor.redact(&mut masked);
+    Ok((rendered, masked, redactor))
 }
 
 #[derive(Debug, Clone, Copy)]

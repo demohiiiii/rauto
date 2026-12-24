@@ -1,43 +1,49 @@
 use crate::cli::{GlobalOpts, SessionArgs, SessionCommands, SessionReplayArgs};
-use crate::config::history_store::{self, HistoryEntry};
+use crate::config::history_store::{self, HistoryEntry, HistoryScope};
 use anyhow::{Result, anyhow};
 use rneter::session::{SessionEvent, SessionRecorder, SessionReplayer};
-use std::fs;
+use tokio::fs;
 
-pub(crate) fn run_session_command(args: SessionArgs, opts: &GlobalOpts) -> Result<()> {
+pub(crate) async fn run_session_command(args: SessionArgs, opts: &GlobalOpts) -> Result<()> {
     match args.command {
-        None => show_latest_record(opts.connection.as_deref()),
+        None => show_latest_record(opts.connection.as_deref()).await,
         Some(SessionCommands::List {
             connection,
             limit,
             json,
-        }) => list_records(
-            connection.as_deref().or(opts.connection.as_deref()),
-            limit,
-            json,
-        ),
-        Some(SessionCommands::Show { id, json, raw }) => {
-            show_record(id.as_deref(), opts.connection.as_deref(), json, raw)
+        }) => {
+            list_records(
+                connection.as_deref().or(opts.connection.as_deref()),
+                limit,
+                json,
+            )
+            .await
         }
-        Some(SessionCommands::Delete { id }) => delete_record(&id, opts.connection.as_deref()),
-        Some(SessionCommands::Replay(args)) => replay_record(args, opts.connection.as_deref()),
+        Some(SessionCommands::Show { id, json, raw }) => {
+            let (record, jsonl) = load_record(id.as_deref(), opts.connection.as_deref()).await?;
+            show_record(record, jsonl, json, raw)
+        }
+        Some(SessionCommands::Delete { id }) => {
+            delete_record(&id, opts.connection.as_deref()).await
+        }
+        Some(SessionCommands::Replay(args)) => {
+            replay_record(args, opts.connection.as_deref()).await
+        }
     }
 }
 
-fn show_latest_record(connection: Option<&str>) -> Result<()> {
-    let Some(record) = history_store::find_history(connection, None)? else {
+async fn show_latest_record(connection: Option<&str>) -> Result<()> {
+    let Some((record, jsonl)) = history_store::recording(connection, None).await? else {
         println!("# session records");
         println!("-");
         return Ok(());
     };
-    show_record(Some(&record.id), connection, false, false)
+    show_record(record, jsonl, false, false)
 }
 
-fn list_records(connection: Option<&str>, limit: usize, json: bool) -> Result<()> {
-    let records = match connection {
-        Some(name) => history_store::list_history_by_connection_name(name, limit)?,
-        None => history_store::list_history(limit)?,
-    };
+async fn list_records(connection: Option<&str>, limit: usize, json: bool) -> Result<()> {
+    let scope = connection.map_or(HistoryScope::All, HistoryScope::Saved);
+    let records = history_store::list_history(scope, limit).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&records)?);
         return Ok(());
@@ -63,8 +69,7 @@ fn list_records(connection: Option<&str>, limit: usize, json: bool) -> Result<()
     Ok(())
 }
 
-fn show_record(id: Option<&str>, connection: Option<&str>, json: bool, raw: bool) -> Result<()> {
-    let (record, jsonl) = load_record(id, connection)?;
+fn show_record(record: HistoryEntry, jsonl: String, json: bool, raw: bool) -> Result<()> {
     if raw {
         print!("{jsonl}");
         if !jsonl.ends_with('\n') {
@@ -91,11 +96,8 @@ fn show_record(id: Option<&str>, connection: Option<&str>, json: bool, raw: bool
     Ok(())
 }
 
-fn delete_record(id: &str, connection: Option<&str>) -> Result<()> {
-    let deleted = match connection {
-        Some(name) => history_store::delete_history_by_connection_name(name, id)?,
-        None => history_store::delete_history(id)?,
-    };
+async fn delete_record(id: &str, connection: Option<&str>) -> Result<()> {
+    let deleted = history_store::delete_history(connection, id).await?;
     if deleted {
         println!("Deleted session record '{id}'");
     } else {
@@ -104,11 +106,11 @@ fn delete_record(id: &str, connection: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn replay_record(args: SessionReplayArgs, connection: Option<&str>) -> Result<()> {
+async fn replay_record(args: SessionReplayArgs, connection: Option<&str>) -> Result<()> {
     let jsonl = match args.record_file.as_ref() {
-        Some(path) => fs::read_to_string(path)?,
+        Some(path) => fs::read_to_string(path).await?,
         None => {
-            let (record, jsonl) = load_record(args.id.as_deref(), connection)?;
+            let (record, jsonl) = load_record(args.id.as_deref(), connection).await?;
             println!(
                 "# record: id={} connection={}",
                 record.id,
@@ -143,14 +145,13 @@ fn replay_record(args: SessionReplayArgs, connection: Option<&str>) -> Result<()
     Ok(())
 }
 
-fn load_record(id: Option<&str>, connection: Option<&str>) -> Result<(HistoryEntry, String)> {
-    let record = history_store::find_history(connection, id)?.ok_or_else(|| match id {
-        Some(id) => anyhow!("session record '{id}' not found"),
-        None => anyhow!("no session records found"),
-    })?;
-    let jsonl = history_store::load_recording_jsonl(&record.id)?
-        .ok_or_else(|| anyhow!("session record '{}' has no recording data", record.id))?;
-    Ok((record, jsonl))
+async fn load_record(id: Option<&str>, connection: Option<&str>) -> Result<(HistoryEntry, String)> {
+    history_store::recording(connection, id)
+        .await?
+        .ok_or_else(|| match id {
+            Some(id) => anyhow!("session record '{id}' not found"),
+            None => anyhow!("no session records found"),
+        })
 }
 
 fn print_record_metadata(record: &HistoryEntry, entry_count: usize) {

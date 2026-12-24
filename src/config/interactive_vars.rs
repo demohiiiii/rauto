@@ -1,8 +1,8 @@
-use crate::config::connection_resolver::ResolvedConnection;
-use crate::config::connection_store::load_connection;
+use crate::config::connection_resolver::{ResolvedConnection, named_connection};
 use crate::config::interactive_template::InteractiveTemplate;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::SshSecurityProfile;
+use crate::domain::template::redaction::Redactor;
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
 #[cfg(any(test, feature = "server"))]
@@ -115,6 +115,11 @@ impl ConnectionParamContext {
     }
 }
 
+pub(crate) struct ResolvedRuntimeVars {
+    pub values: Value,
+    pub redactor: Redactor,
+}
+
 struct InteractiveVarResolver {
     runtime_vars: Map<String, Value>,
     current: Option<ConnectionParamContext>,
@@ -122,6 +127,21 @@ struct InteractiveVarResolver {
 }
 
 impl InteractiveVarResolver {
+    fn finish(self) -> ResolvedRuntimeVars {
+        let mut redactor = Redactor::default();
+        for source in self
+            .current
+            .into_iter()
+            .chain(self.named.into_values().flatten())
+        {
+            redactor.include(&Value::Object(source.values));
+        }
+        ResolvedRuntimeVars {
+            values: Value::Object(self.runtime_vars),
+            redactor,
+        }
+    }
+
     fn new(runtime_vars: Value, current: Option<ConnectionParamContext>) -> Result<Self> {
         let runtime_vars = match runtime_vars {
             Value::Null => Map::new(),
@@ -135,7 +155,7 @@ impl InteractiveVarResolver {
         })
     }
 
-    fn resolve_runtime_aliases(&mut self) {
+    async fn resolve_runtime_aliases(&mut self) -> Result<()> {
         let keys: Vec<String> = self.runtime_vars.keys().cloned().collect();
         for key in keys {
             let Some(raw) = self
@@ -148,13 +168,17 @@ impl InteractiveVarResolver {
             else {
                 continue;
             };
-            if let Some(resolved) = self.resolve_reference(&raw, Some(&key)) {
+            if let Some(resolved) = self.resolve_reference(&raw, Some(&key)).await? {
                 self.runtime_vars.insert(key, resolved);
             }
         }
+        Ok(())
     }
 
-    fn fill_template_inline_references(&mut self, template: &InteractiveTemplate) {
+    async fn fill_template_inline_references(
+        &mut self,
+        template: &InteractiveTemplate,
+    ) -> Result<()> {
         let references = collect_template_inline_references(template);
         for reference in references {
             let missing = self
@@ -165,62 +189,70 @@ impl InteractiveVarResolver {
             if !missing {
                 continue;
             }
-            if let Some(resolved) = self.resolve_reference(&reference, None) {
+            if let Some(resolved) = self.resolve_reference(&reference, None).await? {
                 self.runtime_vars.insert(reference, resolved);
             }
         }
+        Ok(())
     }
 
-    fn resolve_reference(
+    async fn resolve_reference(
         &mut self,
         reference: &str,
         skip_runtime_key: Option<&str>,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         if !is_reference_token(reference) {
-            return None;
+            return Ok(None);
         }
         if let Some((connection_name, param_name)) = reference.split_once('.') {
             if connection_name.is_empty() || param_name.is_empty() {
-                return None;
+                return Ok(None);
             }
-            return self.lookup_named_connection(connection_name, param_name);
+            return self
+                .lookup_named_connection(connection_name, param_name)
+                .await;
         }
 
         if Some(reference) != skip_runtime_key
             && let Some(value) = self.runtime_vars.get(reference).cloned()
             && !value.is_null()
         {
-            return Some(value);
+            return Ok(Some(value));
         }
 
-        self.current
+        Ok(self
+            .current
             .as_ref()
-            .and_then(|conn| conn.lookup(reference))
+            .and_then(|conn| conn.lookup(reference)))
     }
 
-    fn lookup_named_connection(
+    async fn lookup_named_connection(
         &mut self,
         connection_name: &str,
         param_name: &str,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         if !self.named.contains_key(connection_name) {
-            let loaded = load_connection(connection_name)
-                .ok()
-                .map(|saved| ConnectionParamContext::from_saved_connection(connection_name, &saved))
-                .or_else(|| {
-                    self.resolve_connection_alias(connection_name)
-                        .and_then(|alias_name| {
-                            load_connection(&alias_name).ok().map(|saved| {
-                                ConnectionParamContext::from_saved_connection(&alias_name, &saved)
-                            })
-                        })
-                });
+            let loaded = if let Some(saved) = named_connection(connection_name).await? {
+                Some(ConnectionParamContext::from_saved_connection(
+                    connection_name,
+                    &saved,
+                ))
+            } else if let Some(alias) = self.resolve_connection_alias(connection_name)
+                && alias != connection_name
+            {
+                named_connection(&alias)
+                    .await?
+                    .map(|saved| ConnectionParamContext::from_saved_connection(&alias, &saved))
+            } else {
+                None
+            };
             self.named.insert(connection_name.to_string(), loaded);
         }
-        self.named
+        Ok(self
+            .named
             .get(connection_name)
             .and_then(|value| value.as_ref())
-            .and_then(|value| value.lookup(param_name))
+            .and_then(|value| value.lookup(param_name)))
     }
 
     fn resolve_connection_alias(&self, alias: &str) -> Option<String> {
@@ -237,24 +269,24 @@ impl InteractiveVarResolver {
     }
 }
 
-pub fn resolve_runtime_var_aliases(
+pub async fn resolve_runtime_var_aliases(
     runtime_vars: Value,
     current: Option<ConnectionParamContext>,
-) -> Result<Value> {
+) -> Result<ResolvedRuntimeVars> {
     let mut resolver = InteractiveVarResolver::new(runtime_vars, current)?;
-    resolver.resolve_runtime_aliases();
-    Ok(Value::Object(resolver.runtime_vars))
+    resolver.resolve_runtime_aliases().await?;
+    Ok(resolver.finish())
 }
 
-pub fn resolve_interactive_runtime_vars(
+pub async fn resolve_interactive_runtime_vars(
     template: &InteractiveTemplate,
     runtime_vars: Value,
     current: Option<ConnectionParamContext>,
-) -> Result<Value> {
+) -> Result<ResolvedRuntimeVars> {
     let mut resolver = InteractiveVarResolver::new(runtime_vars, current)?;
-    resolver.resolve_runtime_aliases();
-    resolver.fill_template_inline_references(template);
-    Ok(Value::Object(resolver.runtime_vars))
+    resolver.resolve_runtime_aliases().await?;
+    resolver.fill_template_inline_references(template).await?;
+    Ok(resolver.finish())
 }
 
 #[cfg(any(test, feature = "server"))]
@@ -434,8 +466,8 @@ mod tests {
         Ok(credential.id)
     }
 
-    #[test]
-    fn resolves_plain_name_from_current_connection_when_runtime_missing() {
+    #[tokio::test]
+    async fn resolves_plain_name_from_current_connection_when_runtime_missing() {
         let template = parse_interactive_template_str(
             r#"
 name = "demo"
@@ -457,13 +489,14 @@ command = "show {{site}}"
             Some("linux"),
             &json!({"site":"lab-a"}),
         );
-        let resolved =
-            resolve_interactive_runtime_vars(&template, Value::Null, Some(current)).expect("ok");
-        assert_eq!(resolved["site"], json!("lab-a"));
+        let resolved = resolve_interactive_runtime_vars(&template, Value::Null, Some(current))
+            .await
+            .expect("ok");
+        assert_eq!(resolved.values["site"], json!("lab-a"));
     }
 
-    #[test]
-    fn resolves_alias_value_from_current_connection() {
+    #[tokio::test]
+    async fn resolves_alias_value_from_current_connection() {
         let template = parse_interactive_template_str(
             r#"
 name = "demo"
@@ -490,12 +523,13 @@ command = "show clock"
             json!({"target_host":"host"}),
             Some(current),
         )
+        .await
         .expect("ok");
-        assert_eq!(resolved["target_host"], json!("192.168.1.1"));
+        assert_eq!(resolved.values["target_host"], json!("192.168.1.1"));
     }
 
-    #[test]
-    fn resolves_runtime_aliases_without_template_schema() {
+    #[tokio::test]
+    async fn resolves_runtime_aliases_without_template_schema() {
         let current = ConnectionParamContext::new(
             Some("edge-01"),
             Some("192.168.1.1"),
@@ -515,13 +549,14 @@ command = "show clock"
             }),
             Some(current),
         )
+        .await
         .expect("ok");
-        assert_eq!(resolved["target_password"], json!("secret"));
-        assert_eq!(resolved["target_site"], json!("lab-a"));
+        assert_eq!(resolved.values["target_password"], json!("secret"));
+        assert_eq!(resolved.values["target_site"], json!("lab-a"));
     }
 
-    #[test]
-    fn resolves_connection_alias_then_named_connection_param_lookup() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolves_connection_alias_then_named_connection_param_lookup() {
         let _env_guard = db::isolated_test_db();
         db::init_sync().expect("db init");
         let credential_id = sample_credential().expect("credential");
@@ -550,15 +585,16 @@ command = "show clock"
             }),
             None,
         )
+        .await
         .expect("resolve");
 
-        assert_eq!(resolved["peer_host"], json!("192.168.30.94"));
-        assert_eq!(resolved["peer_site"], json!("dc-a"));
-        assert_eq!(resolved["peer_pass"], json!("secret-xyz"));
+        assert_eq!(resolved.values["peer_host"], json!("192.168.30.94"));
+        assert_eq!(resolved.values["peer_site"], json!("dc-a"));
+        assert_eq!(resolved.values["peer_pass"], json!("secret-xyz"));
     }
 
-    #[test]
-    fn resolves_inline_reference_from_connection_alias_only_peer_input() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolves_inline_reference_from_connection_alias_only_peer_input() {
         let _env_guard = db::isolated_test_db();
         db::init_sync().expect("db init");
         let credential_id = sample_credential().expect("credential");
@@ -591,15 +627,16 @@ response = "{{peer.password}}"
             }),
             None,
         )
+        .await
         .expect("resolve");
 
-        assert_eq!(resolved["peer.host"], json!("192.168.30.94"));
-        assert_eq!(resolved["peer.username"], json!("ops"));
-        assert_eq!(resolved["peer.password"], json!("secret-xyz"));
+        assert_eq!(resolved.values["peer.host"], json!("192.168.30.94"));
+        assert_eq!(resolved.values["peer.username"], json!("ops"));
+        assert_eq!(resolved.values["peer.password"], json!("secret-xyz"));
     }
 
-    #[test]
-    fn resolves_flat_inline_references_from_current_connection() {
+    #[tokio::test]
+    async fn resolves_flat_inline_references_from_current_connection() {
         let template = parse_interactive_template_str(
             r#"
 name = "linux_deploy"
@@ -623,10 +660,11 @@ command = "ssh {{username}}@{{host}} \"systemctl restart {{service}}\""
         );
         let resolved =
             resolve_interactive_runtime_vars(&template, json!({"service":"nginx"}), Some(current))
+                .await
                 .expect("resolve");
 
-        assert_eq!(resolved["host"], json!("192.168.30.10"));
-        assert_eq!(resolved["username"], json!("admin"));
+        assert_eq!(resolved.values["host"], json!("192.168.30.10"));
+        assert_eq!(resolved.values["username"], json!("admin"));
     }
 
     #[test]

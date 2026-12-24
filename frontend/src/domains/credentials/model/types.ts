@@ -20,6 +20,10 @@ export interface CredentialApiRow {
   username: string;
 }
 
+export interface CredentialDetail extends CredentialApiRow {
+  etag?: string;
+}
+
 export interface CredentialRow {
   authType: CredentialAuthType;
   connectionCount: number;
@@ -157,14 +161,18 @@ export interface CredentialDeleteResponse {
 
 export interface CredentialsApi {
   createCredential(payload: CredentialSavePayload): Promise<CredentialApiRow>;
-  deleteCredential(id: string): Promise<CredentialDeleteResponse>;
+  deleteCredential(
+    id: string,
+    etag?: string,
+  ): Promise<CredentialDeleteResponse>;
   downloadImportTemplate(language: string): Promise<CredentialBlobPayload>;
-  getCredential(id: string): Promise<CredentialApiRow>;
+  getCredential(id: string): Promise<CredentialDetail>;
   importCredentials(file: File): Promise<CredentialImportApiReport>;
   listCredentials(): Promise<CredentialApiRow[]>;
   updateCredential(
     id: string,
     payload: CredentialSavePayload,
+    etag?: string,
   ): Promise<CredentialApiRow>;
 }
 

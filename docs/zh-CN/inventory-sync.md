@@ -58,6 +58,14 @@ Netterm 应按 `connection_id` 确认设备，即使资产修订不变也检查�
 
 当前服务不声明 `credentials.secrets.read`。Netterm 应使用元数据同步，并绑定本机 SSH Agent 或本机凭证。`POST /api/integrations/v1/credentials/export` 在 Web 会话无效时返回 `401 unauthorized`，即使已登录 Web 管理员也返回 `403 forbidden`。服务不读取请求中的凭证。客户端无需重试导出，也不要清空本机绑定。
 
+## 凭证中心：全部账号的元数据
+
+Web 管理员可通过 `GET /api/credentials` 读取所有账号，包括 `connection_count` 为 0 的未绑定账号。响应仍为原有的管理接口数组，`id` 对应集成清单的 `credential_id`。`auth_type` 可用于预选认证方式。`private_key_path` 仅指服务端路径，不代表客户端存在同一文件。`has_password`、`has_passphrase` 和 `has_enable_password` 只表示服务端存储状态，不能用来判断本机是否已有可用凭证。
+
+编辑时保留 `GET /api/credentials/{id}` 返回的 `ETag`，在同一 ID 的 `PUT` 或 `DELETE` 中原样作为 `If-Match` 发送，仅支持一个带双引号的修订号。版本过期返回 `412 credential_changed`，请重新加载并核对后再操作。省略请求头时兼容原写入行为。此版本号不是目录修订号。
+
+响应头 `X-Rauto-Instance-Id`、`X-Rauto-Catalog-Epoch`、`X-Rauto-Credential-Catalog-Revision` 与数组来自同一次只读快照。独立刷新时无需传入版本。若要与设备清单合并，可在请求头 `X-Rauto-Expected-Credential-Catalog-Revision` 中传入清单的十进制凭证目录修订。重复或非法值返回 `400`，修订不符返回 `409`（`error.code` 为 `snapshot_changed`）。客户端还须核对实例与代次；不匹配或缺少响应头时不要自动合并。此接口不改变集成分页范围，也不向 Agent 或 gRPC 增加权限。
+
 ## 错误与运维
 
 错误 JSON 包含 `code`、`message` 和单次请求的 `trace_id`。

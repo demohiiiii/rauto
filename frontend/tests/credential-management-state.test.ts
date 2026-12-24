@@ -297,6 +297,76 @@ test("credentials page workspace loads once and selects the first credential", a
   assert.equal(get(workspace.stateStore).form.username, "admin");
 });
 
+test("credential writes use the selected detail version and ignore stale responses", async () => {
+  const row = credentialApiRow({ has_auth_secret: true });
+  const versions: (string | undefined)[] = [];
+  let resolveSlow!: (row: CredentialApiRow & { etag: string }) => void;
+  const slow = new Promise<CredentialApiRow & { etag: string }>((resolve) => {
+    resolveSlow = resolve;
+  });
+  let calls = 0;
+  const workspace = createCredentialsPageWorkspace({
+    api: {
+      async listCredentials() {
+        return [row];
+      },
+      async getCredential() {
+        return ++calls === 1 ? slow : { ...row, etag: `"${calls}"` };
+      },
+      async updateCredential(_id, _payload, etag) {
+        versions.push(etag);
+        return row;
+      },
+      async deleteCredential(_id, etag) {
+        versions.push(etag);
+        throw Object.assign(new Error("changed"), { status: 412 });
+      },
+    },
+  });
+  const pending = workspace.selectCredential(row.id);
+  await workspace.selectCredential(row.id);
+  resolveSlow({ ...row, etag: '"1"', username: "stale" });
+  await pending;
+  assert.equal(get(workspace.stateStore).form.username, "admin");
+  await workspace.save();
+  workspace.requestRemove();
+  await workspace.remove();
+  assert.deepEqual(versions, ['"2"', '"3"']);
+  assert.equal(get(workspace.stateStore).status.tone, "error");
+  assert.equal(
+    credentialErrorMessage({ status: 412 }, translate),
+    "credentialChanged",
+  );
+});
+
+test("a delayed credential list cannot replace a newer selection or its edits", async () => {
+  const first = credentialApiRow();
+  const second = credentialApiRow({ id: "second" });
+  let resolveList!: (rows: CredentialApiRow[]) => void;
+  const slowList = new Promise<CredentialApiRow[]>((resolve) => {
+    resolveList = resolve;
+  });
+  const workspace = createCredentialsPageWorkspace({
+    api: {
+      async listCredentials() {
+        return slowList;
+      },
+      async getCredential(id) {
+        return id === first.id ? first : second;
+      },
+    },
+  });
+  const loading = workspace.loadCredentials(first.id);
+  await workspace.selectCredential(second.id);
+  workspace.patchForm({ username: "unsaved" });
+  resolveList([first, second]);
+  await loading;
+  const state = get(workspace.stateStore);
+  assert.equal(state.selectedId, second.id);
+  assert.equal(state.form.username, "unsaved");
+  assert.equal(state.loading, false);
+});
+
 test("credentials page workspace creates a validated credential", async () => {
   const requests: CredentialSavePayload[] = [];
   const created = credentialApiRow({ id: "credential-created" });

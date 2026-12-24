@@ -5,8 +5,6 @@ mod history;
 mod interactive;
 mod tx;
 
-#[cfg(feature = "server")]
-pub(crate) use context::resolve_render_connection_context_fallback;
 #[cfg(all(test, feature = "server"))]
 pub(crate) use context::sanitize_rendered_output_for_response;
 pub(crate) use context::{

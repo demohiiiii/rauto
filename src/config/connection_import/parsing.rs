@@ -11,7 +11,6 @@ pub(super) fn parse_csv(file_name: &str, bytes: &[u8]) -> Result<ParsedRows> {
     let mapping = build_header_mapping(&headers)?;
     let mut rows = Vec::new();
     let mut failures = Vec::new();
-    let mut seen_names = HashSet::new();
     for (record_index, record) in reader.records().enumerate() {
         let record = record.with_context(|| {
             format!(
@@ -27,7 +26,7 @@ pub(super) fn parse_csv(file_name: &str, bytes: &[u8]) -> Result<ParsedRows> {
         if row_is_blank(&values) {
             continue;
         }
-        match parse_row(record_index + 2, &mapping, &values, &mut seen_names) {
+        match parse_row(record_index + 2, &mapping, &values) {
             Ok(Some(row)) => rows.push(row),
             Ok(None) => {}
             Err(err) => failures.push(ConnectionImportFailure {
@@ -71,7 +70,6 @@ pub(super) fn parse_excel(file_name: &str, bytes: &[u8]) -> Result<ParsedRows> {
             continue;
         };
         let mapping = build_header_mapping(&headers)?;
-        let mut seen_names = HashSet::new();
         let mut rows = Vec::new();
         let mut failures = Vec::new();
         for (row_index, row) in range.rows().enumerate().skip(header_index + 1) {
@@ -79,7 +77,7 @@ pub(super) fn parse_excel(file_name: &str, bytes: &[u8]) -> Result<ParsedRows> {
             if row_is_blank(&values) {
                 continue;
             }
-            match parse_row(row_index + 1, &mapping, &values, &mut seen_names) {
+            match parse_row(row_index + 1, &mapping, &values) {
                 Ok(Some(import_row)) => rows.push(import_row),
                 Ok(None) => {}
                 Err(err) => failures.push(ConnectionImportFailure {
@@ -122,11 +120,10 @@ pub(super) fn parse_row(
     row_number: usize,
     mapping: &HashMap<usize, ColumnKey>,
     values: &[String],
-    seen_names: &mut HashSet<String>,
 ) -> Result<Option<ImportedConnectionRow>> {
     let mut name = None;
     let mut host = None;
-    let mut credential_id = None;
+    let mut credential_name = None;
     let mut port = None;
     let mut connect_timeout_secs = None;
     let mut device_model = None;
@@ -144,12 +141,7 @@ pub(super) fn parse_row(
         match key {
             ColumnKey::Name => name = normalize_text(raw),
             ColumnKey::Host => host = normalize_text(raw),
-            ColumnKey::Credential => {
-                credential_id = resolve_credential_id(raw, row_number, |name| {
-                    crate::config::device_credential_store::find_credential_by_name(name)
-                        .map(|credential| credential.id)
-                })?;
-            }
+            ColumnKey::Credential => credential_name = normalize_text(raw),
             ColumnKey::Port => {
                 port = parse_port(raw)
                     .with_context(|| format!("row {} has invalid port '{}'", row_number, raw))?
@@ -186,7 +178,7 @@ pub(super) fn parse_row(
         }
     }
 
-    if name.is_none() && host.is_none() && credential_id.is_none() {
+    if name.is_none() && host.is_none() && credential_name.is_none() {
         return Ok(None);
     }
 
@@ -198,19 +190,12 @@ pub(super) fn parse_row(
         return Err(anyhow!("row {} is missing both name and host", row_number));
     };
 
-    if !seen_names.insert(resolved_name.clone()) {
-        return Err(anyhow!(
-            "row {} resolves to duplicated connection name '{}'",
-            row_number,
-            resolved_name
-        ));
-    }
-
     Ok(Some(ImportedConnectionRow {
         row: row_number,
         name: resolved_name,
+        credential_name,
         connection: SavedConnection {
-            credential_id,
+            credential_id: None,
             host,
             port,
             connect_timeout_secs,
@@ -227,20 +212,6 @@ pub(super) fn parse_row(
         },
         output_encoding,
     }))
-}
-
-pub(super) fn resolve_credential_id<F>(
-    raw: &str,
-    row_number: usize,
-    resolver: F,
-) -> Result<Option<String>>
-where
-    F: FnOnce(&str) -> Result<String>,
-{
-    normalize_text(raw)
-        .map(|name| resolver(&name))
-        .transpose()
-        .with_context(|| format!("row {} references an unknown credential", row_number))
 }
 
 pub(super) fn detect_format(file_name: &str) -> Result<ImportFormat> {

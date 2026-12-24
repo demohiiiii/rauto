@@ -4,8 +4,7 @@ use crate::config::connection_store::{self, SavedConnection};
 use crate::config::{history_store, inventory_store, template_loader};
 use crate::device::DeviceClient;
 use crate::domain::connection::{
-    ConnectionRuleError, normalize_optional_text as normalize_connection_text,
-    normalize_simple_name, validate_persisted_connect_timeout as validate_connection_timeout,
+    ConnectionRuleError, normalize_optional_text, normalize_simple_name,
 };
 use crate::web::error::ApiError;
 use crate::web::models::{
@@ -23,7 +22,6 @@ use axum::Json;
 use axum::extract::{Multipart, Path, Query, State};
 use rneter::session::{ConnectionMode, SessionRecorder};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub async fn disconnect_connection(
@@ -60,9 +58,10 @@ pub async fn connect_connection(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ConnectionTestRequest>,
 ) -> Result<Json<ConnectionTestResponse>, ApiError> {
-    let conn =
-        resolve_autodetect_connection(merge_connection_options(&state.defaults, req.connection)?)
-            .await?;
+    let conn = resolve_autodetect_connection(
+        merge_connection_options(&state.defaults, req.connection).await?,
+    )
+    .await?;
     let handler = template_loader::load_device_profile_for_connection(
         &conn.device_profile,
         conn.linux_shell_flavor,
@@ -92,7 +91,7 @@ pub async fn test_connection(
     Json(req): Json<ConnectionTestRequest>,
 ) -> Result<Json<ConnectionTestResponse>, ApiError> {
     let conn = resolve_autodetect_connection_with_mode(
-        merge_connection_options(&state.defaults, req.connection)?,
+        merge_connection_options(&state.defaults, req.connection).await?,
         ConnectionMode::OneShot,
     )
     .await?;
@@ -141,41 +140,41 @@ pub async fn detect_connection_facts(
 }
 
 pub async fn list_connections() -> Result<Json<Vec<SavedConnectionMeta>>, ApiError> {
-    let names = connection_store::list_connections().map_err(ApiError::from)?;
-    let mut items = Vec::new();
-    for name in names {
-        if let Ok(data) = connection_store::load_connection_raw(&name) {
-            let credential = data
-                .credential_id
-                .as_deref()
-                .and_then(|id| crate::config::device_credential_store::get_credential(id).ok());
-            items.push(SavedConnectionMeta {
-                name,
-                path: connection_store::storage_path()
-                    .to_string_lossy()
-                    .to_string(),
-                has_password: connection_store::has_saved_password(&data),
-                has_enable_password: connection_store::has_saved_enable_password(&data),
-                enable_enabled: credential.as_ref().is_some_and(|item| item.enable_enabled),
-                credential_id: data.credential_id.clone(),
-                credential_name: credential.as_ref().map(|item| item.name.clone()),
-                credential_required: credential.is_none(),
-                host: data.host.clone(),
+    let path = connection_store::storage_path()
+        .to_string_lossy()
+        .into_owned();
+    let items = connection_store::connection_records()
+        .await
+        .map_err(|_| ApiError::internal("Unable to list saved connections"))?
+        .into_iter()
+        .map(|record| {
+            let data = record.data;
+            let credential = record.credential;
+            SavedConnectionMeta {
+                name: record.name,
+                path: path.clone(),
+                has_password: credential.has_password,
+                has_enable_password: credential.has_enable_password,
+                enable_enabled: credential.enable_enabled,
+                credential_id: data.credential_id,
+                credential_required: credential.name.is_none(),
+                credential_name: credential.name,
+                host: data.host,
                 port: data.port,
                 connect_timeout_secs: data.connect_timeout_secs,
-                device_model: data.device_model.clone(),
-                software_version: data.software_version.clone(),
+                device_model: data.device_model,
+                software_version: data.software_version,
                 ssh_security: data.ssh_security,
                 linux_shell_flavor: data.linux_shell_flavor,
                 output_encoding: data.output_encoding,
-                device_profile: data.device_profile.clone(),
+                device_profile: data.device_profile,
                 enabled: data.enabled,
-                labels: data.labels.clone(),
-                groups: data.groups.clone(),
-                vars: data.vars.clone(),
-            });
-        }
-    }
+                labels: data.labels,
+                groups: data.groups,
+                vars: data.vars,
+            }
+        })
+        .collect();
     Ok(Json(items))
 }
 
@@ -208,10 +207,11 @@ pub async fn import_connections(
     let file_bytes = file_bytes.ok_or_else(|| ApiError::bad_request("upload file is required"))?;
 
     let report = connection_import::import_connections_from_bytes(&file_name, &file_bytes)
+        .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     if report.imported > 0 {
-        state.inventory_changed("connection import").await;
+        state.inventory_changed();
     }
 
     Ok(Json(report))
@@ -222,21 +222,34 @@ pub async fn get_connection(
 ) -> Result<Json<SavedConnectionDetail>, ApiError> {
     let safe = connection_store::safe_connection_name(&name)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let data = connection_store::load_connection_raw(&safe)
-        .map_err(|_| ApiError::bad_request("saved connection not found"))?;
+    let record = connection_store::connection_record(&safe)
+        .await
+        .map_err(|_| ApiError::internal("Unable to read saved connection"))?
+        .ok_or_else(|| ApiError::bad_request("saved connection not found"))?;
     let path = connection_store::storage_path();
-    Ok(Json(saved_connection_detail_response(&safe, &path, &data)))
+    Ok(Json(saved_connection_detail_response(
+        &safe,
+        &path,
+        &record.data,
+        record.credential,
+    )))
+}
+
+fn history_error(error: anyhow::Error) -> ApiError {
+    if let Some(reason) = error.downcast_ref::<ConnectionRuleError>() {
+        return ApiError::bad_request(reason.to_string());
+    }
+    ApiError::internal("Unable to access session history")
 }
 
 pub async fn get_connection_history(
     Path(name): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<ConnectionHistoryEntry>>, ApiError> {
-    let safe = connection_store::safe_connection_name(&name)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let limit = query.limit.unwrap_or(20);
-    let rows =
-        history_store::list_history_by_connection_name(&safe, limit).map_err(ApiError::from)?;
+    let rows = history_store::list_history(history_store::HistoryScope::Saved(&name), limit)
+        .await
+        .map_err(history_error)?;
     let items = rows.into_iter().map(history_entry_response).collect();
     Ok(Json(items))
 }
@@ -245,72 +258,67 @@ pub async fn list_session_history(
     Query(query): Query<SessionHistoryQuery>,
 ) -> Result<Json<Vec<ConnectionHistoryEntry>>, ApiError> {
     let limit = query.limit.unwrap_or(20);
-    let rows = if let Some(connection_name) = query.connection_name {
-        history_store::list_history_by_connection_name(&connection_name, limit)
-    } else if let Some(host) = query.temporary_host {
-        history_store::list_history_by_temporary_device(
-            &host,
-            query.temporary_port.unwrap_or(22),
-            limit,
-        )
+    let scope = if let Some(name) = query.connection_name.as_deref() {
+        history_store::HistoryScope::Saved(name)
+    } else if let Some(host) = query.temporary_host.as_deref() {
+        history_store::HistoryScope::Temporary(host, query.temporary_port.unwrap_or(22))
     } else {
-        history_store::list_history(limit)
-    }
-    .map_err(ApiError::from)?;
+        history_store::HistoryScope::All
+    };
+    let rows = history_store::list_history(scope, limit)
+        .await
+        .map_err(history_error)?;
     Ok(Json(rows.into_iter().map(history_entry_response).collect()))
 }
 
 pub async fn list_session_history_devices() -> Result<Json<Vec<ConnectionHistoryEntry>>, ApiError> {
-    let rows = history_store::list_history_devices().map_err(ApiError::from)?;
+    let rows = history_store::list_history_devices()
+        .await
+        .map_err(history_error)?;
     Ok(Json(rows.into_iter().map(history_entry_response).collect()))
 }
 
 pub async fn get_connection_history_detail(
     Path((name, id)): Path<(String, String)>,
 ) -> Result<Json<ConnectionHistoryDetailResponse>, ApiError> {
-    let safe = connection_store::safe_connection_name(&name)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let rows = history_store::list_history_by_connection_name(&safe, 0).map_err(ApiError::from)?;
-    let row = rows
-        .into_iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| ApiError::bad_request("history record not found"))?;
-
-    history_detail_response(row)
+    history_detail_response(Some(&name), &id).await
 }
 
 pub async fn get_session_history_detail(
     Path(id): Path<String>,
 ) -> Result<Json<ConnectionHistoryDetailResponse>, ApiError> {
-    let row = history_store::find_history(None, Some(&id))
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::bad_request("history record not found"))?;
-    history_detail_response(row)
+    history_detail_response(None, &id).await
 }
 
 pub async fn delete_connection_history(
     Path((name, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let safe = connection_store::safe_connection_name(&name)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let deleted =
-        history_store::delete_history_by_connection_name(&safe, &id).map_err(ApiError::from)?;
+    let deleted = history_store::delete_history(Some(&name), &id)
+        .await
+        .map_err(history_error)?;
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 
 pub async fn delete_session_history(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let deleted = history_store::delete_history(&id).map_err(ApiError::from)?;
+    let deleted = history_store::delete_history(None, &id)
+        .await
+        .map_err(history_error)?;
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 
-fn history_detail_response(
-    row: history_store::HistoryEntry,
+async fn history_detail_response(
+    name: Option<&str>,
+    id: &str,
 ) -> Result<Json<ConnectionHistoryDetailResponse>, ApiError> {
-    let jsonl = history_store::load_recording_jsonl(&row.id)
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::bad_request("history record body not found"))?;
-    let recorder = SessionRecorder::from_jsonl(&jsonl).map_err(ApiError::from)?;
-    let entries = recorder.entries().map_err(ApiError::from)?;
+    let (row, jsonl) = history_store::recording(name, Some(id))
+        .await
+        .map_err(history_error)?
+        .ok_or_else(|| ApiError::bad_request("history record not found"))?;
+    let recorder = SessionRecorder::from_jsonl(&jsonl)
+        .map_err(|_| ApiError::internal("Invalid session recording"))?;
+    let entries = recorder
+        .entries()
+        .map_err(|_| ApiError::internal("Unable to read session recording"))?;
     Ok(Json(ConnectionHistoryDetailResponse {
         meta: history_entry_response(row),
         entries,
@@ -347,19 +355,11 @@ pub(super) fn upsert_connection_target_name(
     connection_store::safe_connection_name(requested)
 }
 
-pub(super) fn validate_persisted_connect_timeout(
-    connect_timeout_secs: Option<u64>,
-) -> Result<(), ApiError> {
-    validate_connection_timeout(connect_timeout_secs)
-        .map_err(|err| ApiError::bad_request(err.to_string()))
-}
-
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    normalize_connection_text(value)
-}
-
 fn connection_write_error(error: anyhow::Error) -> ApiError {
     use connection_store::RenameError;
+    if error.is::<crate::config::device_credential_store::UnknownCredential>() {
+        return ApiError::bad_request(error.to_string());
+    }
     if let Some(reason) = error.downcast_ref::<RenameError>() {
         return match reason {
             RenameError::NotFound => ApiError::not_found(reason.to_string()),
@@ -381,52 +381,49 @@ pub async fn upsert_connection(
 ) -> Result<Json<SavedConnectionDetail>, ApiError> {
     let safe = connection_store::safe_connection_name(&name)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let c = req.connection;
-    validate_persisted_connect_timeout(c.connect_timeout_secs)?;
-    let target_safe = upsert_connection_target_name(&safe, c.connection_name.as_deref())
+    let input = req.connection;
+    let target_safe = upsert_connection_target_name(&safe, input.connection_name.as_deref())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let existing = connection_store::find_connection_raw(&safe)
-        .map_err(|_| ApiError::internal("Unable to read saved connection"))?;
-    let credential_id = normalize_optional_text(c.credential_id)
+    let credential_id = normalize_optional_text(input.credential_id)
         .ok_or_else(|| ApiError::bad_request("device credential is required"))?;
-    crate::config::device_credential_store::find_credential(&credential_id)
-        .map_err(|_| ApiError::internal("Unable to read device credential"))?
-        .ok_or_else(|| ApiError::bad_request("Invalid device credential"))?;
+    let write = connection_store::ConnectionWrite::begin(&safe)
+        .await
+        .map_err(connection_write_error)?;
+    let existing = write.previous();
     let data = SavedConnection {
         credential_id: Some(credential_id),
-        host: c.host,
-        port: c.port,
-        connect_timeout_secs: c.connect_timeout_secs,
-        device_model: normalize_optional_text(c.device_model),
-        software_version: normalize_optional_text(c.software_version),
-        ssh_security: c
+        host: input.host,
+        port: input.port,
+        connect_timeout_secs: input.connect_timeout_secs,
+        device_model: normalize_optional_text(input.device_model),
+        software_version: normalize_optional_text(input.software_version),
+        ssh_security: input
             .ssh_security
-            .or_else(|| existing.as_ref().and_then(|item| item.ssh_security)),
-        linux_shell_flavor: c
+            .or_else(|| existing.and_then(|item| item.ssh_security)),
+        linux_shell_flavor: input
             .linux_shell_flavor
-            .or_else(|| existing.as_ref().and_then(|item| item.linux_shell_flavor)),
-        output_encoding: c
+            .or_else(|| existing.and_then(|item| item.linux_shell_flavor)),
+        output_encoding: input
             .output_encoding
-            .or_else(|| existing.as_ref().map(|item| item.output_encoding))
+            .or_else(|| existing.map(|item| item.output_encoding))
             .unwrap_or_default(),
-        device_profile: c.device_profile,
-        enabled: c.enabled,
-        labels: c.labels,
-        groups: c.groups,
-        vars: c.vars,
+        device_profile: input.device_profile,
+        enabled: input.enabled,
+        labels: input.labels,
+        groups: input.groups,
+        vars: input.vars,
     };
-    let path = if target_safe != safe {
-        connection_store::rename_connection(&safe, &target_safe, &data)
-    } else {
-        connection_store::save_connection(&target_safe, &data)
-    }
-    .map_err(connection_write_error)?;
-    state.inventory_changed("connection upsert").await;
+    let record = write
+        .save(&target_safe, data)
+        .await
+        .map_err(connection_write_error)?;
+    state.inventory_changed();
 
     Ok(Json(saved_connection_detail_response(
-        &target_safe,
-        &path,
-        &data,
+        &record.name,
+        &connection_store::storage_path(),
+        &record.data,
+        record.credential,
     )))
 }
 
@@ -434,17 +431,24 @@ pub async fn delete_connection(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let safe = connection_store::safe_connection_name(&name)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let deleted = connection_store::delete_connection(&safe).map_err(ApiError::from)?;
+    let deleted = connection_store::delete_connection(&name)
+        .await
+        .map_err(connection_write_error)?;
     if deleted {
-        state.inventory_changed("connection delete").await;
+        state.inventory_changed();
     }
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 
+fn group_error(error: anyhow::Error) -> ApiError {
+    if error.is::<ConnectionRuleError>() || error.is::<inventory_store::UnknownMember>() {
+        return ApiError::bad_request(error.to_string());
+    }
+    ApiError::internal("Unable to access inventory groups")
+}
+
 pub async fn list_inventory_groups() -> Result<Json<Vec<InventoryGroup>>, ApiError> {
-    let items = inventory_store::list_groups().map_err(ApiError::from)?;
+    let items = inventory_store::list_groups().await.map_err(group_error)?;
     Ok(Json(items))
 }
 
@@ -452,7 +456,8 @@ pub async fn get_inventory_group(
     Path(name): Path<String>,
 ) -> Result<Json<InventoryGroup>, ApiError> {
     let item = inventory_store::get_group(&name)
-        .map_err(ApiError::from)?
+        .await
+        .map_err(group_error)?
         .ok_or_else(|| ApiError::bad_request("inventory group not found"))?;
     Ok(Json(item))
 }
@@ -461,122 +466,72 @@ pub async fn upsert_inventory_group(
     Path(name): Path<String>,
     Json(req): Json<UpsertInventoryGroupRequest>,
 ) -> Result<Json<InventoryGroup>, ApiError> {
-    inventory_store::upsert_group(&name, &req.group).map_err(ApiError::from)?;
-    let item = inventory_store::get_group(&name)
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::internal("inventory group was not persisted"))?;
+    let item = inventory_store::upsert_group(&name, &req.group)
+        .await
+        .map_err(group_error)?;
     Ok(Json(item))
 }
 
 pub async fn delete_inventory_group(Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
-    let deleted = inventory_store::delete_group(&name).map_err(ApiError::from)?;
+    let deleted = inventory_store::delete_group(&name)
+        .await
+        .map_err(group_error)?;
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 
-fn normalize_inventory_label_name(raw: &str) -> Result<String, ApiError> {
-    normalize_simple_name(raw).map_err(|err| match err {
-        ConnectionRuleError::EmptySimpleName => ApiError::bad_request("label name is required"),
-        ConnectionRuleError::InvalidSimpleName(_) => ApiError::bad_request(format!(
+fn label_error(error: anyhow::Error) -> ApiError {
+    match error.downcast_ref::<ConnectionRuleError>() {
+        Some(ConnectionRuleError::EmptySimpleName) => {
+            ApiError::bad_request("label name is required")
+        }
+        Some(ConnectionRuleError::InvalidSimpleName(raw)) => ApiError::bad_request(format!(
             "invalid label name '{}', use only letters/numbers/_/./-",
             raw
         )),
-        other => ApiError::bad_request(other.to_string()),
-    })
-}
-
-fn list_labels_snapshot() -> Result<Vec<InventoryLabel>, ApiError> {
-    let names = connection_store::list_connections().map_err(ApiError::from)?;
-    let mut by_label: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for connection_name in names {
-        let data =
-            connection_store::load_connection_raw(&connection_name).map_err(ApiError::from)?;
-        for label in data.labels {
-            by_label
-                .entry(label)
-                .or_default()
-                .insert(connection_name.clone());
+        Some(_) => ApiError::bad_request(error.to_string()),
+        None if error.is::<inventory_store::UnknownMember>() => {
+            ApiError::bad_request(error.to_string())
         }
+        None => ApiError::internal("Unable to update inventory labels"),
     }
-    Ok(by_label
-        .into_iter()
-        .map(|(name, hosts)| InventoryLabel {
-            name,
-            hosts: hosts.into_iter().collect(),
-        })
-        .collect())
-}
-
-fn upsert_label_hosts(name: &str, hosts: &[String]) -> Result<InventoryLabel, ApiError> {
-    let label = normalize_inventory_label_name(name)?;
-    let mut desired_hosts = BTreeSet::new();
-    for host in hosts {
-        let safe = connection_store::safe_connection_name(host).map_err(ApiError::from)?;
-        connection_store::load_connection_raw(&safe).map_err(ApiError::from)?;
-        desired_hosts.insert(safe);
-    }
-
-    let names = connection_store::list_connections().map_err(ApiError::from)?;
-    for connection_name in names {
-        let mut data =
-            connection_store::load_connection_raw(&connection_name).map_err(ApiError::from)?;
-        let has_label = data.labels.iter().any(|item| item == &label);
-        let should_have_label = desired_hosts.contains(&connection_name);
-        if has_label == should_have_label {
-            continue;
-        }
-        if should_have_label {
-            data.labels.push(label.clone());
-            data.labels.sort();
-            data.labels.dedup();
-        } else {
-            data.labels.retain(|item| item != &label);
-        }
-        connection_store::save_connection(&connection_name, &data).map_err(ApiError::from)?;
-    }
-
-    Ok(InventoryLabel {
-        name: label,
-        hosts: desired_hosts.into_iter().collect(),
-    })
 }
 
 pub async fn list_inventory_labels() -> Result<Json<Vec<InventoryLabel>>, ApiError> {
-    Ok(Json(list_labels_snapshot()?))
+    inventory_store::list_labels()
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::internal("Unable to read inventory labels"))
 }
 
 pub async fn get_inventory_label(
     Path(name): Path<String>,
 ) -> Result<Json<InventoryLabel>, ApiError> {
-    let normalized = normalize_inventory_label_name(&name)?;
-    let items = list_labels_snapshot()?;
-    let item = items
-        .into_iter()
-        .find(|item| item.name == normalized)
-        .ok_or_else(|| ApiError::bad_request("inventory label not found"))?;
-    Ok(Json(item))
+    let normalized = normalize_simple_name(&name).map_err(|error| label_error(error.into()))?;
+    let hosts = connection_store::list_connections_by_labels_any(std::slice::from_ref(&normalized))
+        .await
+        .map_err(|_| ApiError::internal("Unable to read inventory labels"))?;
+    if hosts.is_empty() {
+        return Err(ApiError::bad_request("inventory label not found"));
+    }
+    Ok(Json(InventoryLabel {
+        name: normalized,
+        hosts,
+    }))
 }
 
 pub async fn upsert_inventory_label(
-    State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Json(req): Json<UpsertInventoryLabelRequest>,
 ) -> Result<Json<InventoryLabel>, ApiError> {
-    let item = upsert_label_hosts(&name, &req.hosts)?;
-    state.inventory_changed("inventory label upsert").await;
+    let (item, _) = inventory_store::replace_label_hosts(&name, &req.hosts)
+        .await
+        .map_err(label_error)?;
     Ok(Json(item))
 }
 
-pub async fn delete_inventory_label(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let label = normalize_inventory_label_name(&name)?;
-    let existed = list_labels_snapshot()?
-        .into_iter()
-        .any(|item| item.name == label);
-    if existed {
-        let _ = upsert_label_hosts(&label, &[])?;
-        state.inventory_changed("inventory label delete").await;
-    }
+pub async fn delete_inventory_label(Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
+    let (_, existed) = inventory_store::replace_label_hosts(&name, &[])
+        .await
+        .map_err(label_error)?;
     Ok(Json(json!({ "ok": true, "deleted": existed })))
 }

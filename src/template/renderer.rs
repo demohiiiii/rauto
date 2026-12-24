@@ -14,6 +14,18 @@ impl Renderer<'static> {
             inner: core::Renderer::new_with_loader(load_command_template),
         }
     }
+
+    pub(crate) fn with_root(name: String, content: Option<String>) -> Self {
+        Self {
+            inner: core::Renderer::new_with_loader(move |requested| {
+                if requested == name {
+                    Ok(content.clone())
+                } else {
+                    load_command_template(requested)
+                }
+            }),
+        }
+    }
 }
 
 impl<'a> Renderer<'a> {
@@ -45,8 +57,14 @@ impl<'a> Renderer<'a> {
 }
 
 fn load_command_template(name: &str) -> core::TemplateLoaderResult {
-    if let Some(stored) = content_store::load_command_template(name)
-        .map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?
+    if let Some(stored) = content_store::Content::Command
+        .load_sync(name)
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidOperation,
+                "Unable to load command template",
+            )
+        })?
     {
         return Ok(Some(stored.content));
     }
@@ -57,6 +75,25 @@ fn load_command_template(name: &str) -> core::TemplateLoaderResult {
 #[cfg(test)]
 mod tests {
     use super::Renderer;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefetched_root_supports_nested_includes_without_reloading_the_root()
+    -> anyhow::Result<()> {
+        use crate::infrastructure::db::{self, content_store::Content};
+        let _guard = db::isolated_test_db();
+        db::init().await?;
+        let store = Content::Command;
+        store.create("root", "show {% include 'child' %}").await?;
+        let root = store.load("root").await?.unwrap();
+        let renderer = Renderer::with_root(root.name, Some(root.content));
+        store.update("root", "changed").await?;
+        store.create("child", "{{ item }}").await?;
+        assert_eq!(
+            renderer.render_file("root", serde_json::json!({"item":"clock"}))?,
+            "show clock"
+        );
+        Ok(())
+    }
 
     #[test]
     fn render_string_fails_on_missing_variables() {

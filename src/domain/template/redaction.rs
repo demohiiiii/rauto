@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::cmp::Reverse;
 
 fn is_sensitive_key_name(key: &str) -> bool {
     let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
@@ -28,7 +27,7 @@ fn collect_sensitive_strings(value: &Value, parent_key: Option<&str>, out: &mut 
         Value::String(text) => {
             if let Some(key) = parent_key
                 && is_sensitive_key_name(key)
-                && !text.trim().is_empty()
+                && !text.is_empty()
             {
                 out.push(text.clone());
             }
@@ -37,39 +36,84 @@ fn collect_sensitive_strings(value: &Value, parent_key: Option<&str>, out: &mut 
     }
 }
 
-pub fn sanitize_rendered_output(rendered: &str, context: &Value) -> String {
-    let mut secrets = Vec::new();
-    collect_sensitive_strings(context, None, &mut secrets);
-    if secrets.is_empty() {
-        return rendered.to_string();
+#[derive(Default, Clone)]
+pub(crate) struct Redactor(Vec<String>);
+
+impl Redactor {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.0.extend(other.0);
+        self.normalize();
     }
-    secrets.sort_by_key(|value| Reverse(value.len()));
-    secrets.dedup();
-    let mut masked = rendered.to_string();
-    for secret in secrets {
-        if secret.trim().is_empty() {
-            continue;
+
+    pub(crate) fn include(&mut self, value: &Value) {
+        collect_sensitive_strings(value, None, &mut self.0);
+        self.normalize();
+    }
+
+    fn normalize(&mut self) {
+        self.0
+            .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+        self.0.dedup();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn redact(&self, text: &mut String) {
+        for secret in &self.0 {
+            if text.contains(secret) {
+                *text = text.replace(secret, "******");
+            }
         }
-        masked = masked.replace(&secret, "******");
     }
-    masked
+
+    pub(crate) fn redact_json(&self, value: &mut Value) {
+        if !self.is_empty() {
+            redact_preview_strings(value, &|text| self.redact(text));
+        }
+    }
+
+    pub(crate) fn redact_data(&self, value: &mut Value) {
+        if !self.is_empty() {
+            visit_strings(value, &|text| self.redact(text), Scope::Data);
+        }
+    }
+
+    pub(crate) fn redact_result(&self, value: &mut Value) {
+        if !self.is_empty() {
+            visit_strings(value, &|text| self.redact(text), Scope::ExecutionResult);
+        }
+    }
+
+    pub(crate) fn masked(&self, mut text: String) -> String {
+        self.redact(&mut text);
+        text
+    }
+}
+
+pub fn sanitize_rendered_output(rendered: &str, context: &Value) -> String {
+    let mut redactor = Redactor::default();
+    redactor.include(context);
+    redactor.masked(rendered.to_owned())
 }
 
 pub fn redact_preview_json(value: &mut Value, context: &Value) {
-    let mut secrets = Vec::new();
-    collect_sensitive_strings(context, None, &mut secrets);
-    collect_sensitive_strings(value, None, &mut secrets);
-    secrets.sort_by_key(|secret| Reverse(secret.len()));
-    secrets.dedup();
-    redact_preview_strings(value, &|text| {
-        for secret in &secrets {
-            *text = text.replace(secret, "******");
-        }
-    });
+    let mut redactor = Redactor::default();
+    redactor.include(context);
+    redactor.include(value);
+    redactor.redact_json(value);
 }
 
 pub(crate) fn redact_preview_strings(value: &mut Value, redact: &impl Fn(&mut String)) {
-    visit_preview_strings(value, redact, false);
+    visit_strings(value, redact, Scope::Preview);
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Preview,
+    Data,
+    ExecutionResult,
 }
 
 fn is_preview_structure_field(key: &str, value: &Value) -> bool {
@@ -85,25 +129,28 @@ fn is_preview_structure_field(key: &str, value: &Value) -> bool {
     )
 }
 
-fn visit_preview_strings(value: &mut Value, redact: &impl Fn(&mut String), parameter_data: bool) {
+fn visit_strings(value: &mut Value, redact: &impl Fn(&mut String), scope: Scope) {
     match value {
         Value::String(text) => redact(text),
         Value::Array(values) => values
             .iter_mut()
-            .for_each(|value| visit_preview_strings(value, redact, parameter_data)),
+            .for_each(|value| visit_strings(value, redact, scope)),
         Value::Object(values) => {
             for (key, value) in values {
-                // Parameter maps may use the same keys as protocol selectors.
-                // Preserve selectors only in the surrounding preview structure.
-                let parameter_data = parameter_data
-                    || matches!(
-                        key.as_str(),
-                        "vars" | "workflow_vars" | "tx_block_template_vars" | "dyn_params"
-                    );
-                if !parameter_data && is_preview_structure_field(key, value) {
-                    continue;
-                }
-                visit_preview_strings(value, redact, parameter_data);
+                let child = match (scope, key.as_str()) {
+                    (
+                        Scope::Preview,
+                        "vars" | "workflow_vars" | "tx_block_template_vars" | "dyn_params",
+                    ) => Scope::Data,
+                    (Scope::Preview, _) if is_preview_structure_field(key, value) => continue,
+                    (
+                        Scope::ExecutionResult,
+                        "recording_jsonl" | "execution_state" | "rollback_state" | "status"
+                        | "strategy" | "action_kind",
+                    ) => continue,
+                    _ => scope,
+                };
+                visit_strings(value, redact, child);
             }
         }
         _ => {}
@@ -114,6 +161,21 @@ fn visit_preview_strings(value: &mut Value, redact: &impl Fn(&mut String), param
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn result_redaction_preserves_previously_masked_recordings_and_status() {
+        let mut redactor = Redactor::default();
+        redactor.include(&json!({"password":"s"}));
+        let recording = r#"{"ts_ms":0,"event":{"kind":"raw_chunk","data":"******"}}"#;
+        let mut result = json!({"status":"success", "execution_state":"succeeded", "recording_jsonl":recording, "content":"s"});
+        redactor.redact_result(&mut result);
+        assert_eq!(result["status"], "success");
+        assert_eq!(result["execution_state"], "succeeded");
+        assert_eq!(result["recording_jsonl"], recording);
+        assert_eq!(result["content"], "******");
+        redactor.redact_data(&mut result);
+        assert_ne!(result["status"], "success");
+    }
 
     #[test]
     fn preview_preserves_structure_when_secrets_match_type_and_mode_values() {

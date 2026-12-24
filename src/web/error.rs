@@ -12,6 +12,9 @@ impl IntoResponse for ApiError {
         let (status, code) = match self.kind {
             ErrorKind::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
             ErrorKind::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            ErrorKind::PreconditionFailed => {
+                (StatusCode::PRECONDITION_FAILED, "credential_changed")
+            }
             ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             ErrorKind::Conflict => (StatusCode::CONFLICT, "conflict"),
             ErrorKind::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),

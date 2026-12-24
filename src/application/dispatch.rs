@@ -19,15 +19,19 @@ async fn execute_request(state: Arc<AppState>, request: ExecutionRequest) -> Exe
     let options = request.options;
     let mut connection = options.connection;
     if let Some(selector) = options.credential.as_deref() {
-        let metadata = crate::config::device_credential_store::find_credential_by_name(selector)
-            .or_else(|_| crate::config::device_credential_store::get_credential(selector));
-        match metadata {
-            Ok(metadata) => connection.credential_id = Some(metadata.id),
-            Err(_) => {
+        use crate::config::device_credential_store::{CredentialError, select_id};
+        match select_id(selector).await {
+            Ok(id) => connection.credential_id = Some(id),
+            Err(CredentialError::Missing(_)) => {
                 return ExecutionReply::Failed(ExecutionFailure {
                     code: "invalid_request".into(),
                     message: format!("device credential '{selector}' was not found"),
                 });
+            }
+            Err(_) => {
+                return execution_failure(super::error::ApiError::internal(
+                    "Unable to read device credential",
+                ));
             }
         }
     }

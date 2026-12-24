@@ -803,6 +803,8 @@ For an orchestration action, use `{"type":"orchestrate","template_name":"...","v
 
 `rauto schedule run` queues an immediate run in the local SQLite database. Actual cron and queued-run execution is owned by the scheduler inside a running `rauto web` or `rauto serve` process; CLI management alone does not start a background daemon.
 
+After an interruption, the scheduler does not replay a previously claimed ordinary run when its lease expires. It preserves the completed task result or marks the run failed if the outcome is unknown. Verify device state before retrying. This does not disable future triggers or change deduplicated collection recovery.
+
 ### Device Profiles
 
 `rauto` supports built-in device profiles (inherited from `rneter`) and custom TOML profiles.
@@ -1187,7 +1189,11 @@ The latest run and its results are stored in SQLite and appear in the Web consol
 
 ### Backup & Restore
 
-Stop the service and other rauto processes before restoring a database or replacing the data directory. Run `rauto backup restore` with the same `RAUTO_HOME`. Online restore only supports merging archives without SQLite files. Other restores return HTTP 409 before changing live files.
+Stop the service and other rauto processes before restoring a database or replacing the data directory. Run `rauto backup restore` with the same `RAUTO_HOME`. Online restore only supports merging archives without SQLite files or a master key. Other restores return HTTP 409 before changing live data.
+
+Backup creation takes a consistent SQLite snapshot, including committed WAL changes. Stop writers first if other files must match the exact same instant. Archives are published after compression finishes. Generated names never overwrite an earlier backup; an explicit archive path replaces that archive on success. Inside `RAUTO_HOME`, use a `.gz` filename.
+
+Creation and restore both check the staged file key, if present, against the database's verification record or encrypted history without accessing the OS keyring. A mismatch prevents publication or installation. Restore also verifies the gzip checksum and checks and upgrades the staged database. `--replace` requires a valid rauto database and refuses to remove an existing file key when the archive has none. Keep a separate backup before restoring; rollback on file errors cannot protect against a power loss during installation.
 
 Backups include `rauto.db`, credential ciphertext, templates and runtime files, including `keys/master.key` when present. Protect the archive accordingly. Backups do not export the OS keyring key. After a restore, recover access to the original key before using encrypted credentials or workflow snapshots. Do not generate a replacement or overwrite existing data.
 

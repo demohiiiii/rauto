@@ -3,6 +3,8 @@ pub(crate) mod autodetect;
 pub(crate) mod connection;
 pub(crate) mod device_discovery;
 pub(crate) mod device_facts;
+#[cfg(feature = "agent")]
+pub(crate) mod device_probe;
 pub mod dispatch;
 pub mod error;
 pub mod execution;
@@ -13,6 +15,8 @@ pub(crate) mod runtime;
 pub mod state;
 pub(crate) mod storage;
 pub(crate) mod task_events;
+#[cfg(feature = "server")]
+pub(crate) mod task_runs;
 #[cfg(feature = "server")]
 pub(crate) mod workflow_plans;
 #[cfg(feature = "server")]

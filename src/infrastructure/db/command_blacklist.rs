@@ -15,11 +15,17 @@ pub fn storage_path() -> PathBuf {
     db::db_path()
 }
 
-pub fn list_patterns() -> Result<Vec<String>> {
-    db::run_sync(async {
+#[derive(Debug, thiserror::Error)]
+#[error("Unable to read command blacklist")]
+pub(crate) struct ReadError;
+
+pub async fn list_patterns() -> Result<Vec<String>> {
+    async {
         let mut connection = db::pool().acquire().await?;
         read_patterns(&mut connection).await
-    })
+    }
+    .await
+    .map_err(|_| ReadError.into())
 }
 
 pub async fn read_patterns(connection: &mut sqlx::SqliteConnection) -> Result<Vec<String>> {
@@ -32,76 +38,69 @@ pub async fn read_patterns(connection: &mut sqlx::SqliteConnection) -> Result<Ve
     )
 }
 
-pub fn add_pattern(pattern: &str) -> Result<(bool, PathBuf)> {
+pub async fn add_pattern(pattern: &str) -> Result<(bool, PathBuf)> {
     let normalized = normalize_pattern(pattern)?;
     let normalized_match = normalize_match_text(&normalized);
     let created_at_ms = now_epoch_ms() as i64;
-    let added = db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
+    let result = sqlx::query(
+        r#"
             INSERT INTO blacklist_patterns (pattern, normalized_pattern, created_at_ms)
             VALUES (?, ?, ?)
             ON CONFLICT(normalized_pattern) DO NOTHING
             "#,
-        )
-        .bind(&normalized)
-        .bind(&normalized_match)
-        .bind(created_at_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })?;
-    Ok((added, db::db_path()))
+    )
+    .bind(&normalized)
+    .bind(&normalized_match)
+    .bind(created_at_ms)
+    .execute(db::pool())
+    .await
+    .map_err(|_| anyhow!("Unable to update command blacklist"))?;
+    Ok((result.rows_affected() > 0, db::db_path()))
 }
 
-pub fn delete_pattern(pattern: &str) -> Result<bool> {
+pub async fn delete_pattern(pattern: &str) -> Result<bool> {
     let normalized = normalize_pattern(pattern)?;
     let normalized_match = normalize_match_text(&normalized);
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM blacklist_patterns WHERE normalized_pattern = ?")
-            .bind(&normalized_match)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
+    let result = sqlx::query("DELETE FROM blacklist_patterns WHERE normalized_pattern = ?")
+        .bind(&normalized_match)
+        .execute(db::pool())
+        .await
+        .map_err(|_| anyhow!("Unable to update command blacklist"))?;
+    Ok(result.rows_affected() > 0)
 }
 
-pub fn find_blocked_command(command: &str) -> Result<Option<BlockedCommand>> {
-    let patterns = list_patterns()?;
+pub async fn find_blocked_command(command: &str) -> Result<Option<BlockedCommand>> {
+    let patterns = list_patterns().await?;
     Ok(match_blocked_command(
         command,
         patterns.iter().map(String::as_str),
     ))
 }
 
-pub fn ensure_command_allowed(command: &str, context: &str) -> Result<()> {
-    check_command(command, context, &list_patterns()?)
-}
-
 fn check_command(command: &str, context: &str, patterns: &[String]) -> Result<()> {
     if let Some(blocked) = match_blocked_command(command, patterns.iter().map(String::as_str)) {
         return Err(anyhow!(
-            "{} is blocked by blacklist pattern '{}': {}",
+            "{} is blocked by blacklist pattern '{}'",
             context,
-            blocked.pattern,
-            blocked.command
+            blocked.pattern
         ));
     }
     Ok(())
 }
 
-pub fn ensure_commands_allowed<'a>(
+pub async fn ensure_commands_allowed<'a>(
     commands: impl IntoIterator<Item = &'a str>,
     context: &str,
 ) -> Result<()> {
+    let patterns = list_patterns().await?;
     for command in commands {
-        ensure_command_allowed(command, context)?;
+        check_command(command, context, &patterns)?;
     }
     Ok(())
 }
 
-pub fn ensure_tx_block_allowed(tx_block: &TxBlock, context: &str) -> Result<()> {
-    check_block(tx_block, context, &list_patterns()?)
+pub async fn ensure_tx_block_allowed(tx_block: &TxBlock, context: &str) -> Result<()> {
+    check_block(tx_block, context, &list_patterns().await?)
 }
 
 fn check_block(tx_block: &TxBlock, context: &str, patterns: &[String]) -> Result<()> {
@@ -133,8 +132,8 @@ fn check_block(tx_block: &TxBlock, context: &str, patterns: &[String]) -> Result
     Ok(())
 }
 
-pub fn ensure_tx_workflow_allowed(workflow: &TxWorkflow, context: &str) -> Result<()> {
-    check_workflow(workflow, context, &list_patterns()?)
+pub async fn ensure_tx_workflow_allowed(workflow: &TxWorkflow, context: &str) -> Result<()> {
+    check_workflow(workflow, context, &list_patterns().await?)
 }
 
 pub fn check_workflow(workflow: &TxWorkflow, context: &str, patterns: &[String]) -> Result<()> {
@@ -157,11 +156,11 @@ mod tests {
     use super::*;
     use crate::infrastructure::db;
 
-    #[test]
-    fn tx_block_validation_checks_commands_and_rollbacks() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tx_block_validation_checks_commands_and_rollbacks() {
         let _env_guard = db::isolated_test_db();
         db::init_sync().expect("db");
-        add_pattern("reload").expect("insert reload");
+        add_pattern("reload").await.expect("insert reload");
 
         let tx_block = TxBlock {
             name: "demo".to_string(),
@@ -178,7 +177,9 @@ mod tests {
             fail_fast: true,
         };
 
-        let err = ensure_tx_block_allowed(&tx_block, "test").expect_err("should block");
+        let err = ensure_tx_block_allowed(&tx_block, "test")
+            .await
+            .expect_err("should block");
         assert!(err.to_string().contains("reload") || err.to_string().contains("write erase"));
     }
 }

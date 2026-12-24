@@ -100,6 +100,38 @@ struct RouteTestContext {
 }
 
 impl RouteTestContext {
+    async fn new() -> anyhow::Result<Self> {
+        db::init().await?;
+        let credential = db::device_credential_store::create(&DeviceCredentialInput {
+            name: "rneter-http-test".to_string(),
+            username: DEFAULT_USERNAME.to_string(),
+            password: Some(DEFAULT_PASSWORD.to_string()),
+            enable_password: Some(DEFAULT_ENABLE_PASSWORD.to_string()),
+            enable_enabled: true,
+            ..Default::default()
+        })
+        .await?;
+        let state = AppState::new(defaults());
+        Ok(Self {
+            app: build_local_app(state.clone()),
+            state,
+            credential_id: credential.meta.id,
+        })
+    }
+
+    #[cfg(feature = "agent")]
+    fn enable_agent(&mut self) {
+        use crate::agent::{config::AgentConfig, registration::AgentRegistrar};
+        let sink = serde_json::from_value(json!({
+            "id":"fixture", "endpoint":"http://127.0.0.1:1", "space_id":"fixture",
+            "auth":{"mode":"none", "agent_id":"fixture"}
+        }))
+        .unwrap();
+        let registrar = AgentRegistrar::new(AgentConfig::new(sink, 30, 0).unwrap());
+        self.state = AppState::managed(defaults(), std::sync::Arc::new(registrar), None);
+        self.app = super::build_managed_app(self.state.clone());
+    }
+
     async fn spawn_cisco(&self, connection_name: &str, faults: FaultInjection) -> TestDevice {
         let persona = DevicePersona::builtin("cisco_ios")
             .expect("load cisco_ios test persona")
@@ -133,9 +165,9 @@ impl RouteTestContext {
         let connection = handle
             .connection_request()
             .expect("build virtual device connection request");
-        save_connection(
+        db::connection_store::store_connection(
             connection_name,
-            &SavedConnection {
+            SavedConnection {
                 host: Some(connection.addr),
                 credential_id: Some(self.credential_id.clone()),
                 port: Some(connection.port),
@@ -152,6 +184,7 @@ impl RouteTestContext {
                 groups: groups.into_iter().map(str::to_string).collect(),
             },
         )
+        .await
         .expect("save virtual device connection");
         TestDevice {
             connection_name: connection_name.to_string(),
@@ -328,23 +361,11 @@ where
 
     let test_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(async move {
-            db::init().await.expect("initialize isolated test database");
-            let credential = create_credential(&DeviceCredentialInput {
-                name: "rneter-http-test".to_string(),
-                username: DEFAULT_USERNAME.to_string(),
-                password: Some(DEFAULT_PASSWORD.to_string()),
-                enable_password: Some(DEFAULT_ENABLE_PASSWORD.to_string()),
-                enable_enabled: true,
-                ..Default::default()
-            })
-            .expect("create virtual device credential");
-            let state = AppState::new(defaults());
-            let app = build_local_app(state.clone());
-            test(RouteTestContext {
-                app,
-                state,
-                credential_id: credential.id,
-            })
+            test(
+                RouteTestContext::new()
+                    .await
+                    .expect("initialize route test"),
+            )
             .await;
         });
     }));
@@ -357,6 +378,72 @@ where
     }
 }
 
+#[tokio::test]
+async fn single_thread_execution_recovers_credentials_and_checks_rendered_commands()
+-> anyhow::Result<()> {
+    use db::keyring_store::{mock_entry, mock_locked_keyring, with_test_keyring};
+    use keyring_core::mock::Cred;
+
+    let root = TestRoot::new();
+    let path = root.db_path();
+    let _guard = db::override_test_db_path(path.clone());
+    let entry = mock_entry();
+    let context = with_test_keyring(entry.clone(), RouteTestContext::new()).await?;
+    let device = context
+        .spawn_cisco_with(
+            "edge",
+            DevicePersona::builtin("cisco_ios")?,
+            vec!["clock"],
+            vec![],
+        )
+        .await;
+    let connection = json!({"connection_name":"edge"});
+    let direct = json!({"connection":connection,"command":"show clock"});
+    entry
+        .as_any()
+        .downcast_ref::<Cred>()
+        .unwrap()
+        .set_error(mock_locked_keyring());
+    let denied = with_test_keyring(
+        entry.clone(),
+        context.post_json("/api/exec", direct.clone()),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(denied.body.to_string().contains("restore access"));
+    assert!(!denied.body.to_string().contains(DEFAULT_PASSWORD));
+    assert_eq!(command_attempts(&device.handle, "show clock"), 0);
+
+    with_test_keyring(entry, async {
+        let response = context.post_json("/api/exec", direct.clone()).await;
+        assert_success_summary(response.assert_ok());
+        assert_eq!(command_attempts(&device.handle, "show clock"), 1);
+        let source = "{% if connection.saved.labels[0] == 'clock' and edge.port == vars.peer_port %}show clock{% endif %}";
+        db::content_store::Content::Command.upsert("clock", source).await?;
+        let template = json!({"connection":connection,"template":"clock","vars":{"peer":"edge","peer_port":"peer.port"}});
+        db::command_blacklist::add_pattern("show cl*").await?;
+        let blocked = context.post_json("/api/template/execute", template.clone()).await;
+        assert_eq!(blocked.status, StatusCode::BAD_REQUEST);
+        assert!(blocked.body.to_string().contains("blocked by blacklist"));
+        assert_eq!(command_attempts(&device.handle, "show clock"), 1);
+        assert!(db::command_blacklist::delete_pattern("show cl*").await?);
+        let response = context.post_json("/api/template/execute", template).await;
+        assert_success_summary(response.assert_ok());
+        assert_eq!(response.body["rendered_commands"], "show clock");
+        assert_eq!(command_attempts(&device.handle, "show clock"), 2);
+        sqlx::query("DROP TABLE blacklist_patterns").execute(db::pool()).await?;
+        let failed = context.post_json("/api/exec", direct).await;
+        assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!failed.body.to_string().contains("blacklist_patterns"));
+        assert_eq!(command_attempts(&device.handle, "show clock"), 2);
+        let operations = sqlx::query_scalar::<_, String>("SELECT operation FROM history_entries WHERE connection_name = 'edge' AND record_jsonl <> '' ORDER BY operation").fetch_all(db::pool()).await?;
+        assert_eq!(operations, ["exec", "template_execute"]);
+        Ok::<_, anyhow::Error>(())
+    }).await?;
+    db::close_test_db(&path).await;
+    Ok(())
+}
+
 fn multiline_interactive() -> &'static str {
     r#"name = "http-test-interactive"
 mode = "Enable"
@@ -364,6 +451,554 @@ mode = "Enable"
 command = "show clock\nshow inventory\nshow interfaces"
 multiline_mode = "split_lines"
 "#
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn grpc_credential_updates_report_references_and_reject_bound_deletion() {
+    use crate::agent::task_grpc_server::dispatch_control;
+    use netfact_protocol::agent::v1::{
+        DeleteCredentialRequest, DeviceCredential, UpsertCredentialRequest,
+    };
+    use prost::Message;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        sqlx::query("INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms) VALUES ('edge',?,1,1)")
+            .bind(&context.credential_id).execute(db::pool()).await.unwrap();
+        let request = UpsertCredentialRequest {
+            id: context.credential_id.clone(),
+            name: "ops".into(),
+            username: "operator".into(),
+            password: Some("fixture-login".into()),
+            ..Default::default()
+        };
+        let bytes = dispatch_control(
+            context.state.clone(),
+            "UpsertCredential",
+            &request.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        let result = DeviceCredential::decode(bytes.as_slice()).unwrap();
+        assert_eq!(result.connection_count, 1);
+        assert_eq!(result.referencing_connections, ["edge"]);
+        assert!(result.has_password);
+        let route = format!("/api/credentials/{}", context.credential_id);
+        let detail = context.get_json(&route).await;
+        assert_eq!(detail.assert_ok()["name"], result.name);
+        assert!(!detail.assert_ok().to_string().contains("fixture-login"));
+        let delete = DeleteCredentialRequest {
+            id: context.credential_id.clone(),
+        };
+        let error = dispatch_control(
+            context.state.clone(),
+            "DeleteCredential",
+            &delete.encode_to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+        assert_eq!(
+            context.get_json(&route).await.assert_ok(),
+            detail.assert_ok()
+        );
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn grpc_connection_writes_reject_truncated_ports_and_return_normalized_data() {
+    use crate::agent::task_grpc_server::dispatch_control;
+    use netfact_protocol::agent::v1::{
+        ConnectionRef, UpsertConnectionRequest, UpsertConnectionResponse,
+    };
+    use prost::Message;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let upsert = async |port: u32| {
+            let request = UpsertConnectionRequest {
+                name: "edge".into(),
+                connection: Some(ConnectionRef {
+                    credential_id: context.credential_id.clone(),
+                    port: Some(port),
+                    groups: vec!["west".into(), "east".into(), "west".into()],
+                    ..Default::default()
+                }),
+            };
+            dispatch_control(
+                context.state.clone(),
+                "UpsertConnection",
+                &request.encode_to_vec(),
+            )
+            .await
+        };
+        for port in [0, 65536, 65558, u32::MAX] {
+            assert_eq!(
+                upsert(port).await.unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+        assert_eq!(
+            context.get_json("/api/connections").await.assert_ok(),
+            &json!([])
+        );
+        let bytes = upsert(65535).await.unwrap();
+        let response = UpsertConnectionResponse::decode(bytes.as_slice()).unwrap();
+        let connection = response.connection.unwrap();
+        assert_eq!(connection.port, Some(65535));
+        assert_eq!(connection.groups, ["east", "west"]);
+        let http = context.get_json("/api/connections/edge").await;
+        assert_eq!(
+            http.assert_ok()["connection"]["groups"],
+            json!(connection.groups)
+        );
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn agent_connections_labels_and_probes_agree_across_http_and_grpc() {
+    use crate::agent::task_grpc_server::dispatch_control;
+    use netfact_protocol::agent::v1::{
+        ListConnectionsRequest, ListConnectionsResponse, ProbeDevicesRequest, ProbeDevicesResponse,
+        UpsertInventoryLabelRequest,
+    };
+    use prost::Message;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        sqlx::query(
+            "INSERT INTO connections(name,host,port,credential_id,created_at_ms,updated_at_ms)
+             VALUES ('edge','127.0.0.1',?,?,1,1), ('empty',NULL,NULL,NULL,1,1)",
+        )
+        .bind(i64::from(listener.local_addr().unwrap().port()))
+        .bind(&context.credential_id)
+        .execute(db::pool())
+        .await
+        .unwrap();
+        let bytes = dispatch_control(
+            context.state.clone(),
+            "ListConnections",
+            &ListConnectionsRequest {}.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        let grpc = ListConnectionsResponse::decode(bytes.as_slice()).unwrap();
+        let http = context.get_json("/api/connections").await;
+        let items = http.assert_ok().as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(grpc.connections.len(), items.len());
+        for (connection, item) in grpc.connections.iter().zip(items) {
+            assert_eq!(item["name"], connection.name);
+            assert_eq!(item["has_password"], connection.has_password);
+            assert_eq!(item["has_enable_password"], connection.has_enable_password);
+            assert_eq!(item["credential_required"], connection.credential_required);
+        }
+        assert_eq!(grpc.connections[0].credential_name, "rneter-http-test");
+        assert!(grpc.connections[1].credential_required);
+        dispatch_control(
+            context.state.clone(),
+            "UpsertInventoryLabel",
+            &UpsertInventoryLabelRequest {
+                name: "lab".into(),
+                hosts: vec!["edge.toml".into(), "edge".into()],
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        let label = context.get_json("/api/inventory/labels/lab").await;
+        assert_eq!(label.assert_ok()["hosts"], json!(["edge"]));
+
+        let request = ProbeDevicesRequest {
+            connections: ["missing", "edge", "empty", "edge.toml"]
+                .map(String::from)
+                .to_vec(),
+            timeout_secs: 1,
+        };
+        let http = context
+            .post_json(
+                "/api/devices/probe",
+                json!({"connections":request.connections}),
+            )
+            .await;
+        let bytes = dispatch_control(
+            context.state.clone(),
+            "ProbeDevices",
+            &request.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        let grpc = ProbeDevicesResponse::decode(bytes.as_slice()).unwrap();
+        let http = http.assert_ok();
+        assert_eq!(grpc.reachable_count, 2);
+        assert_eq!(http["reachable_count"], grpc.reachable_count);
+        assert_eq!(grpc.results.len(), 4);
+        assert_eq!(
+            http["results"].as_array().unwrap().len(),
+            grpc.results.len()
+        );
+        for (index, result) in grpc.results.iter().enumerate() {
+            let item = &http["results"][index];
+            assert_eq!(item["name"], result.name);
+            assert_eq!(item["reachable"], result.reachable);
+            assert_eq!(item["port"], result.port);
+        }
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn concurrent_grpc_interactive_upserts_return_their_own_normalized_templates() {
+    use crate::agent::task_grpc_server::dispatch_control;
+    use netfact_protocol::agent::v1::{
+        InteractiveTemplateDetail, UpsertInteractiveTemplateRequest,
+    };
+    use prost::Message;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let upsert = async |command: &str| {
+            let request = UpsertInteractiveTemplateRequest {
+                name: "lab.toml".into(),
+                content: multiline_interactive().replace("show clock", command),
+            };
+            let bytes = dispatch_control(
+                context.state.clone(),
+                "UpsertInteractiveTemplate",
+                &request.encode_to_vec(),
+            )
+            .await
+            .unwrap();
+            let detail = InteractiveTemplateDetail::decode(bytes.as_slice()).unwrap();
+            assert_eq!(detail.name, "lab");
+            assert!(detail.content.contains(command));
+            detail.content
+        };
+        let (first, second) = tokio::join!(upsert("show clock"), upsert("show version"));
+        let stored = context.get_json("/api/interactive-templates/lab").await;
+        let content = &stored.assert_ok()["content"];
+        assert!(*content == first || *content == second);
+        let list = context.get_json("/api/interactive-templates").await;
+        assert_eq!(list.assert_ok().as_array().unwrap().len(), 1);
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn agent_tasks_reserve_ids_before_execution_across_http_and_grpc() {
+    use crate::agent::task_grpc_server::dispatch_control;
+    use netfact_protocol::agent::v1::{
+        AcceptedTaskResponse, ExecuteCommandRequest, ExecuteTemplateRequest,
+        GetTaskRunDetailRequest, JsonResponse, ListTaskRunsRequest,
+    };
+    use prost::Message;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let device = context
+            .spawn_cisco("agent-edge", FaultInjection::new())
+            .await;
+        let body = json!({"command":"show clock", "connection":{"connection_name":"agent-edge"}, "task_id":" shared "});
+        let mut attempts = tokio::task::JoinSet::new();
+        let context = std::sync::Arc::new(context);
+        for _ in 0..8 {
+            let context = context.clone();
+            let body = body.clone();
+            attempts.spawn(async move { context.post_json("/api/exec/async", body).await });
+        }
+        let mut accepted = 0;
+        while let Some(response) = attempts.join_next().await {
+            let response = response.unwrap();
+            if response.status == StatusCode::ACCEPTED {
+                accepted += 1;
+                assert_eq!(response.body["task_id"], "shared");
+                assert_eq!(response.body["status"], "queued");
+            } else {
+                assert_eq!(response.status, StatusCode::CONFLICT);
+            }
+        }
+        assert_eq!(accepted, 1);
+        let command = ExecuteCommandRequest {
+            task_id: "shared".into(),
+            command: "show clock".into(),
+            ..Default::default()
+        };
+        let duplicate = dispatch_control(
+            context.state.clone(),
+            "ExecuteCommandAsync",
+            &command.encode_to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+        assert_eq!(
+            context.post_json("/api/exec", body).await.status,
+            StatusCode::CONFLICT
+        );
+        let template = ExecuteTemplateRequest {
+            task_id: "grpc".into(),
+            template: "missing".into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        let receipt = dispatch_control(
+            context.state.clone(),
+            "ExecuteTemplateAsync",
+            &template.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        let receipt = AcceptedTaskResponse::decode(receipt.as_slice()).unwrap();
+        assert!(receipt.accepted);
+        assert_eq!(receipt.task_id, "grpc");
+        assert_eq!(receipt.operation, "template_execute");
+        context.state.agent_tasks().drain().await;
+        assert_eq!(command_attempts(&device.handle, "show clock"), 1);
+        let task = context.get_json("/api/tasks/shared").await;
+        assert_eq!(task.assert_ok()["status"], "success");
+        let list = context
+            .get_json("/api/tasks?operation=exec&status=success")
+            .await;
+        assert_eq!(list.assert_ok().as_array().unwrap().len(), 1);
+        assert_eq!(list.body[0]["task_id"], "shared");
+        assert!(list.body[0].get("result").is_none());
+        for (method, request, expected) in [
+            (
+                "GetTaskRunDetail",
+                GetTaskRunDetailRequest {
+                    task_id: "shared".into(),
+                }
+                .encode_to_vec(),
+                &task.body,
+            ),
+            (
+                "ListTaskRuns",
+                ListTaskRunsRequest {
+                    operation: "exec".into(),
+                    status: "success".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+                &list.body,
+            ),
+        ] {
+            let bytes = dispatch_control(context.state.clone(), method, &request)
+                .await
+                .unwrap();
+            let response = JsonResponse::decode(bytes.as_slice()).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<serde_json::Value>(&response.json).unwrap(),
+                expected
+            );
+        }
+        assert!(task.body["completed_at"].is_string());
+        assert_eq!(task.body["source"], "agent_async");
+        let events = task.body["events"].as_array().unwrap();
+        assert_eq!(events.first().unwrap()["event_type"], "started");
+        assert_eq!(events.last().unwrap()["event_type"], "completed");
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], index + 1);
+        }
+        let failure = context.get_json("/api/tasks/grpc").await;
+        assert_eq!(failure.assert_ok()["status"], "failed");
+        assert_eq!(
+            failure.body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["event_type"] == "failed")
+                .count(),
+            1
+        );
+        assert_eq!(context.state.running_task_count(), 0);
+        context.state.defaults.engine.close_all().await.unwrap();
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn agent_tasks_cancel_blocked_admissions_without_committing_or_starving_reads() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let lock = db::pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let request =
+            |id: &str| json!({"task_id":id,"template_content":"show clock","dry_run":true});
+        for _ in 0..db::pool().options().get_max_connections() {
+            for route in ["/api/template/execute/async", "/api/template/execute"] {
+                let cancelled = context.post_json(route, request("disconnected"));
+                assert!(timeout(Duration::from_millis(50), cancelled).await.is_err());
+            }
+        }
+        let mut waiting =
+            Box::pin(context.post_json("/api/template/execute/async", request("waiting")));
+        assert!(
+            timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        let list = timeout(Duration::from_secs(2), context.get_json("/api/tasks"))
+            .await
+            .unwrap();
+        assert_eq!(list.assert_ok(), &json!([]));
+        context.state.begin_shutdown();
+        let rejected = timeout(Duration::from_secs(2), waiting).await.unwrap();
+        assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
+        timeout(Duration::from_secs(2), context.state.agent_tasks().drain())
+            .await
+            .unwrap();
+        lock.rollback().await.unwrap();
+        let barrier = db::pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        barrier.rollback().await.unwrap();
+        assert_eq!(context.state.running_task_count(), 0);
+        assert_eq!(context.get_json("/api/tasks").await.assert_ok(), &json!([]));
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn agent_tasks_cancel_waiters_and_drain_accepted_jobs_before_shutdown() {
+    use netfact_protocol::control::MAX_CONTROL_INFLIGHT;
+    use std::time::Duration;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let device = context.spawn_cisco("busy", FaultInjection::new()).await;
+        let target = device.handle.connection_request().unwrap();
+        let _lease = context
+            .state
+            .defaults
+            .engine
+            .acquire(&target.addr, target.port)
+            .await;
+        let body = |id: &str| {
+            json!({
+                "task_id":id, "command":"show clock", "connection":{"connection_name":"busy"}
+            })
+        };
+        let context = std::sync::Arc::new(context);
+        let caller = context.clone();
+        let sync = tokio::spawn(async move { caller.post_json("/api/exec", body("sync")).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db::task_store::task_event_count("sync").await.unwrap() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        sync.abort();
+        assert!(sync.await.is_err_and(|error| error.is_cancelled()));
+
+        for index in 0..MAX_CONTROL_INFLIGHT {
+            let response = context
+                .post_json("/api/exec/async", body(&format!("wait-{index}")))
+                .await;
+            assert_eq!(response.status, StatusCode::ACCEPTED);
+        }
+        let rejected = context.post_json("/api/exec/async", body("excess")).await;
+        assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            db::task_store::task_detail("excess")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        context.state.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(10), context.state.agent_tasks().drain())
+            .await
+            .unwrap();
+        assert_eq!(context.state.running_task_count(), 0);
+        let tasks = db::task_store::list_task_runs(0, None, None).await.unwrap();
+        assert_eq!(tasks.len(), MAX_CONTROL_INFLIGHT + 1);
+        for task in tasks {
+            assert_eq!(task.status, "failed");
+            assert!(task.completed_at.is_some());
+            let events = db::task_store::task_detail(&task.task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .events;
+            assert_eq!(events.last().unwrap().event_type, "failed");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.event_type == "failed")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(command_attempts(&device.handle, "show clock"), 0);
+    });
+}
+
+#[cfg(feature = "agent")]
+#[test]
+fn agent_tasks_reject_failed_writes_and_finish_validation_errors() {
+    use crate::agent::task_grpc_server::dispatch_control;
+    use netfact_protocol::agent::v1::ExecuteCommandRequest;
+    use prost::Message;
+    run_route_test(|mut context| async move {
+        context.enable_agent();
+        let device = context
+            .spawn_cisco("blocked-edge", FaultInjection::new())
+            .await;
+        sqlx::query("CREATE TRIGGER reject_agent BEFORE INSERT ON task_runs WHEN NEW.task_id = 'blocked' BEGIN SELECT RAISE(ABORT, 'fixture detail'); END")
+            .execute(db::pool()).await.unwrap();
+        let rejected = context.post_json("/api/exec/async", json!({
+            "task_id":"blocked", "command":"show clock", "connection":{"connection_name":"blocked-edge"}
+        })).await;
+        assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!rejected.body.to_string().contains("fixture detail"));
+        let command = ExecuteCommandRequest {
+            task_id: "blocked".into(),
+            command: "show clock".into(),
+            ..Default::default()
+        };
+        let rejected = dispatch_control(
+            context.state.clone(),
+            "ExecuteCommandAsync",
+            &command.encode_to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::Unavailable);
+        let early = context
+            .post_json(
+                "/api/orchestrate/async",
+                json!({"task_id":"early", "preview_commands":true, "plan":{}}),
+            )
+            .await;
+        assert_eq!(early.status, StatusCode::ACCEPTED);
+        context.state.agent_tasks().drain().await;
+        let failed = db::task_store::task_detail("early")
+            .await
+            .unwrap()
+            .unwrap()
+            .run;
+        assert_eq!(failed.status, "failed");
+        assert!(failed.completed_at.is_some());
+        assert!(failed.summary.contains("preview_commands requires dry_run"));
+        assert_eq!(
+            db::task_store::task_event_count("blocked").await.unwrap(),
+            0
+        );
+        assert!(
+            db::task_store::task_detail("blocked")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(command_attempts(&device.handle, "show clock"), 0);
+        context.state.begin_shutdown();
+        let late = context
+            .post_json(
+                "/api/tx/workflow/async",
+                json!({"task_id":"late", "workflow":{}}),
+            )
+            .await;
+        assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(db::task_store::task_detail("late").await.unwrap().is_none());
+    });
 }
 
 #[test]
@@ -480,7 +1115,7 @@ fn netfact_bindings_are_managed_by_the_rauto_api_and_use_saved_connection_metada
             1
         );
         context.state.begin_shutdown();
-        worker.await.unwrap();
+        worker.unwrap().await.unwrap();
     });
 }
 
@@ -595,29 +1230,22 @@ fn netfact_dataset_collect_reuses_native_show_and_preserves_running_binding() {
             .await
             .unwrap();
         assert_eq!(runs.len(), 1);
-        crate::scheduler::execute_claimed_run(context.state.clone(), &runs[0])
+        let resumed = schedule_store::claim_pending_runs("restarted", now + 86_400_000, 10)
+            .await
+            .unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].run.id, runs[0].run.id);
+        crate::scheduler::execute_claimed_run(context.state.clone(), &resumed[0])
             .await
             .unwrap();
         let first = store::scheduled_delivery(&runs[0].run.id, "Huawei-69", "route", "primary")
             .await
             .unwrap()
             .unwrap();
-        let recovered = schedule_store::claim_pending_runs("restarted", now + 86_400_000, 10)
+        let recovered = schedule_store::claim_pending_runs("next-worker", now + 172_800_000, 10)
             .await
             .unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].run.id, runs[0].run.id);
-        crate::scheduler::execute_claimed_run(context.state.clone(), &recovered[0])
-            .await
-            .unwrap();
-        schedule_store::finish_run(
-            &runs[0].run.id,
-            "restarted",
-            crate::domain::scheduling::ScheduleRunStatus::Success,
-            None,
-        )
-        .await
-        .unwrap();
+        assert!(recovered.is_empty());
         assert_eq!(store::pending("primary").await.unwrap().len(), 4);
         use crate::domain::netfact::DeliveryState;
         store::finish(
@@ -726,7 +1354,7 @@ fn netfact_without_startup_target_cannot_be_enabled_by_api_or_saved_state() {
         let worker = crate::application::netfact::start_with_sink(context.state.clone(), None)
             .await
             .unwrap();
-        worker.await.unwrap();
+        assert!(worker.is_none());
         assert!(!context.state.netfact_is_bound());
         assert_eq!(
             context.get_json("/api/netfact/sinks").await.assert_ok(),
@@ -944,7 +1572,7 @@ fn netfact_real_database_push_loop() {
             snapshots.create_snapshot(request).await.unwrap();
         }
         state.begin_shutdown();
-        tokio::time::timeout(Duration::from_secs(5), worker)
+        tokio::time::timeout(Duration::from_secs(5), worker.unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -2635,6 +3263,89 @@ fn http_orchestration_expands_inline_controls_for_each_saved_target() {
 }
 
 #[test]
+fn parallel_orchestration_compensates_the_original_group_after_membership_changes() {
+    use crate::interfaces::api::models::RecordLevel;
+    use crate::orchestrator::{
+        OrchestrationEventHook, execute_loaded_plan_with_events, resolve_plan,
+    };
+    run_route_test(|context| async move {
+        let original = context
+            .spawn_cisco_with(
+                "before",
+                DevicePersona::builtin("cisco_ios").unwrap(),
+                vec![],
+                vec!["lab"],
+            )
+            .await;
+        let replacement = context.spawn_cisco("after", FaultInjection::new()).await;
+        let operation = |command: &str| json!({"kind":"command", "mode":"Enable", "command":command, "timeout":10});
+        let action = json!({"kind":"tx_workflow", "workflow":{"name":"test", "fail_fast":true, "blocks":[{
+            "name":"check", "fail_fast":true, "rollback_policy":"per_step",
+            "steps":[{"run":operation("show clock"), "rollback":operation("show version")}]
+        }]}});
+        let plan = serde_json::from_value(json!({
+            "name":"parallel", "rollback_on_stage_failure":true,
+            "stages":[{"name":"stage", "strategy":"parallel", "jobs":[
+                {"name":"group", "strategy":"parallel", "target_groups":["lab"], "action":action},
+                {"name":"fail", "strategy":"parallel", "max_parallel":1, "fail_fast":true,
+                 "targets":["not-saved", "after"], "action":action}
+            ]}]
+        }))
+        .unwrap();
+        let plan = resolve_plan(plan).await.unwrap();
+        let hook: OrchestrationEventHook = std::sync::Arc::new(|event| {
+            Box::pin(async move {
+                if event.details.as_ref().is_some_and(|details| {
+                    details["rollback_scope"] == "stage_failure"
+                        && details.get("target_index").is_none()
+                }) {
+                    db::inventory_store::upsert_group(
+                        "lab",
+                        &db::inventory_store::InventoryGroup {
+                            name: "lab".into(),
+                            description: None,
+                            hosts: vec!["after".into()],
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+        });
+        let result = execute_loaded_plan_with_events(
+            &plan,
+            &Default::default(),
+            &defaults(),
+            RecordLevel::KeyEventsOnly,
+            Some(hook),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            db::inventory_store::get_group("lab")
+                .await
+                .unwrap()
+                .unwrap()
+                .hosts,
+            ["after"]
+        );
+        let jobs = &result.stages[0].jobs;
+        assert_eq!(
+            jobs[0].results[0].connection_name.as_deref(),
+            Some("before")
+        );
+        assert!(jobs[0].results[0].compensation.as_ref().unwrap().success);
+        assert_eq!(jobs[1].targets_failed, 1);
+        assert_eq!(jobs[1].targets_skipped, 1);
+        assert_eq!(command_attempts(&original.handle, "show clock"), 1);
+        assert_eq!(command_attempts(&original.handle, "show version"), 1);
+        assert_eq!(command_attempts(&replacement.handle, "show clock"), 0);
+        assert_eq!(command_attempts(&replacement.handle, "show version"), 0);
+    });
+}
+
+#[test]
 fn http_orchestration_dry_run_rejects_empty_target_resolution() {
     run_route_test(|context| async move {
         let response = context
@@ -2826,7 +3537,10 @@ async fn submit_workflow(
     blocks: Vec<Value>,
 ) -> (Value, Value) {
     let workflow = json!({"name":"test", "fail_fast":true, "blocks":blocks});
-    db::content_store::create_tx_workflow_template("test", &workflow.to_string()).unwrap();
+    db::content_store::Content::TxWorkflow
+        .create("test", &workflow.to_string())
+        .await
+        .unwrap();
     let publication = serde_json::from_value(json!({
         "description":"Test", "risk":"read_only", "allow_submit":true,"parameters":{}
     }))
@@ -3191,6 +3905,93 @@ fn http_workflow_resolves_saved_block_templates_and_previews_without_execution()
         assert_eq!(body["result_summary"]["outcome"], json!("dry_run"));
         assert!(body["tx_workflow_result"].is_null());
         assert!(device.handle.received_commands().is_empty());
+    });
+}
+
+#[test]
+fn template_aliases_are_masked_without_loading_shadowed_connections() {
+    run_route_test(|context| async move {
+        sqlx::query("INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms) VALUES ('peer',?,1,1),('device',NULL,1,1)")
+            .bind(&context.credential_id).execute(db::pool()).await.unwrap();
+        let vars = json!({"alias":"peer.password", "copy":"alias", "devices":[{"name":"edge"}]});
+        let content =
+            "{% for device in vars.devices %}{{ device.name }}{% endfor %} {{ vars.copy }}";
+        for route in ["/api/render", "/api/template/execute"] {
+            let response = context
+                .post_json(
+                    route,
+                    json!({"template_content": content, "vars": vars, "dry_run":true}),
+                )
+                .await;
+            let body = response.assert_ok();
+            assert!(!body.to_string().contains(DEFAULT_PASSWORD));
+            assert_eq!(body["rendered_commands"], "edge ******");
+        }
+        let response = context.post_json("/api/tx/workflow", json!({
+            "dry_run":true, "workflow_vars":vars,
+            "workflow":{"name":"alias", "fail_fast":true,"blocks":[{"name":"demo", "fail_fast":true,"rollback_policy":"none",
+                "steps":[{"run":{"kind":"command","mode":"User","command":"show {{ vars.alias }}"}}]}]}
+        })).await;
+        let body = response.assert_ok();
+        assert!(!body.to_string().contains(DEFAULT_PASSWORD));
+        assert_eq!(
+            body["workflow"]["blocks"][0]["steps"][0]["run"]["command"],
+            "show ******"
+        );
+    });
+}
+
+#[test]
+fn orchestration_masks_plan_and_block_aliases_in_results_and_saved_recordings() {
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_cisco("alias-target", FaultInjection::new())
+            .await;
+        let peer = create_credential(&DeviceCredentialInput {
+            name: "peer-login".into(),
+            username: "admin".into(),
+            password: Some("clock".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let other = create_credential(&DeviceCredentialInput {
+            name: "other-login".into(),
+            username: "admin".into(),
+            password: Some("inventory".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        sqlx::query("INSERT INTO connections(name,credential_id,created_at_ms,updated_at_ms) VALUES ('peer',?,1,1),('other',?,1,1)")
+            .bind(peer.id).bind(other.id).execute(db::pool()).await.unwrap();
+        let block = json!({"name":"nested", "fail_fast":true, "rollback_policy":"none", "steps":[{
+            "run":{"kind":"command", "mode":"Enable", "command":"show {{ vars.local }}"}
+        }]});
+        let response = context.post_json("/api/orchestrate", json!({
+            "record_level":"full", "plan_vars":{"alias":"peer.password"},
+            "plan":{"name":"plan", "stages":[{"name":"stage", "strategy":"parallel", "jobs":[{
+                "strategy":"parallel", "targets":[device.connection_name],
+                "action":{"kind":"tx_workflow", "workflow":{"name":"workflow", "fail_fast":true, "blocks":[
+                    {"name":"inline", "fail_fast":true, "rollback_policy":"none", "steps":[{
+                        "run":{"kind":"command", "mode":"Enable", "command":"show {{ vars.alias }}"}
+                    }]},
+                    {"tx_block_template_content":block.to_string(), "tx_block_template_vars":{"local":"other.password"}}
+                ]}}
+            }]}]}
+        })).await;
+        let body = response.assert_ok();
+        assert_eq!(body["orchestration_result"]["success"], true);
+        assert_next_commands(&device.handle, &mut 0, &["show clock", "show inventory"]);
+        let history = context.get_json("/api/session-history?limit=10").await;
+        let id = history.assert_ok()[0]["id"].as_str().unwrap();
+        let detail = context
+            .get_json(&format!("/api/session-history/{id}"))
+            .await;
+        for value in [body, detail.assert_ok()] {
+            let text = value.to_string();
+            assert!(!text.contains("show clock"));
+            assert!(!text.contains("show inventory"));
+            assert!(text.contains("show ******"));
+        }
     });
 }
 

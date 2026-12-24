@@ -322,7 +322,7 @@ pub fn prepare(cli: &Cli) -> Result<Option<PreparedExecution>> {
     }))
 }
 
-pub fn present(reply: ExecutionReply, options: &Presentation) -> Result<()> {
+pub async fn present(reply: ExecutionReply, options: &Presentation) -> Result<()> {
     let output = match reply {
         ExecutionReply::Collected(queued) => {
             println!("{}", serde_json::to_string_pretty(&queued)?);
@@ -468,7 +468,8 @@ pub fn present(reply: ExecutionReply, options: &Presentation) -> Result<()> {
                         crate::orchestrator::render_plan(
                             &serde_json::from_value(r.plan.clone())?,
                             None
-                        )?
+                        )
+                        .await?
                     );
                 }
             } else if let Some(result) = &r.orchestration_result {

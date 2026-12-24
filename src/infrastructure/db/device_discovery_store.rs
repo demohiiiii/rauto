@@ -120,6 +120,18 @@ pub async fn replace_latest_run(run: &DiscoveryRunRecord) -> Result<bool> {
     .bind(now_ms() as i64)
     .execute(&mut *transaction)
     .await?;
+    if run.status == "queued" {
+        anyhow::ensure!(
+            super::task_store::insert_accepted(
+                &mut transaction,
+                &run.id,
+                crate::domain::task::TaskOperation::DeviceDiscovery,
+                "agent_async",
+            )
+            .await?,
+            "task ID already in use"
+        );
+    }
     transaction.commit().await?;
     Ok(true)
 }
@@ -253,7 +265,8 @@ pub async fn list_results(run_id: &str) -> Result<Vec<DiscoveryResultRecord>> {
     Ok(rows.into_iter().map(row_to_result).collect())
 }
 
-pub async fn get_result(
+pub(crate) async fn import_result(
+    write: &mut db::connection_store::ConnectionWrite,
     run_id: &str,
     host: &str,
     port: u16,
@@ -264,9 +277,29 @@ pub async fn get_result(
     .bind(run_id)
     .bind(host)
     .bind(i64::from(port))
-    .fetch_optional(db::pool())
+    .fetch_optional(&mut *write.transaction)
     .await?;
     Ok(row.map(row_to_result))
+}
+
+pub(crate) async fn mark_imported(
+    write: &mut db::connection_store::ConnectionWrite,
+    result: &DiscoveryResultRecord,
+    name: &str,
+) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE device_discovery_results SET imported_connection_name = ?, updated_at_ms = ?
+         WHERE run_id = ? AND host = ? AND port = ? AND status = 'identified'",
+    )
+    .bind(name)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .bind(&result.run_id)
+    .bind(&result.host)
+    .bind(i64::from(result.port))
+    .execute(&mut *write.transaction)
+    .await?;
+    anyhow::ensure!(updated.rows_affected() == 1, "discovery result changed");
+    Ok(())
 }
 
 fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<DiscoveryRunRecord> {
@@ -410,14 +443,18 @@ mod tests {
         })
         .await
         .expect("save first result");
+        let mut write = db::connection_store::ConnectionWrite::begin("edge")
+            .await
+            .unwrap();
         assert_eq!(
-            get_result(&first.id, "192.0.2.1", 22)
+            import_result(&mut write, &first.id, "192.0.2.1", 22)
                 .await
                 .expect("load first result")
                 .expect("first result exists")
                 .linux_shell_flavor,
             Some(LinuxShellFlavor::Fish)
         );
+        drop(write);
         assert_eq!(
             list_results(&first.id)
                 .await
@@ -460,11 +497,27 @@ mod tests {
             0
         );
 
-        let active = run("run-3", "running", 4);
+        sqlx::query("CREATE TRIGGER reject_task BEFORE INSERT ON task_runs BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+            .execute(db::pool()).await.unwrap();
+        let active = run("run-3", "queued", 4);
+        assert!(replace_latest_run(&active).await.is_err());
+        assert!(get_run("run-2").await.unwrap().is_some());
+        assert!(get_run("run-3").await.unwrap().is_none());
+        sqlx::query("DROP TRIGGER reject_task")
+            .execute(db::pool())
+            .await
+            .unwrap();
         assert!(
             replace_latest_run(&active)
                 .await
                 .expect("create active run")
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM task_runs WHERE task_id = 'run-3'")
+                .fetch_one(db::pool())
+                .await
+                .unwrap(),
+            "queued"
         );
         assert!(
             !replace_latest_run(&run("run-4", "completed", 5))

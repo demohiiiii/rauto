@@ -1,13 +1,12 @@
 use crate::config::connection_store::{self, SavedConnection};
+use crate::config::device_credential_store::CredentialError;
 use anyhow::{Result, anyhow};
-use rneter::session::SshAuthMethod;
 use std::ops::Deref;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedConnection {
     pub saved: SavedConnection,
     pub username: Option<String>,
-    pub auth: Option<SshAuthMethod>,
     pub password: Option<String>,
     pub enable_password: Option<String>,
 }
@@ -20,21 +19,47 @@ impl Deref for ResolvedConnection {
     }
 }
 
-pub fn resolve_saved_connection(name: &str) -> Result<ResolvedConnection> {
-    resolve_connection(connection_store::load_connection_raw(name)?)
+pub(crate) async fn named_connection(name: &str) -> Result<Option<ResolvedConnection>> {
+    if connection_store::safe_connection_name(name).is_err() {
+        return Ok(None);
+    }
+    let Some(saved) = connection_store::find_connection_raw(name)
+        .await
+        .map_err(|_| anyhow!("Unable to load saved connection"))?
+    else {
+        return Ok(None);
+    };
+    resolve_connection(saved).await.map(Some)
 }
 
-pub fn resolve_connection(saved: SavedConnection) -> Result<ResolvedConnection> {
-    let credential_id = saved
-        .credential_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("connection requires a device credential"))?;
-    let credential = crate::config::device_credential_store::resolve_credential(credential_id)?;
+pub(crate) async fn resolve_authentication(
+    id: Option<&str>,
+    selector: Option<&str>,
+    saved: Option<&SavedConnection>,
+) -> Result<crate::config::device_credential_store::ResolvedDeviceCredential> {
+    use crate::config::device_credential_store::{resolve_credential, select_id};
+    if let Some(id) = id {
+        return resolve_credential(id).await;
+    }
+    if let Some(selector) = selector {
+        return resolve_credential(&select_id(selector).await?).await;
+    }
+    let id = saved
+        .and_then(|connection| connection.credential_id.as_deref())
+        .ok_or_else(|| CredentialError::Invalid("device credential is required".into()))?;
+    resolve_credential(id).await
+}
+
+async fn resolve_connection(saved: SavedConnection) -> Result<ResolvedConnection> {
+    let credential_id = saved.credential_id.as_deref().ok_or_else(|| {
+        CredentialError::Invalid("connection requires a device credential".into())
+    })?;
+    let credential =
+        crate::config::device_credential_store::resolve_credential(credential_id).await?;
     let enable_password = credential.runtime_enable_password();
     Ok(ResolvedConnection {
         saved,
         username: Some(credential.username),
-        auth: Some(credential.auth),
         password: Some(credential.password),
         enable_password,
     })
@@ -48,8 +73,8 @@ mod tests {
     use crate::db;
     use anyhow::Result;
 
-    #[test]
-    fn resolves_saved_connection_authentication_from_credential_reference() -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolves_saved_connection_authentication_from_credential_reference() -> Result<()> {
         let _guard = db::isolated_test_db();
         db::init_sync()?;
         let credential = create_credential(&DeviceCredentialInput {
@@ -77,7 +102,7 @@ mod tests {
             groups: vec![],
         };
 
-        let resolved = resolve_connection(saved)?;
+        let resolved = resolve_connection(saved).await?;
 
         assert_eq!(resolved.username.as_deref(), Some("operator"));
         assert_eq!(resolved.password.as_deref(), Some("login-secret"));
@@ -86,8 +111,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rejects_runtime_resolution_without_a_credential() {
+    #[tokio::test]
+    async fn rejects_runtime_resolution_without_a_credential() {
         let saved = SavedConnection {
             host: Some("192.0.2.11".to_string()),
             credential_id: None,
@@ -105,7 +130,9 @@ mod tests {
             groups: vec![],
         };
 
-        let error = resolve_connection(saved).expect_err("credential is required");
+        let error = resolve_connection(saved)
+            .await
+            .expect_err("credential is required");
         assert!(error.to_string().contains("credential"));
     }
 }

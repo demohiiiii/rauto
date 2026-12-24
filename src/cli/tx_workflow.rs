@@ -1,5 +1,5 @@
 use crate::cli::JsonTemplateCommands;
-use crate::config::content_store;
+use crate::config::content_store::Content;
 use crate::domain::template::workflow_publication::Publication;
 use crate::tx_operation::command_timeout_secs;
 use anyhow::Result;
@@ -40,11 +40,12 @@ pub(crate) async fn set_publication(name: &str, file: Option<PathBuf>) -> Result
     Ok(())
 }
 
-pub(crate) fn run_tx_workflow_template_command(cmd: JsonTemplateCommands) -> Result<()> {
+pub(crate) async fn run_tx_workflow_template_command(cmd: JsonTemplateCommands) -> Result<()> {
     run_json_template_command(
         crate::cli::json_templates::JsonTemplateKind::TxWorkflow,
         cmd,
     )
+    .await
 }
 
 #[cfg(test)]
@@ -62,24 +63,26 @@ fn workflow_publication_stops_at_the_first_excess_byte() -> Result<()> {
     Ok(())
 }
 
-fn run_json_template_command(
+async fn run_json_template_command(
     kind: crate::cli::json_templates::JsonTemplateKind,
     cmd: JsonTemplateCommands,
 ) -> Result<()> {
     match cmd {
         JsonTemplateCommands::List => {
-            let items = content_store::list_tx_workflow_templates()?;
+            let items = Content::TxWorkflow.names().await?;
             if items.is_empty() {
                 println!("-");
             } else {
                 for item in items {
-                    println!("- {}", item.name);
+                    println!("- {}", item);
                 }
             }
         }
         JsonTemplateCommands::Show { name } => {
             let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
-            let stored = content_store::load_tx_workflow_template(&safe_name)?
+            let stored = Content::TxWorkflow
+                .load(&safe_name)
+                .await?
                 .ok_or_else(|| anyhow::anyhow!("tx workflow template '{}' not found", safe_name))?;
             println!("{}", stored.content);
         }
@@ -90,7 +93,7 @@ fn run_json_template_command(
         } => {
             let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
             let body = crate::cli::json_templates::read_json_template_body(kind, file, content)?;
-            let created = content_store::create_tx_workflow_template(&safe_name, &body)?;
+            let created = Content::TxWorkflow.create(&safe_name, &body).await?;
             if !created {
                 return Err(anyhow::anyhow!(
                     "tx workflow template '{}' already exists",
@@ -106,7 +109,7 @@ fn run_json_template_command(
         } => {
             let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
             let body = crate::cli::json_templates::read_json_template_body(kind, file, content)?;
-            let updated = content_store::update_tx_workflow_template(&safe_name, &body)?;
+            let updated = Content::TxWorkflow.update(&safe_name, &body).await?;
             if !updated {
                 return Err(anyhow::anyhow!(
                     "tx workflow template '{}' not found",
@@ -117,7 +120,7 @@ fn run_json_template_command(
         }
         JsonTemplateCommands::Delete { name } => {
             let safe_name = crate::cli::json_templates::safe_json_template_name(&name)?;
-            let deleted = content_store::delete_tx_workflow_template(&safe_name)?;
+            let deleted = Content::TxWorkflow.delete(&safe_name).await?;
             if !deleted {
                 return Err(anyhow::anyhow!(
                     "tx workflow template '{}' not found",

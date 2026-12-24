@@ -8,13 +8,12 @@ use cli::{
     BackupCommands, Cli, Commands, ExecSubcommand, InteractiveSubcommand, OrchestrateSubcommand,
     ShowSubcommand, TxWorkflowSubcommand,
 };
-use config::backup;
 use config::paths::ensure_default_layout;
 use std::process;
 use tracing::error;
 use tracing_subscriber::{EnvFilter, fmt, fmt::format::Writer, fmt::time::FormatTime};
 
-use infrastructure::db;
+use infrastructure::{backup, db};
 
 /// Run the process CLI with its own runtime and tracing subscriber.
 /// From an existing Tokio runtime use [`run_cli_from`] instead.
@@ -103,7 +102,7 @@ async fn launch(cli: Cli) -> Result<()> {
         match discover(&home).await? {
             ExecutionBackend::Service(client) => {
                 let reply = client.execute(&prepared.request).await?;
-                return cli::execution::present(reply, &prepared.presentation);
+                return cli::execution::present(reply, &prepared.presentation).await;
             }
             ExecutionBackend::Local(_lock) => {
                 ensure_default_layout()?;
@@ -117,7 +116,7 @@ async fn launch(cli: Cli) -> Result<()> {
                     state.bind_netfact(Some(sink))?;
                 }
                 let reply = application::dispatch::execute(state, prepared.request).await;
-                return cli::execution::present(reply, &prepared.presentation);
+                return cli::execution::present(reply, &prepared.presentation).await;
             }
         }
     }
@@ -182,7 +181,7 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
         Commands::Completion(_) => unreachable!("completion is handled before initialization"),
         Commands::Exec(cmd) => match cmd.command {
             Some(ExecSubcommand::Template { command }) => {
-                cli::exec::run_template_command(command)?;
+                cli::exec::run_template_command(command).await?;
             }
             None => {
                 unreachable!("exec uses the shared execution service");
@@ -198,7 +197,7 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
         },
         Commands::Interactive(cmd) => match cmd.command {
             Some(InteractiveSubcommand::Template { command }) => {
-                cli::interactive::run_interactive_template_command(command)?;
+                cli::interactive::run_interactive_template_command(command).await?;
             }
             None => {
                 unreachable!("interactive uses the shared execution service");
@@ -216,7 +215,7 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
                 cli::tx_workflow::set_publication(&name, None).await?;
             }
             Some(TxWorkflowSubcommand::Template { command }) => {
-                cli::tx_workflow::run_tx_workflow_template_command(command)?;
+                cli::tx_workflow::run_tx_workflow_template_command(command).await?;
             }
             None => {
                 unreachable!("workflows use the shared execution service");
@@ -224,7 +223,7 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
         },
         Commands::Orchestrate(cmd) => match cmd.command {
             Some(OrchestrateSubcommand::Template { command }) => {
-                cli::json_templates::run_orchestration_template_command(command)?;
+                cli::json_templates::run_orchestration_template_command(command).await?;
             }
             None => {
                 unreachable!("orchestration uses the shared execution service");
@@ -238,7 +237,7 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
         }
         Commands::Backup(cmd) => match cmd {
             BackupCommands::Create { output } => {
-                let path = backup::create_backup(output.as_deref())?;
+                let path = backup::create_backup(output).await?;
                 println!("Backup created: {}", path.to_string_lossy());
             }
             BackupCommands::Restore { archive, replace } => {
@@ -319,22 +318,22 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
             }
         },
         Commands::Credential(cmd) => {
-            cli::ops::run_credential_command(cmd)?;
+            cli::ops::run_credential_command(cmd).await?;
         }
         Commands::Profile(cmd) => {
             cli::ops::run_profile_command(cmd, &cli.global_opts).await?;
         }
         Commands::Inventory(cmd) => {
-            cli::ops::run_inventory_command(cmd)?;
+            cli::ops::run_inventory_command(cmd).await?;
         }
         Commands::Netfact(cmd) => {
             cli::netfact::run(cmd).await?;
         }
         Commands::Session(args) => {
-            cli::session::run_session_command(args, &cli.global_opts)?;
+            cli::session::run_session_command(args, &cli.global_opts).await?;
         }
         Commands::Blacklist(cmd) => {
-            cli::ops::run_blacklist_command(cmd)?;
+            cli::ops::run_blacklist_command(cmd).await?;
         }
         Commands::Textfsm(cmd) => {
             cli::exec::run_textfsm_command(cmd)?;

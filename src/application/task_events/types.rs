@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "agent")]
+use crate::agent::registration::TaskReporter;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaskReportContext {
@@ -6,6 +8,8 @@ pub(crate) struct TaskReportContext {
     pub(crate) operation: TaskOperation,
     pub(crate) started_at: chrono::DateTime<Utc>,
     pub(crate) started_instant: Instant,
+    #[cfg(feature = "agent")]
+    pub(crate) reporter: Option<TaskReporter>,
 }
 
 impl TaskReportContext {
@@ -27,7 +31,16 @@ impl TaskReportContext {
             operation,
             started_at: Utc::now(),
             started_instant: Instant::now(),
+            #[cfg(feature = "agent")]
+            reporter: None,
         })
+    }
+
+    #[cfg(feature = "agent")]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.reporter
+            .as_ref()
+            .is_some_and(TaskReporter::is_finished)
     }
 }
 

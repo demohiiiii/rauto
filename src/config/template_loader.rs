@@ -44,7 +44,7 @@ pub fn load_device_profile_form(name: &str) -> Result<DeviceProfile> {
         ));
     }
 
-    if let Some(stored) = content_store::load_custom_profile(name)? {
+    if let Some(stored) = content_store::Content::Profile.load_sync(name)? {
         let profile: DeviceProfile = toml::from_str(&stored.content)
             .with_context(|| format!("Failed to parse device profile from {}", stored.locator))?;
         return Ok(profile);
@@ -101,21 +101,25 @@ pub fn resolve_profile_mode(name: &str, requested_mode: Option<&str>) -> Result<
     Ok(load_device_profile_form(name)?.resolve_mode(name, requested_mode)?)
 }
 
-pub fn list_available_profiles() -> Result<Vec<String>> {
+pub async fn list_available_profiles() -> Result<Vec<String>> {
+    Ok(available_profiles(
+        content_store::Content::Profile.names().await?,
+    ))
+}
+
+pub(crate) fn available_profiles(custom: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut profiles = BTreeSet::new();
     profiles.insert(AUTODETECT_DEVICE_PROFILE.to_string());
     for builtin in templates::available_templates() {
         profiles.insert((*builtin).to_string());
     }
-    for custom in content_store::list_custom_profile_names()? {
-        profiles.insert(custom);
-    }
-    Ok(profiles.into_iter().collect())
+    profiles.extend(custom);
+    profiles.into_iter().collect()
 }
 
-pub fn custom_detect_template_definitions() -> Result<Vec<DetectTemplateDefinition>> {
+async fn custom_detect_template_definitions() -> Result<Vec<DetectTemplateDefinition>> {
     let mut templates = Vec::new();
-    for stored in content_store::list_custom_profiles()? {
+    for stored in content_store::list_custom_profiles().await? {
         let profile: DeviceProfile = toml::from_str(&stored.content)
             .with_context(|| format!("Failed to parse device profile from {}", stored.locator))?;
         let Some(detect_profile) = profile.detect_profile.clone() else {
@@ -132,9 +136,9 @@ pub fn custom_detect_template_definitions() -> Result<Vec<DetectTemplateDefiniti
 
 /// Build autodetect definitions with the additional Linux shell probe needed
 /// to distinguish fish from POSIX shells when `$SHELL` is not authoritative.
-pub fn autodetect_template_definitions() -> Result<Vec<DetectTemplateDefinition>> {
+pub async fn autodetect_template_definitions() -> Result<Vec<DetectTemplateDefinition>> {
     let mut definitions =
-        templates::merge_with_builtin_detect_templates(custom_detect_template_definitions()?);
+        templates::merge_with_builtin_detect_templates(custom_detect_template_definitions().await?);
     for definition in &mut definitions {
         if definition.template_name.eq_ignore_ascii_case("linux")
             && !definition

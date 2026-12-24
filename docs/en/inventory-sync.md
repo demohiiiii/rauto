@@ -58,6 +58,14 @@ Match devices by `connection_id` and check bindings, usernames and credential re
 
 This service does not advertise `credentials.secrets.read`. Use metadata sync and bind a local SSH Agent or local credential in Netterm. `POST /api/integrations/v1/credentials/export` returns `401 unauthorized` without a valid Web session and `403 forbidden` even for the Web administrator. The service does not read the requested credentials. Do not retry export or clear local bindings.
 
+## Credential center: metadata for all accounts
+
+Web administrators can use `GET /api/credentials` to list all accounts, including unbound accounts with `connection_count` zero. The management response remains an array. Match its `id` to the integration listing's `credential_id` and use `auth_type` to preselect the authentication method. `private_key_path` refers to a server path, not necessarily an existing client file. `has_password`, `has_passphrase` and `has_enable_password` describe server storage, not local credential availability.
+
+For edits, retain the `ETag` from `GET /api/credentials/{id}` and send it unchanged as `If-Match` on `PUT` or `DELETE` for the same ID. Supply one quoted revision. A stale revision returns `412 credential_changed`; reload and review before retrying. Omitting the header preserves legacy write behavior. This is not the catalog revision.
+
+The `X-Rauto-Instance-Id`, `X-Rauto-Catalog-Epoch` and `X-Rauto-Credential-Catalog-Revision` response headers come from the same read snapshot as the array. A standalone refresh needs no revision. When joining to device bindings, optionally send their decimal credential catalog revision in `X-Rauto-Expected-Credential-Catalog-Revision`. Duplicate or malformed values return `400`; a mismatch returns `409` with `error.code` set to `snapshot_changed`. Also check the instance and epoch. Do not automatically merge if headers are missing or identities differ. This does not expand the paginated integration listing or grant new Agent or gRPC permissions.
+
 ## Errors and maintenance
 
 Errors include `code`, `message` and a per-request `trace_id`.

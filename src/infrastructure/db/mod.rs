@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 pub mod autodetect_cache;
+pub(crate) mod backup;
 pub mod command_blacklist;
 pub mod config_command_store;
 pub mod connection_store;
@@ -101,7 +102,7 @@ impl Drop for TestDbPathGuard {
 }
 
 #[cfg(not(test))]
-static DB_POOL: OnceLock<SqlitePool> = OnceLock::new();
+static DB_POOL: OnceLock<DatabasePools> = OnceLock::new();
 #[cfg(not(test))]
 static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -115,7 +116,8 @@ const V0_5_3_SCHEMA: i64 = 202609231900;
 #[cfg(not(test))]
 static DB_MIGRATED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
-static TEST_DB_POOLS: OnceLock<StdMutex<HashMap<PathBuf, &'static SqlitePool>>> = OnceLock::new();
+static TEST_DB_POOLS: OnceLock<StdMutex<HashMap<PathBuf, &'static DatabasePools>>> =
+    OnceLock::new();
 #[cfg(test)]
 static TEST_DB_MIGRATED: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
 static DB_MIGRATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -132,30 +134,6 @@ pub fn pool_initialized() -> bool {
     })
 }
 
-pub fn checkpoint_before_restore(path: &std::path::Path) -> Result<()> {
-    use sqlx::Connection;
-    if !path.is_file() {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        !path.is_symlink(),
-        "backup restore target contains a symbolic link"
-    );
-    run_sync(async {
-        let options = SqliteConnectOptions::new().filename(path);
-        let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
-        let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
-            .fetch_one(&mut connection)
-            .await?;
-        anyhow::ensure!(
-            busy == 0,
-            "database is busy, stop other rauto processes before restoring"
-        );
-        connection.close().await?;
-        Ok(())
-    })
-}
-
 fn connect_options(path: &PathBuf) -> SqliteConnectOptions {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -169,14 +147,36 @@ fn connect_options(path: &PathBuf) -> SqliteConnectOptions {
         .synchronous(SqliteSynchronous::Full)
 }
 
-#[cfg(not(test))]
+struct DatabasePools {
+    shared: SqlitePool,
+    catalog_writer: SqlitePool,
+}
+
+impl DatabasePools {
+    fn new(path: &PathBuf) -> Self {
+        let options = connect_options(path);
+        Self {
+            shared: SqlitePoolOptions::new()
+                .max_connections(5)
+                .connect_lazy_with(options.clone()),
+            catalog_writer: SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(options),
+        }
+    }
+}
+
 pub fn pool() -> &'static SqlitePool {
-    DB_POOL.get_or_init(|| {
-        let path = db_path();
-        SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_lazy_with(connect_options(&path))
-    })
+    &pools().shared
+}
+
+async fn begin_catalog_write() -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    Ok(pools().catalog_writer.begin_with("BEGIN IMMEDIATE").await?)
+}
+
+#[cfg(not(test))]
+fn pools() -> &'static DatabasePools {
+    DB_POOL.get_or_init(|| DatabasePools::new(&db_path()))
 }
 
 #[cfg(test)]
@@ -188,8 +188,9 @@ pub async fn close_test_db(path: &std::path::Path) {
             .expect("test db pool lock poisoned")
             .remove(path)
     });
-    if let Some(pool) = pool {
-        pool.close().await;
+    if let Some(pools) = pool {
+        pools.catalog_writer.close().await;
+        pools.shared.close().await;
     }
     if let Some(migrated) = TEST_DB_MIGRATED.get() {
         migrated
@@ -200,18 +201,14 @@ pub async fn close_test_db(path: &std::path::Path) {
 }
 
 #[cfg(test)]
-pub fn pool() -> &'static SqlitePool {
+fn pools() -> &'static DatabasePools {
     let path = db_path();
     let pools = TEST_DB_POOLS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = pools.lock().expect("test db pool lock poisoned");
     if let Some(pool) = guard.get(&path) {
         return pool;
     }
-    let pool = Box::leak(Box::new(
-        SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_lazy_with(connect_options(&path)),
-    ));
+    let pool = Box::leak(Box::new(DatabasePools::new(&path)));
     guard.insert(path, pool);
     pool
 }
@@ -287,6 +284,10 @@ pub async fn init() -> Result<()> {
 
 pub fn run_sync<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        anyhow::ensure!(
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread,
+            "synchronous SQLite access requires a multi-thread Tokio runtime"
+        );
         tokio::task::block_in_place(|| handle.block_on(future))
     } else {
         tokio::runtime::Builder::new_current_thread()
@@ -298,17 +299,18 @@ pub fn run_sync<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 fn default_db_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("RAUTO_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(path).join("rauto.db");
-    }
-    dirs::home_dir()
-        .map(|path| path.join(".rauto").join("rauto.db"))
-        .unwrap_or_else(|| PathBuf::from(".rauto/rauto.db"))
+    crate::config::paths::rauto_home_dir().join("rauto.db")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sync_access_rejects_a_current_thread_runtime_without_panicking() {
+        let error = run_sync(async { Ok(()) }).unwrap_err();
+        assert!(error.to_string().contains("multi-thread Tokio runtime"));
+    }
 
     #[tokio::test]
     async fn reopening_database_preserves_blocked_reports() -> Result<()> {

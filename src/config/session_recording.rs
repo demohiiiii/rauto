@@ -1,4 +1,5 @@
-use anyhow::Result;
+use crate::domain::template::redaction::Redactor;
+use anyhow::{Context, Result};
 use rneter::session::{
     AuthenticationRedactor, SessionEvent, SessionRecordLevel, SessionRecorder, SshAuthMethod,
 };
@@ -9,6 +10,50 @@ pub fn redacting_recorder(
     enable_password: Option<&str>,
 ) -> SessionRecorder {
     SessionRecorder::for_authentication(level, auth, enable_password)
+}
+
+fn redact_event(event: &mut serde_json::Value, redactor: &Redactor) {
+    if let Some(fields) = event.as_object_mut() {
+        for (name, value) in fields {
+            if name != "kind" {
+                redactor.redact_data(value);
+            }
+        }
+    }
+}
+
+pub(crate) fn with_template_redaction(
+    recorder: SessionRecorder,
+    redactor: &Redactor,
+) -> SessionRecorder {
+    if redactor.is_empty() {
+        return recorder;
+    }
+    let redactor = redactor.clone();
+    recorder.with_redactor(move |event| {
+        let masked = serde_json::to_value(event).and_then(|mut value| {
+            redact_event(&mut value, &redactor);
+            serde_json::from_value(value)
+        });
+        masked.unwrap_or_else(|_| SessionEvent::RawChunk {
+            data: "******".into(),
+        })
+    })
+}
+
+pub(crate) fn redact_recording(jsonl: String, redactor: &Redactor) -> Result<String> {
+    if redactor.is_empty() {
+        return Ok(jsonl);
+    }
+    let mut masked = String::new();
+    for line in jsonl.lines().filter(|line| !line.trim().is_empty()) {
+        let mut value: serde_json::Value = serde_json::from_str(line)?;
+        let event = value.get_mut("event").context("missing recording event")?;
+        redact_event(event, redactor);
+        masked.push_str(&serde_json::to_string(&value)?);
+        masked.push('\n');
+    }
+    Ok(masked)
 }
 
 pub(crate) fn redact_authentication_json(
@@ -33,6 +78,56 @@ pub fn command_output_only_jsonl(jsonl: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_redaction_preserves_recording_tags_and_escaped_values() -> Result<()> {
+        let mut redactor = Redactor::default();
+        redactor.include(&serde_json::json!({"password":["command_output", "a\"b\nc"]}));
+        for live in [true, false] {
+            let recorder = redacting_recorder(
+                SessionRecordLevel::Full,
+                &SshAuthMethod::password("login-secret"),
+                None,
+            );
+            let recorder = if live {
+                with_template_redaction(recorder, &redactor)
+            } else {
+                recorder
+            };
+            recorder.record_event(SessionEvent::CommandOutput {
+                command: "show command_output".into(),
+                mode: "User".into(),
+                prompt_before: None,
+                prompt_after: None,
+                fsm_prompt_before: None,
+                fsm_prompt_after: None,
+                success: true,
+                exit_code: None,
+                content: "a\"b\nc".into(),
+                all: "login-secret".into(),
+            })?;
+            let jsonl = recorder.to_jsonl()?;
+            let jsonl = if live {
+                jsonl
+            } else {
+                redact_recording(jsonl, &redactor)?
+            };
+            let entries = SessionRecorder::from_jsonl(&jsonl)?.entries()?;
+            let SessionEvent::CommandOutput {
+                command,
+                content,
+                all,
+                ..
+            } = &entries[0].event
+            else {
+                panic!("unexpected recording event")
+            };
+            assert_eq!(command, "show ******");
+            assert_eq!(content, "******");
+            assert_eq!(all, "***");
+        }
+        Ok(())
+    }
 
     #[test]
     fn redacting_recorder_scrubs_authentication_material_before_storage() {

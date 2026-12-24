@@ -1,5 +1,5 @@
 use crate::infrastructure::db::{
-    self,
+    self, device_credential_store,
     inventory_catalog::{self, Catalog},
 };
 use crate::interfaces::api::models::integrations::{
@@ -22,6 +22,33 @@ pub async fn preview_credentials(
     visit: impl FnMut(crate::domain::credential::CredentialInventoryItem) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     inventory_catalog::visit_ssh_credentials(visit).await
+}
+
+pub(crate) struct CredentialCatalog {
+    pub instance_id: String,
+    pub catalog_epoch: String,
+    pub revision: i64,
+    pub items: Vec<crate::domain::credential::DeviceCredentialMeta>,
+}
+
+pub(crate) async fn credential_catalog(
+    expected_revision: Option<u64>,
+) -> Result<CredentialCatalog, SyncError> {
+    let mut transaction = db::pool().begin().await.map_err(anyhow::Error::from)?;
+    let catalog = inventory_catalog::read(&mut transaction).await?;
+    if expected_revision.is_some_and(|expected| {
+        i64::try_from(expected).ok() != Some(catalog.credential_catalog_revision)
+    }) {
+        return Err(SyncError::SnapshotChanged);
+    }
+    let items = device_credential_store::list_credentials_on(&mut transaction).await?;
+    transaction.commit().await.map_err(anyhow::Error::from)?;
+    Ok(CredentialCatalog {
+        instance_id: catalog.instance_id,
+        catalog_epoch: catalog.catalog_epoch,
+        revision: catalog.credential_catalog_revision,
+        items,
+    })
 }
 
 pub(super) const SCOPE: &str = "web_inventory_v1";

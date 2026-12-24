@@ -60,6 +60,7 @@ import type {
 } from "$domains/connections/model/types.js";
 import type {
   CredentialApiRow,
+  CredentialDetail,
   CredentialImportApiReport,
   CredentialDeleteResponse,
   CredentialSavePayload,
@@ -373,8 +374,27 @@ async function apiRequest<TResponse>(
   path: string,
   body?: JsonBody,
   signal?: AbortSignal,
+  ifMatch?: string,
 ): Promise<TResponse> {
+  const result = await apiRequestWithHeaders<TResponse>(
+    method,
+    path,
+    body,
+    signal,
+    ifMatch,
+  );
+  return result.payload;
+}
+
+async function apiRequestWithHeaders<TResponse>(
+  method: string,
+  path: string,
+  body?: JsonBody,
+  signal?: AbortSignal,
+  ifMatch?: string,
+): Promise<{ payload: TResponse; headers: Headers }> {
   const headers = authHeaders(body);
+  if (ifMatch !== undefined) headers["If-Match"] = ifMatch;
   const response = await fetch(path, {
     signal,
     method,
@@ -389,7 +409,7 @@ async function apiRequest<TResponse>(
       payload,
     });
   }
-  return payload as TResponse;
+  return { payload: payload as TResponse, headers: response.headers };
 }
 
 export function unwrapExecutionResponse<TData extends object = JsonRecord>(
@@ -658,8 +678,12 @@ export function listCredentials(): Promise<CredentialApiRow[]> {
   return apiRequest("GET", "/api/credentials");
 }
 
-export function getCredential(id: string): Promise<CredentialApiRow> {
-  return apiRequest("GET", `/api/credentials/${encodeURIComponent(id)}`);
+export async function getCredential(id: string): Promise<CredentialDetail> {
+  const { payload, headers } = await apiRequestWithHeaders<CredentialApiRow>(
+    "GET",
+    `/api/credentials/${encodeURIComponent(id)}`,
+  );
+  return { ...payload, etag: headers.get("etag") ?? undefined };
 }
 
 export function createCredential(
@@ -671,18 +695,28 @@ export function createCredential(
 export function updateCredential(
   id: string,
   credential: CredentialSavePayload,
+  etag?: string,
 ): Promise<CredentialApiRow> {
   return apiRequest(
     "PUT",
     `/api/credentials/${encodeURIComponent(id)}`,
     credential,
+    undefined,
+    etag,
   );
 }
 
 export function deleteCredential(
   id: string,
+  etag?: string,
 ): Promise<CredentialDeleteResponse> {
-  return apiRequest("DELETE", `/api/credentials/${encodeURIComponent(id)}`);
+  return apiRequest(
+    "DELETE",
+    `/api/credentials/${encodeURIComponent(id)}`,
+    undefined,
+    undefined,
+    etag,
+  );
 }
 
 export function importCredentials(

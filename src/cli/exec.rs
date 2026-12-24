@@ -150,10 +150,10 @@ fn print_show_objects(device_profile: Option<&str>, platform: Option<&str>) -> R
     Ok(())
 }
 
-pub(crate) fn run_template_command(cmd: TemplateCommands) -> Result<()> {
+pub(crate) async fn run_template_command(cmd: TemplateCommands) -> Result<()> {
     match cmd {
         TemplateCommands::List => {
-            let names = content_store::list_command_template_names()?;
+            let names = content_store::Content::Command.names().await?;
             if names.is_empty() {
                 println!("-");
                 return Ok(());
@@ -164,7 +164,9 @@ pub(crate) fn run_template_command(cmd: TemplateCommands) -> Result<()> {
         }
         TemplateCommands::Show { name } => {
             let safe_name = safe_template_name(&name)?;
-            let template = content_store::load_command_template(&safe_name)?
+            let template = content_store::Content::Command
+                .load(&safe_name)
+                .await?
                 .ok_or_else(|| anyhow::anyhow!("template '{}' not found", safe_name))?;
             println!("{}", template.content);
         }
@@ -175,7 +177,9 @@ pub(crate) fn run_template_command(cmd: TemplateCommands) -> Result<()> {
         } => {
             let safe_name = safe_template_name(&name)?;
             let body = read_template_body(file, content)?;
-            let created = content_store::create_command_template(&safe_name, &body)?;
+            let created = content_store::Content::Command
+                .create(&safe_name, &body)
+                .await?;
             if !created {
                 return Err(anyhow::anyhow!("template '{}' already exists", safe_name));
             }
@@ -188,7 +192,9 @@ pub(crate) fn run_template_command(cmd: TemplateCommands) -> Result<()> {
         } => {
             let safe_name = safe_template_name(&name)?;
             let body = read_template_body(file, content)?;
-            let updated = content_store::update_command_template(&safe_name, &body)?;
+            let updated = content_store::Content::Command
+                .update(&safe_name, &body)
+                .await?;
             if !updated {
                 return Err(anyhow::anyhow!("template '{}' not found", safe_name));
             }
@@ -196,7 +202,7 @@ pub(crate) fn run_template_command(cmd: TemplateCommands) -> Result<()> {
         }
         TemplateCommands::Delete { name } => {
             let safe_name = safe_template_name(&name)?;
-            let deleted = content_store::delete_command_template(&safe_name)?;
+            let deleted = content_store::Content::Command.delete(&safe_name).await?;
             if !deleted {
                 return Err(anyhow::anyhow!("template '{}' not found", safe_name));
             }

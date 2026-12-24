@@ -1,163 +1,205 @@
-use super::{
-    AgentRegistrar, AsyncErrorReportInput, GrpcReportDevicesRequest, GrpcReportedDeviceStatus,
-    GrpcReportedInventoryDevice, GrpcUpdateDeviceStatusRequest, Ordering, Result,
-    collect_reported_device_statuses, collect_reported_inventory_devices,
-    device_inventory_signature, info, json, warn,
+use super::{AgentRegistrar, AsyncErrorReportInput};
+use crate::config::template_loader::DEFAULT_DEVICE_PROFILE;
+use crate::infrastructure::db::inventory_catalog::{self, AgentDevice, InventoryReadIssue};
+use anyhow::{Result, ensure};
+use futures_util::future::{Fuse, FusedFuture};
+use futures_util::{FutureExt, StreamExt, stream};
+use netfact_protocol::agent::v1::{
+    ReportDevicesRequest, ReportedDeviceStatus, ReportedInventoryDevice, UpdateDeviceStatusRequest,
 };
+use serde_json::json;
+use std::sync::Arc;
+use tokio::time::{Duration, MissedTickBehavior, interval, timeout};
+use tracing::{info, warn};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_CONCURRENCY: usize = 64;
+
+#[cfg(test)]
+mod tests;
 
 impl AgentRegistrar {
-    pub async fn sync_device_inventory(&self) -> Result<u32> {
-        let signature = device_inventory_signature()?;
-        self.sync_device_inventory_with_signature(signature).await
+    pub(crate) fn inventory_changed(&self) {
+        self.inventory_updates.send_modify(|_| {});
     }
 
-    pub async fn update_device_statuses(&self, timeout_secs: u64) -> Result<u32> {
-        let devices = collect_reported_device_statuses(timeout_secs).await?;
-        let device_count = u32::try_from(devices.len())?;
-        let target_url =
-            self.reporting_target("/netfact.agent.v1.AgentReportingService/UpdateDeviceStatus");
-        let payload = GrpcUpdateDeviceStatusRequest {
-            name: self.config.agent.name.clone(),
-            devices: devices
-                .into_iter()
-                .map(|device| GrpcReportedDeviceStatus {
-                    name: device.name,
-                    host: device.host,
-                    reachable: device.reachable,
-                })
-                .collect(),
-        };
+    pub(super) async fn start_device_sync_loop(self: Arc<Self>) {
+        let mut updates = self.inventory_updates.subscribe();
+        updates.mark_changed();
+        let period = self.config.agent.probe_report_interval;
+        let mut ticker = interval(Duration::from_secs(period.max(1)));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await;
+        let mut confirmed: Option<Arc<[AgentDevice]>> = None;
+        let mut registration = 0;
+        let mut retry_status = false;
+        let probes = Fuse::terminated();
+        tokio::pin!(probes);
 
-        let updated = match self.grpc.update_device_status(payload).await {
-            Ok(response) => response.updated.max(device_count),
-            Err(err) => {
-                self.report_async_error_best_effort(
-                    AsyncErrorReportInput::new("device_status_update_failed", err.to_string())
-                        .with_category("sync")
-                        .with_operation(Some("agent_device_status_update".to_string()))
-                        .with_target_url(Some(target_url))
-                        .with_http_method(Some(self.reporting_http_method().to_string()))
-                        .with_details(Some(json!({
-                            "devices_count": device_count,
-                            "probe_timeout_secs": timeout_secs
-                        }))),
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        info!(
-            "updated {} device statuses for agent '{}'",
-            updated, self.config.agent.name
-        );
-        Ok(updated)
-    }
-
-    pub async fn update_device_statuses_if_idle(&self, timeout_secs: u64) -> Result<bool> {
-        if !self.begin_status_update() {
-            return Ok(false);
-        }
-
-        let result = self.update_device_statuses(timeout_secs).await;
-        self.finish_status_update();
-        result.map(|_| true)
-    }
-
-    pub async fn trigger_device_inventory_sync_if_changed(
-        &self,
-        timeout_secs: u64,
-    ) -> Result<bool> {
-        let signature = device_inventory_signature()?;
-        let should_report = {
-            let runtime = self.runtime.lock().await;
-            runtime.last_inventory_signature.as_deref() != Some(signature.as_str())
-        };
-        if !should_report {
-            return Ok(false);
-        }
-        if !self.begin_inventory_sync() {
-            return Ok(false);
-        }
-
-        let registrar = self.clone();
-        tokio::spawn(async move {
-            let result = registrar
-                .sync_device_inventory_with_signature(signature)
-                .await;
-            registrar.finish_inventory_sync();
-            match result {
-                Ok(_) => {
-                    if let Err(err) = registrar.update_device_statuses_if_idle(timeout_secs).await {
-                        warn!("device status update after inventory sync failed: {}", err);
+        loop {
+            let periodic = tokio::select! {
+                biased;
+                changed = updates.changed() => {
+                    if changed.is_err() {
+                        return;
                     }
+                    false
                 }
-                Err(err) => warn!("device inventory sync failed: {}", err),
+                statuses = &mut probes, if !probes.is_terminated() => {
+                    retry_status = self.report_statuses(statuses).await.is_err();
+                    continue;
+                }
+                _ = ticker.tick(), if period > 0 => true,
+            };
+            let current = *updates.borrow_and_update();
+            if registration != current {
+                confirmed = None;
+                registration = current;
+                probes.set(Fuse::terminated());
             }
-        });
-        Ok(true)
+            let devices = match inventory_catalog::agent_devices(DEFAULT_DEVICE_PROFILE).await {
+                Ok(devices) => devices,
+                Err(error) => {
+                    probes.set(Fuse::terminated());
+                    retry_status = true;
+                    warn!(category = %InventoryReadIssue::classify(&error), "Agent inventory read failed");
+                    continue;
+                }
+            };
+            if let Some(snapshot) = &confirmed
+                && snapshot.as_ref() == devices
+            {
+                if (periodic || retry_status) && probes.is_terminated() {
+                    probes.set(probe_devices(Arc::clone(snapshot)).fuse());
+                }
+                continue;
+            }
+
+            probes.set(Fuse::terminated());
+            confirmed = None;
+            if self.report_inventory(&devices).await.is_err() {
+                continue;
+            }
+            let devices = Arc::from(devices);
+            confirmed = Some(Arc::clone(&devices));
+            probes.set(probe_devices(devices).fuse());
+        }
     }
 
-    async fn sync_device_inventory_with_signature(&self, signature: String) -> Result<u32> {
-        let devices = collect_reported_inventory_devices()?;
-        let device_count = u32::try_from(devices.len())?;
-        let target_url =
-            self.reporting_target("/netfact.agent.v1.AgentReportingService/ReportDevices");
-        let payload = GrpcReportDevicesRequest {
+    async fn report_inventory(&self, devices: &[AgentDevice]) -> Result<()> {
+        let count = u32::try_from(devices.len())?;
+        let payload = ReportDevicesRequest {
             name: self.config.agent.name.clone(),
             devices: devices
-                .into_iter()
-                .map(|device| GrpcReportedInventoryDevice {
-                    name: device.name,
-                    host: device.host,
-                    port: u32::from(device.port),
-                    device_profile: device.device_profile,
+                .iter()
+                .map(|device| ReportedInventoryDevice {
+                    name: device.name.clone(),
+                    host: device.host.clone(),
+                    port: device.port.into(),
+                    device_profile: device.device_profile.clone(),
                 })
                 .collect(),
         };
-
-        let synced = match self.grpc.report_devices(payload).await {
-            Ok(response) => response.synced.max(device_count),
-            Err(err) => {
-                self.report_async_error_best_effort(
-                    AsyncErrorReportInput::new("device_inventory_sync_failed", err.to_string())
-                        .with_category("sync")
-                        .with_operation(Some("agent_device_inventory_sync".to_string()))
-                        .with_target_url(Some(target_url))
-                        .with_http_method(Some(self.reporting_http_method().to_string()))
-                        .with_details(Some(json!({
-                            "devices_count": device_count
-                        }))),
+        let result = self.grpc.report_devices(payload).await.and_then(|ack| {
+            ensure!(
+                ack.success && ack.synced == count,
+                "incomplete inventory acknowledgment"
+            );
+            Ok(())
+        });
+        if let Err(error) = &result {
+            warn!(devices_count = count, "Agent inventory sync failed");
+            self.report_async_error_best_effort(
+                AsyncErrorReportInput::new(
+                    "device_inventory_sync_failed",
+                    "Agent inventory sync failed",
                 )
-                .await;
-                return Err(err);
-            }
+                .with_category("sync")
+                .with_operation(Some("agent_device_inventory_sync".into()))
+                .with_target_url(Some(self.reporting_target(
+                    "/netfact.agent.v1.AgentReportingService/ReportDevices",
+                )))
+                .with_http_method(Some(self.reporting_http_method().into()))
+                .with_details(Some(
+                    json!({"devices_count": count, "grpc_code": grpc_code(error)}),
+                )),
+            )
+            .await;
+        } else {
+            info!(devices_count = count, "Agent inventory synced");
+        }
+        result
+    }
+
+    async fn report_statuses(&self, devices: Vec<ReportedDeviceStatus>) -> Result<()> {
+        let count = u32::try_from(devices.len())?;
+        let payload = UpdateDeviceStatusRequest {
+            name: self.config.agent.name.clone(),
+            devices,
         };
-        info!(
-            "synced {} devices for agent '{}'",
-            synced, self.config.agent.name
-        );
-        let mut runtime = self.runtime.lock().await;
-        runtime.last_inventory_signature = Some(signature);
-        Ok(synced)
+        let result = self
+            .grpc
+            .update_device_status(payload)
+            .await
+            .and_then(|ack| {
+                ensure!(
+                    ack.success && ack.updated == count,
+                    "incomplete status acknowledgment"
+                );
+                Ok(())
+            });
+        if let Err(error) = &result {
+            warn!(devices_count = count, "Agent status update failed");
+            self.report_async_error_best_effort(
+                AsyncErrorReportInput::new(
+                    "device_status_update_failed",
+                    "Agent status update failed",
+                )
+                .with_category("sync")
+                .with_operation(Some("agent_device_status_update".into()))
+                .with_target_url(Some(self.reporting_target(
+                    "/netfact.agent.v1.AgentReportingService/UpdateDeviceStatus",
+                )))
+                .with_http_method(Some(self.reporting_http_method().into()))
+                .with_details(Some(json!({
+                    "devices_count": count,
+                    "probe_timeout_secs": PROBE_TIMEOUT.as_secs(),
+                    "grpc_code": grpc_code(error)
+                }))),
+            )
+            .await;
+        }
+        result
     }
+}
 
-    fn begin_inventory_sync(&self) -> bool {
-        self.syncing_inventory
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    }
+fn grpc_code(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<tonic::Status>()
+        .map(|status| format!("{:?}", status.code()))
+}
 
-    fn finish_inventory_sync(&self) {
-        self.syncing_inventory.store(false, Ordering::Release);
-    }
-
-    fn begin_status_update(&self) -> bool {
-        self.updating_status
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    fn finish_status_update(&self) {
-        self.updating_status.store(false, Ordering::Release);
-    }
+async fn probe_devices(devices: Arc<[AgentDevice]>) -> Vec<ReportedDeviceStatus> {
+    let mut statuses: Vec<_> = stream::iter(0..devices.len())
+        .map(move |index| {
+            let snapshot = Arc::clone(&devices);
+            async move {
+                let device = &snapshot[index];
+                let target = format!("{}:{}", device.host, device.port);
+                let reachable = matches!(
+                    timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(target)).await,
+                    Ok(Ok(_))
+                );
+                ReportedDeviceStatus {
+                    name: device.name.clone(),
+                    host: device.host.clone(),
+                    reachable,
+                }
+            }
+        })
+        .buffer_unordered(PROBE_CONCURRENCY)
+        .collect()
+        .await;
+    statuses.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    statuses
 }

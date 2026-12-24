@@ -5,8 +5,6 @@ use crate::domain::device::DeviceEncoding;
 use anyhow::{Context, Result, anyhow};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "cli")]
-use std::fs;
 use std::io::Cursor;
 #[cfg(feature = "cli")]
 use std::path::Path;
@@ -20,6 +18,7 @@ pub use crate::domain::connection::{ConnectionImportFailure, ConnectionImportRep
 struct ImportedConnectionRow {
     row: usize,
     name: String,
+    credential_name: Option<String>,
     connection: SavedConnection,
     output_encoding: Option<DeviceEncoding>,
 }
@@ -46,17 +45,18 @@ enum ColumnKey {
 }
 
 #[cfg(feature = "cli")]
-pub fn import_connections_from_path(path: &Path) -> Result<ConnectionImportReport> {
-    let bytes = fs::read(path)
+pub async fn import_connections_from_path(path: &Path) -> Result<ConnectionImportReport> {
+    let bytes = tokio::fs::read(path)
+        .await
         .with_context(|| format!("failed to read import file '{}'", path.display()))?;
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| anyhow!("import file name is invalid"))?;
-    import_connections_from_bytes(file_name, &bytes)
+    import_connections_from_bytes(file_name, &bytes).await
 }
 
-pub fn import_connections_from_bytes(
+pub async fn import_connections_from_bytes(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<ConnectionImportReport> {
@@ -64,68 +64,77 @@ pub fn import_connections_from_bytes(
         ImportFormat::Csv => parse_csv(file_name, bytes)?,
         ImportFormat::Excel => parse_excel(file_name, bytes)?,
     };
-    apply_import_rows(file_name, parsed)
+    Ok(apply_import_rows(file_name, parsed).await)
 }
 
-fn apply_import_rows(file_name: &str, parsed: ParsedRows) -> Result<ConnectionImportReport> {
+async fn apply_import_rows(file_name: &str, parsed: ParsedRows) -> ConnectionImportReport {
     let total_rows = parsed.rows.len() + parsed.failures.len();
     let mut created = 0usize;
     let mut updated = 0usize;
-    let mut imported = 0usize;
     let mut failures = parsed.failures;
+    let mut seen_names = HashSet::new();
 
-    for row in parsed.rows {
-        let existing = connection_store::load_connection_raw(&row.name).ok();
-        let merged = merge_with_existing(existing.as_ref(), row.connection, row.output_encoding);
-        if merged
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_none()
-        {
-            failures.push(ConnectionImportFailure {
-                row: row.row,
-                name: Some(row.name),
-                message: "host is required for new connections or must already exist".to_string(),
-            });
-            continue;
-        }
-        if merged.credential_id.is_none() {
-            failures.push(ConnectionImportFailure {
-                row: row.row,
-                name: Some(row.name),
-                message: "credential is required for imported connections".to_string(),
-            });
-            continue;
-        }
-
-        match connection_store::save_connection(&row.name, &merged) {
-            Ok(_) => {
-                imported += 1;
-                if existing.is_some() {
-                    updated += 1;
-                } else {
-                    created += 1;
-                }
+    for mut row in parsed.rows {
+        let result = async {
+            let mut write = connection_store::ConnectionWrite::begin(&row.name)
+                .await
+                .map_err(|_| "Unable to read saved connection".to_string())?;
+            if let Some(name) = &row.credential_name {
+                row.connection.credential_id =
+                    Some(write.credential_id(name).await.map_err(|error| {
+                        if error.is::<crate::config::device_credential_store::UnknownCredential>() {
+                            format!("row {} references an unknown credential", row.row)
+                        } else {
+                            "Unable to read device credential".to_string()
+                        }
+                    })?);
             }
-            Err(err) => failures.push(ConnectionImportFailure {
+            if !seen_names.insert(row.name.clone()) {
+                return Err(format!(
+                    "row {} resolves to duplicated connection name '{}'",
+                    row.row, row.name
+                ));
+            }
+            let existing = write.previous();
+            let was_present = existing.is_some();
+            let merged = merge_with_existing(existing, row.connection, row.output_encoding);
+            if merged
+                .host
+                .as_deref()
+                .is_none_or(|host| host.trim().is_empty())
+            {
+                return Err("host is required for new connections or must already exist".into());
+            }
+            if merged.credential_id.is_none() {
+                return Err("credential is required for imported connections".into());
+            }
+            write
+                .save(&row.name, merged)
+                .await
+                .map_err(|_| "Unable to persist saved connection".to_string())?;
+            Ok(was_present)
+        }
+        .await;
+        match result {
+            Ok(true) => updated += 1,
+            Ok(false) => created += 1,
+            Err(message) => failures.push(ConnectionImportFailure {
                 row: row.row,
                 name: Some(row.name),
-                message: err.to_string(),
+                message,
             }),
         }
     }
 
-    Ok(ConnectionImportReport {
+    ConnectionImportReport {
         file_name: file_name.to_string(),
         total_rows,
-        imported,
+        imported: created + updated,
         created,
         updated,
         failed: failures.len(),
         failures,
-    })
+    }
 }
 
 fn merge_with_existing(
@@ -189,14 +198,12 @@ fn merge_with_existing(
 
 #[cfg(test)]
 mod tests {
-    use super::parsing::{
-        build_header_mapping, derive_connection_name, parse_row, resolve_credential_id,
-    };
+    use super::parsing::{build_header_mapping, derive_connection_name, parse_row};
     use super::{ColumnKey, merge_with_existing};
     use crate::config::connection_store::SavedConnection;
     use crate::config::ssh_security::SshSecurityProfile;
     use crate::domain::device::DeviceEncoding;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     #[test]
     fn header_aliases_are_recognized() {
@@ -211,26 +218,60 @@ mod tests {
         assert_eq!(mapping.get(&2), Some(&ColumnKey::Credential));
     }
 
-    #[test]
-    fn credential_name_resolves_to_existing_credential_id() {
-        let id = resolve_credential_id(" network-admin ", 2, |name| {
-            assert_eq!(name, "network-admin");
-            Ok("credential-1".to_string())
-        })
-        .expect("known credential should resolve");
-
-        assert_eq!(id.as_deref(), Some("credential-1"));
-    }
-
-    #[test]
-    fn unknown_credential_name_is_rejected_with_row_context() {
-        let error = resolve_credential_id("missing", 7, |_| {
-            Err(anyhow::anyhow!("credential not found"))
-        })
-        .expect_err("unknown credentials must fail import parsing");
-
-        assert!(error.to_string().contains("row 7"));
-        assert!(error.to_string().contains("unknown credential"));
+    #[tokio::test]
+    async fn import_resolves_credentials_and_keeps_failures_local_to_each_row() -> anyhow::Result<()>
+    {
+        use crate::infrastructure::db;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rauto.db");
+        let _guard = db::override_test_db_path(path.clone());
+        db::init().await?;
+        sqlx::raw_sql("INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms)
+            VALUES ('credential-1','network-admin','user','fixture',1,1);
+            INSERT INTO connections(name,host,credential_id,labels_json,created_at_ms,updated_at_ms)
+            VALUES ('old','192.0.2.1','credential-1','[\"lab\"]',1,1),('broken','192.0.2.2',NULL,'invalid',1,1);
+            CREATE TRIGGER fail_row BEFORE INSERT ON connections WHEN NEW.name='fail'
+            BEGIN SELECT RAISE(ABORT,'private-detail'); END;")
+            .execute(db::pool()).await?;
+        let report = super::import_connections_from_bytes("devices.csv",
+            b"name,host,credential\nedge,192.0.2.3,missing\nedge,192.0.2.4, network-admin \nedge.toml,192.0.2.5,network-admin\nfail,192.0.2.6,network-admin\nbroken,192.0.2.7,network-admin\nold,192.0.2.8,\n").await?;
+        assert_eq!(
+            (
+                report.total_rows,
+                report.imported,
+                report.created,
+                report.updated,
+                report.failed
+            ),
+            (6, 2, 1, 1, 4)
+        );
+        assert!(
+            report.failures[0]
+                .message
+                .contains("row 2 references an unknown credential")
+        );
+        assert!(
+            report.failures[1]
+                .message
+                .contains("duplicated connection name")
+        );
+        assert!(!serde_json::to_string(&report)?.contains("private-detail"));
+        let edge = db::connection_store::connection_record("edge")
+            .await?
+            .unwrap();
+        assert_eq!(edge.data.credential_id.as_deref(), Some("credential-1"));
+        assert_eq!(edge.data.host.as_deref(), Some("192.0.2.4"));
+        let old = db::connection_store::connection_record("old")
+            .await?
+            .unwrap();
+        assert_eq!(old.data.labels, ["lab"]);
+        assert_eq!(old.data.credential_id.as_deref(), Some("credential-1"));
+        let host: String = sqlx::query_scalar("SELECT host FROM connections WHERE name='broken'")
+            .fetch_one(db::pool())
+            .await?;
+        assert_eq!(host, "192.0.2.2");
+        db::close_test_db(&path).await;
+        Ok(())
     }
 
     #[test]
@@ -240,14 +281,9 @@ mod tests {
                 .expect("headers should be recognized");
         assert_eq!(mapping.get(&1), Some(&ColumnKey::ConnectTimeoutSecs));
 
-        let row = parse_row(
-            2,
-            &mapping,
-            &["10.0.0.2".to_string(), "45".to_string()],
-            &mut HashSet::new(),
-        )
-        .expect("row parses")
-        .expect("row exists");
+        let row = parse_row(2, &mapping, &["10.0.0.2".to_string(), "45".to_string()])
+            .expect("row parses")
+            .expect("row exists");
         assert_eq!(row.connection.connect_timeout_secs, Some(45));
     }
 
@@ -257,14 +293,9 @@ mod tests {
             .expect("headers should be recognized");
         assert_eq!(mapping.get(&1), Some(&ColumnKey::OutputEncoding));
 
-        let row = parse_row(
-            2,
-            &mapping,
-            &["10.0.0.2".to_string(), "gbk".to_string()],
-            &mut HashSet::new(),
-        )
-        .expect("row parses")
-        .expect("row exists");
+        let row = parse_row(2, &mapping, &["10.0.0.2".to_string(), "gbk".to_string()])
+            .expect("row parses")
+            .expect("row exists");
 
         assert_eq!(row.output_encoding, Some(DeviceEncoding::Gbk));
     }
@@ -288,7 +319,6 @@ mod tests {
                 "WS-C2960X-48FPS-L".to_string(),
                 "15.2(7)E10".to_string(),
             ],
-            &mut HashSet::new(),
         )
         .expect("row parses")
         .expect("row exists");
@@ -322,13 +352,8 @@ mod tests {
         let mapping =
             build_header_mapping(&["host".to_string(), "connect_timeout_secs".to_string()])
                 .expect("headers should be recognized");
-        let error = parse_row(
-            2,
-            &mapping,
-            &["10.0.0.3".to_string(), "0".to_string()],
-            &mut HashSet::new(),
-        )
-        .expect_err("zero timeout should be rejected");
+        let error = parse_row(2, &mapping, &["10.0.0.3".to_string(), "0".to_string()])
+            .expect_err("zero timeout should be rejected");
         assert!(error.to_string().contains("invalid connect_timeout_secs"));
     }
 
@@ -388,7 +413,7 @@ mod tests {
     fn parse_row_can_derive_name_from_host() {
         let mut mapping = HashMap::new();
         mapping.insert(0, ColumnKey::Host);
-        let row = parse_row(2, &mapping, &["10.0.0.1".to_string()], &mut HashSet::new())
+        let row = parse_row(2, &mapping, &["10.0.0.1".to_string()])
             .expect("row parses")
             .expect("row exists");
         assert_eq!(row.name, "10-0-0-1");

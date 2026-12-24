@@ -1,10 +1,8 @@
-use crate::config::device_credential_store::DeviceAuthType;
 use crate::config::device_credential_store::{self, DeviceCredentialInput, DeviceCredentialMeta};
+use crate::config::device_credential_store::{CredentialError, DeviceAuthType};
 use anyhow::{Context, Result, anyhow};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "cli")]
-use std::fs;
 use std::io::Cursor;
 #[cfg(feature = "cli")]
 use std::path::Path;
@@ -51,37 +49,31 @@ enum ImportFormat {
 }
 
 #[cfg(feature = "cli")]
-pub fn import_credentials_from_path(path: &Path) -> Result<DeviceCredentialImportReport> {
-    let bytes = fs::read(path)
+pub async fn import_credentials_from_path(path: &Path) -> Result<DeviceCredentialImportReport> {
+    let bytes = tokio::fs::read(path)
+        .await
         .with_context(|| format!("failed to read credential import file '{}'", path.display()))?;
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| anyhow!("credential import file name is invalid"))?;
-    import_credentials_from_bytes(file_name, &bytes)
+    let parsed = parse_file(file_name, &bytes)?;
+    Ok(apply_import_rows(file_name, parsed).await)
 }
 
-#[cfg(feature = "cli")]
-pub fn import_credentials_from_bytes(
-    file_name: &str,
-    bytes: &[u8],
-) -> Result<DeviceCredentialImportReport> {
-    let parsed = match detect_format(file_name)? {
-        ImportFormat::Csv => parse_csv(file_name, bytes)?,
-        ImportFormat::Excel => parse_excel(file_name, bytes)?,
-    };
-    apply_import_rows(file_name, parsed)
+fn parse_file(file_name: &str, bytes: &[u8]) -> Result<ParsedRows> {
+    match detect_format(file_name)? {
+        ImportFormat::Csv => parse_csv(file_name, bytes),
+        ImportFormat::Excel => parse_excel(file_name, bytes),
+    }
 }
 
 #[cfg(any(test, feature = "server"))]
-pub fn import_credentials_from_web_bytes(
+pub async fn import_credentials_from_web_bytes(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<DeviceCredentialImportReport> {
-    let mut parsed = match detect_format(file_name)? {
-        ImportFormat::Csv => parse_csv(file_name, bytes)?,
-        ImportFormat::Excel => parse_excel(file_name, bytes)?,
-    };
+    let mut parsed = parse_file(file_name, bytes)?;
     let mut accepted = Vec::with_capacity(parsed.rows.len());
     for row in parsed.rows {
         if row.private_key_path.is_some() {
@@ -97,43 +89,38 @@ pub fn import_credentials_from_web_bytes(
         }
     }
     parsed.rows = accepted;
-    apply_import_rows(file_name, parsed)
+    Ok(apply_import_rows(file_name, parsed).await)
 }
 
-fn apply_import_rows(file_name: &str, parsed: ParsedRows) -> Result<DeviceCredentialImportReport> {
+async fn apply_import_row(row: &ImportedCredentialRow) -> Result<bool, CredentialError> {
+    let existing = device_credential_store::credential_by_name(&row.name)
+        .await
+        .map_err(CredentialError::classify)?;
+    let input = build_input(existing.as_ref().map(|item| &item.meta), row)
+        .map_err(|error| CredentialError::Invalid(error.to_string()))?;
+    if let Some(existing) = existing {
+        device_credential_store::update(&existing.meta.id, Some(existing.revision), &input)
+            .await
+            .map_err(CredentialError::classify)?;
+        Ok(false)
+    } else {
+        device_credential_store::create(&input)
+            .await
+            .map_err(CredentialError::classify)?;
+        Ok(true)
+    }
+}
+
+async fn apply_import_rows(file_name: &str, parsed: ParsedRows) -> DeviceCredentialImportReport {
     let total_rows = parsed.rows.len() + parsed.failures.len();
-    let mut imported = 0usize;
     let mut created = 0usize;
     let mut updated = 0usize;
     let mut failures = parsed.failures;
 
     for row in parsed.rows {
-        let existing = device_credential_store::find_credential_by_name(&row.name).ok();
-        let input = match build_input(existing.as_ref(), &row) {
-            Ok(input) => input,
-            Err(error) => {
-                failures.push(DeviceCredentialImportFailure {
-                    row: row.row,
-                    name: Some(row.name),
-                    message: error.to_string(),
-                });
-                continue;
-            }
-        };
-        let result = if let Some(existing) = existing.as_ref() {
-            device_credential_store::update_credential(&existing.id, &input)
-        } else {
-            device_credential_store::create_credential(&input)
-        };
-        match result {
-            Ok(_) => {
-                imported += 1;
-                if existing.is_some() {
-                    updated += 1;
-                } else {
-                    created += 1;
-                }
-            }
+        match apply_import_row(&row).await {
+            Ok(true) => created += 1,
+            Ok(false) => updated += 1,
             Err(error) => failures.push(DeviceCredentialImportFailure {
                 row: row.row,
                 name: Some(row.name),
@@ -142,15 +129,15 @@ fn apply_import_rows(file_name: &str, parsed: ParsedRows) -> Result<DeviceCreden
         }
     }
 
-    Ok(DeviceCredentialImportReport {
+    DeviceCredentialImportReport {
         file_name: file_name.to_string(),
         total_rows,
-        imported,
+        imported: created + updated,
         created,
         updated,
         failed: failures.len(),
         failures,
-    })
+    }
 }
 
 fn build_input(
@@ -545,13 +532,43 @@ mod tests {
         assert_eq!(parsed.rows[0].passphrase.as_deref(), Some("key-pass"));
     }
 
-    #[test]
-    fn web_import_rejects_private_key_file_paths() {
+    #[tokio::test]
+    async fn import_does_not_replace_unreadable_credentials_or_disclose_storage_errors()
+    -> Result<()> {
+        use crate::infrastructure::db;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rauto.db");
+        let _guard = db::override_test_db_path(path.clone());
+        db::init().await?;
+        sqlx::raw_sql("INSERT INTO device_credentials(id,name,username,password_ref,auth_type,created_at_ms,updated_at_ms)
+            VALUES ('id1','broken','original','','private-detail',1,1);
+            CREATE TRIGGER reject_insert BEFORE INSERT ON device_credentials WHEN NEW.name='reject'
+            BEGIN SELECT RAISE(ABORT, 'private-detail'); END;").execute(db::pool()).await?;
+        let report = import_credentials_from_web_bytes("fixture.csv",b"name,login_username,auth_type,login_secret\nbroken,user,agent,\nreject,user,password,private-secret\ngood,user,agent,\n").await?;
+        assert_eq!((report.created, report.updated, report.failed), (1, 0, 2));
+        assert!(!serde_json::to_string(&report)?.contains("private-"));
+        assert!(
+            report
+                .failures
+                .iter()
+                .all(|failure| failure.message == CredentialError::Storage.to_string())
+        );
+        let original: (String, i64) =
+            sqlx::query_as("SELECT username,revision FROM device_credentials WHERE id='id1'")
+                .fetch_one(db::pool())
+                .await?;
+        assert_eq!(original, ("original".into(), 1));
+        db::close_test_db(&path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_import_rejects_private_key_file_paths() {
         let report = import_credentials_from_web_bytes(
             "credentials.csv",
             b"name,login_username,auth_type,private_key_path\nkey-file,root,private_key_file,/etc/passwd\n",
         )
-        .expect("Web import should return a row failure");
+        .await.expect("Web import should return a row failure");
 
         assert_eq!(report.imported, 0);
         assert_eq!(report.failed, 1);

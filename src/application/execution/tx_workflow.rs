@@ -46,9 +46,6 @@ async fn execute_tx_workflow_request(
     force_tracking: bool,
     input_mode: JsonInputMode,
 ) -> Result<ApiResponse<ExecuteTxWorkflowResponse>, ApiError> {
-    if req.preview_commands && !req.run.dry_run.unwrap_or(false) {
-        return Err(ApiError::bad_request("preview_commands requires dry_run"));
-    }
     let (task_ctx, task_guard) = begin_reported_task_with_tracking(
         &state,
         TaskOperation::TxWorkflow,
@@ -56,14 +53,20 @@ async fn execute_tx_workflow_request(
         TaskEventInput::new("started", "Starting tx workflow execution")
             .with_stage("workflow")
             .with_progress(Some(0)),
-        force_tracking || state.is_managed(),
-    );
+        force_tracking,
+    )
+    .await?;
     let result: Result<ExecuteTxWorkflowResponse, ApiError> = state
         .run_until_shutdown(async {
+            if req.preview_commands && !req.run.dry_run.unwrap_or(false) {
+                return Err(ApiError::bad_request("preview_commands requires dry_run"));
+            }
             let record_level = req.target.record_level;
             let dry_run = req.run.dry_run.unwrap_or(false);
             let connection_for_context = if dry_run {
-                let connection = state.resolve_connection(req.target.connection.clone());
+                let connection = state
+                    .resolve_connection(req.target.connection.clone())
+                    .await;
                 if req.preview_commands {
                     Some(connection?)
                 } else {
@@ -72,7 +75,9 @@ async fn execute_tx_workflow_request(
             } else {
                 Some(
                     resolve_autodetect_connection(
-                        state.resolve_connection(req.target.connection.clone())?,
+                        state
+                            .resolve_connection(req.target.connection.clone())
+                            .await?,
                     )
                     .await?,
                 )
@@ -81,32 +86,30 @@ async fn execute_tx_workflow_request(
                 req.workflow_template_name.as_deref(),
                 req.workflow_template_content.as_deref(),
                 &req.workflow,
-                |name| {
-                    let safe_name = storage::safe_json_template_name(name)?;
-                    let content = content_store::load_tx_workflow_template(&safe_name)
-                        .map_err(ApiError::from)?
-                        .map(|item| item.content);
-                    Ok(content)
-                },
+                content_store::Content::TxWorkflow,
                 "tx workflow template not found",
-            )?;
+            )
+            .await?;
             let renderer = Renderer::new();
-            let resolved_workflow_vars = resolve_runtime_vars_with_connection(
+            let ResolvedRuntimeVars {
+                values,
+                mut redactor,
+            } = resolve_runtime_vars_with_connection(
                 req.workflow_vars.clone(),
                 connection_for_context.as_ref(),
-            )?;
-            let mut workflow_context = build_json_template_context(
-                resolved_workflow_vars,
-                connection_for_context.as_ref(),
-            );
+            )
+            .await?;
+            let mut workflow_context =
+                build_json_template_context(values, connection_for_context.as_ref());
             let workflow_value = match input_mode {
                 JsonInputMode::Template => {
-                    enrich_context_with_connection_refs_from_value(
-                        &mut workflow_context,
+                    render_json_template_value(
                         &workflow_source,
+                        &mut workflow_context,
+                        &renderer,
+                        &mut redactor,
                     )
-                    .map_err(ApiError::from)?;
-                    render_json_template_value(&workflow_source, &mut workflow_context, &renderer)?
+                    .await?
                 }
                 JsonInputMode::Literal => workflow_source,
             };
@@ -115,10 +118,15 @@ async fn execute_tx_workflow_request(
                 workflow_value,
                 connection_for_context.as_ref(),
                 &mut preview_contexts,
-            )?;
+                &mut redactor,
+            )
+            .await?;
             let workflow = validated_workflow(workflow_value)?;
             let mut workflow_response_value =
                 serde_json::to_value(&workflow).map_err(ApiError::from)?;
+            redactor.redact_json(&mut workflow_response_value);
+            let mut workflow_name = workflow.name.clone();
+            redactor.redact(&mut workflow_name);
             emit_task_event(
                 &state,
                 &task_ctx,
@@ -126,10 +134,11 @@ async fn execute_tx_workflow_request(
                     .with_stage("workflow")
                     .with_progress(Some(15))
                     .with_details(Some(json!({
-                        "workflow_name": workflow.name,
+                        "workflow_name": workflow_name,
                         "blocks": workflow.blocks.len()
                     }))),
-            );
+            )
+            .await;
 
             if dry_run {
                 if let Some(contexts) = preview_contexts {
@@ -158,7 +167,7 @@ async fn execute_tx_workflow_request(
                             "Tx workflow built successfully (dry run)",
                         ),
                         json!({
-                            "workflow_name": workflow.name,
+                            "workflow_name": workflow_name,
                             "total_blocks": workflow.blocks.len()
                         }),
                     ),
@@ -167,14 +176,17 @@ async fn execute_tx_workflow_request(
 
             command_blacklist::ensure_tx_workflow_allowed(
                 &workflow,
-                &format!("tx workflow '{}'", workflow.name),
+                &format!("tx workflow '{workflow_name}'"),
             )
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            .await
+            .map_err(ApiError::command_policy)?;
 
             let conn = if let Some(conn) = connection_for_context {
                 conn
             } else {
-                state.resolve_connection(req.target.connection.clone())?
+                state
+                    .resolve_connection(req.target.connection.clone())
+                    .await?
             };
             emit_task_event(
                 &state,
@@ -183,11 +195,12 @@ async fn execute_tx_workflow_request(
                     .with_stage("workflow")
                     .with_progress(Some(60))
                     .with_details(Some(json!({
-                        "workflow_name": workflow.name,
+                        "workflow_name": workflow_name,
                         "host": conn.host,
                         "connection_name": conn.connection_name
                     }))),
-            );
+            )
+            .await;
             let (workflow_result, recording_jsonl) = run_recorded_manager_execution(
                 &state,
                 &task_ctx,
@@ -197,7 +210,8 @@ async fn execute_tx_workflow_request(
                 build_tx_workflow_recording_plan(&workflow),
                 RecordedHistory {
                     kind: "tx_workflow",
-                    name: &workflow.name,
+                    name: &workflow_name,
+                    redactor: &redactor,
                     mode: None,
                 },
                 async |request, context, recorder| {
@@ -224,7 +238,7 @@ async fn execute_tx_workflow_request(
                                 .await
                         }
                     }
-                    .map_err(ApiError::from)
+                    .map_err(|error| ApiError::internal(redactor.masked(error.to_string())))
                 },
             )
             .await?;
@@ -236,11 +250,13 @@ async fn execute_tx_workflow_request(
                 .count() as u64;
             let failed_blocks = workflow_result.block_results.len() as u64 - succeeded_blocks;
             let recording_available = recording_jsonl.is_some();
+            let mut result_value =
+                serde_json::to_value(&workflow_result).map_err(ApiError::from)?;
+            redactor.redact_result(&mut result_value);
+            let failed_block = result_value.get("failed_block").cloned();
             Ok(ExecuteTxWorkflowResponse {
                 workflow: workflow_response_value,
-                tx_workflow_result: Some(
-                    serde_json::to_value(&workflow_result).map_err(ApiError::from)?,
-                ),
+                tx_workflow_result: Some(result_value),
                 recording_jsonl,
                 result_summary: task_result_with_details(
                     {
@@ -272,11 +288,11 @@ async fn execute_tx_workflow_request(
                         summary
                     },
                     json!({
-                        "workflow_name": workflow_result.workflow_name,
+                        "workflow_name": workflow_name,
                         "committed": workflow_result.committed,
                         "rollback_attempted": workflow_result.rollback_attempted,
                         "rollback_succeeded": workflow_result.rollback_succeeded,
-                        "failed_block": workflow_result.failed_block
+                        "failed_block": failed_block
                     }),
                 ),
             })
@@ -291,10 +307,9 @@ async fn execute_tx_workflow_request(
             stage: "workflow",
             message_prefix: "Tx workflow failed",
         },
-        |state, task_ctx, response| {
-            if task_ctx.is_some()
-                && let Some(workflow_result) = &response.tx_workflow_result
-            {
+        |response| {
+            let mut events = Vec::new();
+            if let Some(workflow_result) = &response.tx_workflow_result {
                 if let Some(blocks) = workflow_result
                     .get("block_results")
                     .and_then(Value::as_array)
@@ -309,9 +324,7 @@ async fn execute_tx_workflow_request(
                             .get("committed")
                             .and_then(Value::as_bool)
                             .unwrap_or(true);
-                        emit_task_event(
-                            state,
-                            task_ctx,
+                        events.push(
                             TaskEventInput::new(
                                 "step_completed",
                                 format!("Workflow block {} completed", block_name),
@@ -327,9 +340,7 @@ async fn execute_tx_workflow_request(
                     .get("committed")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                emit_task_event(
-                    state,
-                    task_ctx,
+                events.push(
                     TaskEventInput::new(
                         if committed { "completed" } else { "failed" },
                         if committed {
@@ -344,6 +355,7 @@ async fn execute_tx_workflow_request(
                     .with_details(serde_json::to_value(response).ok()),
                 );
             }
+            events
         },
         |response| {
             let committed = response
@@ -355,4 +367,5 @@ async fn execute_tx_workflow_request(
             (!committed).then_some("Tx workflow finished with failure")
         },
     )
+    .await
 }

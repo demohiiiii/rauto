@@ -2241,6 +2241,7 @@ export const i18nZh = {
   credentialSaveAction: "保存凭证",
   credentialSavingAction: "保存中...",
   credentialSaved: "凭证已保存",
+  credentialChanged: "凭证已被修改或删除，请重新加载后再操作。",
   credentialDeleted: "凭证已删除",
   credentialImportAction: "导入凭证",
   credentialImportTitle: "导入设备凭证",

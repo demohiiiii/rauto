@@ -68,24 +68,14 @@ pub async fn render_template(
     state: Arc<AppState>,
     req: RenderRequest,
 ) -> Result<RenderResponse, ApiError> {
-    let incoming_connection = req.connection.clone();
-    let resolved_conn = match state.resolve_connection(incoming_connection.clone()) {
-        Ok(conn) => Some(conn),
-        Err(err) => {
-            let fallback =
-                resolve_render_connection_context_fallback(&state.defaults, incoming_connection);
-            if fallback.is_none() {
-                warn!("render template context fallback skipped: {:?}", err);
-            }
-            fallback
-        }
-    };
-    let (_, masked_rendered) = render_commands_with_runtime_context(
+    let resolved_conn = state.resolve_connection(req.connection).await.ok();
+    let (_, masked_rendered, _) = render_commands_with_runtime_context(
         req.template.as_deref(),
         req.template_content.as_deref(),
         req.vars,
         resolved_conn.as_ref(),
-    )?;
+    )
+    .await?;
 
     Ok(RenderResponse {
         rendered_commands: masked_rendered,
@@ -107,12 +97,13 @@ pub async fn exec_command(
                 "command": req.command,
                 "mode": req.mode
             }))),
-    );
+    )
+    .await?;
     let result: Result<ExecResponse, ApiError> = state
         .run_until_shutdown(async {
             let record_level = req.target.record_level;
             let conn = resolve_autodetect_connection(apply_session_retry_options(
-                state.resolve_connection(req.target.connection)?,
+                state.resolve_connection(req.target.connection).await?,
                 req.retry.as_ref(),
             )?)
             .await?;
@@ -126,7 +117,8 @@ pub async fn exec_command(
                         "host": conn.host,
                         "connection_name": conn.connection_name
                     }))),
-            );
+            )
+            .await;
             let handler = template_loader::load_device_profile_for_connection(
                 &conn.device_profile,
                 conn.linux_shell_flavor,
@@ -149,7 +141,8 @@ pub async fn exec_command(
                 concrete_flow.steps.iter().map(|step| step.command.as_str()),
                 "direct execution",
             )
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            .await
+            .map_err(ApiError::command_policy)?;
             let client = DeviceClient::connect(
                 &conn,
                 handler,
@@ -161,7 +154,7 @@ pub async fn exec_command(
             )
             .await?;
 
-            remember_connection(&state, &conn)?;
+            remember_connection(&state, &conn).await?;
             emit_task_event(
                 &state,
                 &task_ctx,
@@ -171,7 +164,8 @@ pub async fn exec_command(
                     .with_details(Some(json!({
                         "command": req.command
                     }))),
-            );
+            )
+            .await;
             let concrete_commands = concrete_flow.steps.clone();
             let interactive_output = client.execute_multiline_command_structured(command).await?;
             let mut outputs = Vec::with_capacity(interactive_output.outputs.len());
@@ -222,7 +216,8 @@ pub async fn exec_command(
                 &req.command,
                 Some(effective_mode.as_str()),
                 record_level,
-            );
+            )
+            .await;
             let recording_jsonl = client.recording_jsonl()?;
             Ok(ExecResponse {
                 output: aggregate.output,
@@ -278,10 +273,8 @@ pub async fn exec_command(
             stage: "command",
             message_prefix: "Direct command execution failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Direct command execution completed")
                     .with_stage("command")
                     .with_level("success")
@@ -289,10 +282,11 @@ pub async fn exec_command(
                     .with_details(Some(json!({
                         "exit_code": response.exit_code
                     }))),
-            )
+            ]
         },
         |_| None,
     )
+    .await
 }
 
 #[cfg(any(test, feature = "server"))]
@@ -380,13 +374,14 @@ pub(crate) async fn execute_show_with_plan(
                 "object": req.object,
                 "mode": req.mode
             }))),
-    );
+    )
+    .await?;
 
     let result: Result<ShowExecuteResponse, ApiError> = state
         .run_until_shutdown(async {
             let record_level = req.target.record_level;
             let conn = resolve_autodetect_connection(apply_session_retry_options(
-                state.resolve_connection(req.target.connection)?,
+                state.resolve_connection(req.target.connection).await?,
                 req.retry.as_ref(),
             )?)
             .await?;
@@ -397,8 +392,9 @@ pub(crate) async fn execute_show_with_plan(
                 &conn.device_profile,
             )
             .map_err(|err| ApiError::bad_request(err.to_string()))?;
-            command_blacklist::ensure_command_allowed(&show.command, "show execution")
-                .map_err(|err| ApiError::bad_request(err.to_string()))?;
+            command_blacklist::ensure_commands_allowed([show.command.as_str()], "show execution")
+                .await
+                .map_err(ApiError::command_policy)?;
 
             let lane = crate::application::netfact::collection_lane(
                 conn.connection_name.as_deref().unwrap_or(&conn.host),
@@ -431,7 +427,8 @@ pub(crate) async fn execute_show_with_plan(
                         "object": show.object,
                         "command": show.command
                     }))),
-            );
+            )
+            .await;
             let handler = template_loader::load_device_profile_for_connection(
                 &conn.device_profile,
                 conn.linux_shell_flavor,
@@ -450,7 +447,7 @@ pub(crate) async fn execute_show_with_plan(
             )
             .await?;
 
-            remember_connection(&state, &conn)?;
+            remember_connection(&state, &conn).await?;
             emit_task_event(
                 &state,
                 &task_ctx,
@@ -462,7 +459,8 @@ pub(crate) async fn execute_show_with_plan(
                         "command": show.command,
                         "mode": effective_mode.as_str()
                     }))),
-            );
+            )
+            .await;
             let output = client
                 .execute_output(&show.command, Some(effective_mode.as_str()))
                 .await?;
@@ -499,7 +497,8 @@ pub(crate) async fn execute_show_with_plan(
                 &show.command,
                 Some(effective_mode.as_str()),
                 record_level,
-            );
+            )
+            .await;
             let recording_jsonl = client.recording_jsonl()?;
             let object = show.object.clone();
             let command = show.command.clone();
@@ -580,10 +579,8 @@ pub(crate) async fn execute_show_with_plan(
             stage: "command",
             message_prefix: "Show object execution failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Show object execution completed")
                     .with_stage("command")
                     .with_level(if response.success { "success" } else { "error" })
@@ -593,10 +590,11 @@ pub(crate) async fn execute_show_with_plan(
                         "object": response.object,
                         "command": response.command
                     }))),
-            )
+            ]
         },
         |response| (!response.success).then_some("Show command finished with failure"),
     )
+    .await
 }
 
 struct ResolvedBatchShowTarget {
@@ -625,12 +623,14 @@ pub async fn execute_show_batch(
                 "groups": &req.groups,
                 "labels": &req.labels
             }))),
-    );
+    )
+    .await?;
 
     let result: Result<ShowBatchExecuteResponse, ApiError> = state
         .run_until_shutdown(async {
             let objects = resolve_batch_show_objects(&req)?;
-            let target_names = resolve_batch_show_target_names(&req)?;
+            let target_names =
+                resolve_batch_target_names(&req.targets, &req.groups, &req.labels).await?;
             if target_names.is_empty() {
                 return Err(ApiError::bad_request(
                     "batch show resolved no saved connections",
@@ -667,7 +667,8 @@ pub async fn execute_show_batch(
                         "objects": &objects,
                         "target_count": resolved_targets.len()
                     }))),
-            );
+            )
+            .await;
 
             let record_level = req.record_level;
             let no_parse = req.no_parse;
@@ -759,10 +760,8 @@ pub async fn execute_show_batch(
             stage: "precheck",
             message_prefix: "Batch show object execution failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Batch show object execution completed")
                     .with_stage("command")
                     .with_level(if response.result_summary.success {
@@ -776,17 +775,14 @@ pub async fn execute_show_batch(
                         "target_count": response.targets.len(),
                         "counts": response.result_summary.counts.as_ref()
                     }))),
-            )
+            ]
         },
         |_| None,
     )
+    .await
 }
 
-fn resolve_batch_show_target_names(req: &ShowBatchExecuteRequest) -> Result<Vec<String>, ApiError> {
-    resolve_batch_target_names(&req.targets, &req.groups, &req.labels)
-}
-
-pub(crate) fn resolve_batch_target_names(
+pub(crate) async fn resolve_batch_target_names(
     targets: &[String],
     groups: &[String],
     labels: &[String],
@@ -801,13 +797,15 @@ pub(crate) fn resolve_batch_target_names(
             );
         }
     }
-    for connection in
-        connection_store::list_connections_by_groups_any(groups).map_err(ApiError::from)?
+    for connection in connection_store::list_connections_by_groups_any(groups)
+        .await
+        .map_err(|_| ApiError::internal("Unable to resolve inventory groups"))?
     {
         names.insert(connection);
     }
-    for connection in
-        connection_store::list_connections_by_labels_any(labels).map_err(ApiError::from)?
+    for connection in connection_store::list_connections_by_labels_any(labels)
+        .await
+        .map_err(|_| ApiError::internal("Unable to resolve inventory labels"))?
     {
         names.insert(connection);
     }
@@ -843,7 +841,7 @@ async fn resolve_batch_show_target(
         ..Default::default()
     };
     let conn = resolve_autodetect_connection(apply_session_retry_options(
-        state.resolve_connection(Some(connection))?,
+        state.resolve_connection(Some(connection)).await?,
         req.retry.as_ref(),
     )?)
     .await?;
@@ -851,8 +849,9 @@ async fn resolve_batch_show_target(
     let show =
         show_catalog::resolve_show_command(object, platform.as_deref(), &conn.device_profile)
             .map_err(|err| ApiError::bad_request(err.to_string()))?;
-    command_blacklist::ensure_command_allowed(&show.command, "batch show execution")
-        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    command_blacklist::ensure_commands_allowed([show.command.as_str()], "batch show execution")
+        .await
+        .map_err(ApiError::command_policy)?;
     let requested_mode = req.mode.as_deref().or(show.mode.as_deref());
     let effective_mode =
         resolve_effective_mode(requested_mode, &conn.device_profile, &conn.username)?;
@@ -976,7 +975,8 @@ async fn execute_batch_show_target_inner(
         &target.show.command,
         Some(target.effective_mode.as_str()),
         record_level,
-    );
+    )
+    .await;
 
     let netfact_deliveries = if success {
         crate::application::netfact::collect::finish(
@@ -1023,6 +1023,7 @@ async fn execute_batch_show_target_inner(
 struct ResolvedBatchExecTarget {
     command: String,
     masked_command: String,
+    redactor: Redactor,
     name: String,
     conn: ResolvedConnection,
     effective_mode: String,
@@ -1057,7 +1058,8 @@ pub async fn execute_exec_batch(
                 "groups": &req.groups,
                 "labels": &req.labels
             }))),
-    );
+    )
+    .await?;
 
     let result: Result<ExecBatchExecuteResponse, ApiError> = state
         .run_until_shutdown(async {
@@ -1077,7 +1079,8 @@ pub async fn execute_exec_batch(
                     "command or template_content is required",
                 ));
             }
-            let target_names = resolve_batch_target_names(&req.targets, &req.groups, &req.labels)?;
+            let target_names =
+                resolve_batch_target_names(&req.targets, &req.groups, &req.labels).await?;
             if target_names.is_empty() {
                 return Err(ApiError::bad_request(
                     "batch exec resolved no saved connections",
@@ -1110,7 +1113,8 @@ pub async fn execute_exec_batch(
                         "command": &req.command,
                         "target_count": resolved_targets.len()
                     }))),
-            );
+            )
+            .await;
 
             let options = BatchExecOptions {
                 multiline_mode: req.multiline_mode,
@@ -1200,10 +1204,8 @@ pub async fn execute_exec_batch(
             stage: "precheck",
             message_prefix: "Batch command execution failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Batch command execution completed")
                     .with_stage("command")
                     .with_level(if response.result_summary.success {
@@ -1217,10 +1219,11 @@ pub async fn execute_exec_batch(
                         "target_count": response.targets.len(),
                         "counts": response.result_summary.counts.as_ref()
                     }))),
-            )
+            ]
         },
         |_| None,
     )
+    .await
 }
 
 async fn resolve_batch_exec_target(
@@ -1233,17 +1236,23 @@ async fn resolve_batch_exec_target(
         ..Default::default()
     };
     let conn = resolve_autodetect_connection(apply_session_retry_options(
-        state.resolve_connection(Some(connection))?,
+        state.resolve_connection(Some(connection)).await?,
         req.retry.as_ref(),
     )?)
     .await?;
     let effective_mode =
         resolve_effective_mode(req.mode.as_deref(), &conn.device_profile, &conn.username)?;
-    let (rendered, masked_command) = if let Some(content) = req.template_content.as_deref() {
-        render_commands_with_runtime_context(None, Some(content), req.vars.clone(), Some(&conn))?
-    } else {
-        (req.command.clone(), req.command.clone())
-    };
+    let (rendered, masked_command, redactor) =
+        if let Some(content) = req.template_content.as_deref() {
+            render_commands_with_runtime_context(None, Some(content), req.vars.clone(), Some(&conn))
+                .await?
+        } else {
+            (
+                req.command.clone(),
+                req.command.clone(),
+                Redactor::default(),
+            )
+        };
     let command = Command {
         mode: effective_mode.clone(),
         command: rendered.clone(),
@@ -1259,10 +1268,12 @@ async fn resolve_batch_exec_target(
         concrete_flow.steps.iter().map(|step| step.command.as_str()),
         "batch exec execution",
     )
-    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    .await
+    .map_err(ApiError::command_policy)?;
     Ok(ResolvedBatchExecTarget {
         command: rendered,
         masked_command,
+        redactor,
         name: name.to_string(),
         conn,
         effective_mode,
@@ -1320,7 +1331,8 @@ async fn execute_batch_exec_target_inner(
         )?,
         to_record_level(options.record_level),
     )
-    .await?;
+    .await?
+    .with_redactor(&target.redactor);
 
     let concrete_commands = concrete_flow.steps.clone();
     let interactive_output = client.execute_multiline_command_structured(command).await?;
@@ -1353,16 +1365,8 @@ async fn execute_batch_exec_target_inner(
         })
         .collect();
     let mut outputs = outputs;
-    let masked_steps = rendered_template_command(
-        target.effective_mode.clone(),
-        target.masked_command.clone(),
-        options.multiline_mode,
-    )
-    .into_flow()
-    .map_err(|error| ApiError::bad_request(error.to_string()))?
-    .steps;
-    for (output, masked_step) in outputs.iter_mut().zip(masked_steps) {
-        output.command = masked_step.command;
+    for output in &mut outputs {
+        redact_command_result(output, &target.redactor);
     }
     let aggregate = aggregate_command_results(&outputs);
     let (parsed_output, parse_error) = parse_textfsm_output_optional(
@@ -1384,7 +1388,8 @@ async fn execute_batch_exec_target_inner(
         &target.masked_command,
         Some(target.effective_mode.as_str()),
         options.record_level,
-    );
+    )
+    .await;
     Ok(ExecBatchTargetResponse {
         outputs,
         target: target.name.clone(),
@@ -1443,30 +1448,37 @@ pub(crate) async fn execute_template_with_error_policy(
                 "template": template_source.as_str(),
                 "mode": req.mode
             }))),
-    );
+    )
+    .await?;
     let result: Result<ExecuteTemplateResponse, ApiError> = state
         .run_until_shutdown(async {
             let record_level = req.target.record_level;
             let dry_run = req.run.dry_run.unwrap_or(false);
             let incoming_connection = req.target.connection.clone();
             let render_conn = if dry_run {
-                state.resolve_connection(incoming_connection.clone()).ok()
+                state
+                    .resolve_connection(incoming_connection.clone())
+                    .await
+                    .ok()
             } else {
                 Some(
                     resolve_autodetect_connection(apply_session_retry_options(
-                        state.resolve_connection(incoming_connection.clone())?,
+                        state
+                            .resolve_connection(incoming_connection.clone())
+                            .await?,
                         req.retry.as_ref(),
                     )?)
                     .await?,
                 )
             };
-            let (rendered_commands, masked_rendered_commands) =
+            let (rendered_commands, masked_rendered_commands, redactor) =
                 render_commands_with_runtime_context(
                     req.template.as_deref(),
                     req.template_content.as_deref(),
                     req.vars,
                     render_conn.as_ref(),
-                )?;
+                )
+                .await?;
             let preview_flow = rendered_template_command(
                 req.mode.clone().unwrap_or_default(),
                 rendered_commands.clone(),
@@ -1486,7 +1498,8 @@ pub(crate) async fn execute_template_with_error_policy(
                         "rendered_command_count": rendered_count,
                         "multiline_mode": req.multiline_mode
                     }))),
-            );
+            )
+            .await;
 
             if dry_run {
                 return Ok(ExecuteTemplateResponse {
@@ -1516,12 +1529,13 @@ pub(crate) async fn execute_template_with_error_policy(
                 preview_flow.steps.iter().map(|step| step.command.as_str()),
                 "template execution",
             )
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            .await
+            .map_err(ApiError::command_policy)?;
 
             let conn = match render_conn {
                 Some(conn) => conn,
                 None => apply_session_retry_options(
-                    state.resolve_connection(incoming_connection)?,
+                    state.resolve_connection(incoming_connection).await?,
                     req.retry.as_ref(),
                 )?,
             };
@@ -1540,7 +1554,8 @@ pub(crate) async fn execute_template_with_error_policy(
                 )?,
                 to_record_level(record_level),
             )
-            .await?;
+            .await?
+            .with_redactor(&redactor);
 
             let command = rendered_template_command(
                 effective_mode.clone(),
@@ -1552,7 +1567,7 @@ pub(crate) async fn execute_template_with_error_policy(
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
             let concrete_commands = flow.steps.clone();
             let total_commands = concrete_commands.len();
-            remember_connection(&state, &conn)?;
+            remember_connection(&state, &conn).await?;
             emit_task_event(
                 &state,
                 &task_ctx,
@@ -1563,7 +1578,8 @@ pub(crate) async fn execute_template_with_error_policy(
                         "total": total_commands,
                         "multiline_mode": req.multiline_mode
                     }))),
-            );
+            )
+            .await;
             let outputs = match error_policy {
                 CommandErrorPolicy::Stop => client
                     .execute_sequence(flow)
@@ -1582,7 +1598,7 @@ pub(crate) async fn execute_template_with_error_policy(
             };
             let mut executed = Vec::with_capacity(outputs.len());
             for (idx, (command, output)) in concrete_commands.into_iter().zip(outputs).enumerate() {
-                let result = match output {
+                let mut result = match output {
                     Ok(output) => {
                         let (parsed_output, parse_error) = parse_textfsm_output_optional(
                             &output.content,
@@ -1618,6 +1634,7 @@ pub(crate) async fn execute_template_with_error_policy(
                         parse_error: None,
                     },
                 };
+                redact_command_result(&mut result, &redactor);
                 emit_task_event(
                     &state,
                     &task_ctx,
@@ -1648,7 +1665,8 @@ pub(crate) async fn execute_template_with_error_policy(
                         "exit_code": result.exit_code,
                         "error": result.error
                     }))),
-                );
+                )
+                .await;
                 executed.push(result);
             }
 
@@ -1659,7 +1677,8 @@ pub(crate) async fn execute_template_with_error_policy(
                 &format!("template: {}", template_source),
                 Some(effective_mode.as_str()),
                 record_level,
-            );
+            )
+            .await;
 
             let executed_count = executed.len() as u64;
             let succeeded = executed.iter().filter(|item| item.success).count() as u64;
@@ -1710,7 +1729,7 @@ pub(crate) async fn execute_template_with_error_policy(
             stage: "render",
             message_prefix: "Template execution failed",
         },
-        |state, task_ctx, response| {
+        |response| {
             let failed_commands = response.executed.iter().filter(|cmd| !cmd.success).count();
             let event = if failed_commands == 0 {
                 TaskEventInput::new("completed", "Template execution completed")
@@ -1729,10 +1748,11 @@ pub(crate) async fn execute_template_with_error_policy(
                 .with_level("warning")
                 .with_progress(Some(100))
             };
-            emit_task_event(state, task_ctx, event);
+            vec![event]
         },
         |_| None,
     )
+    .await
 }
 
 #[cfg(test)]
@@ -1846,25 +1866,28 @@ mod tests {
         assert!(interactive.stop_on_error);
     }
 
-    #[test]
-    fn inline_command_template_renders_without_template_lookup() {
-        let (rendered, masked) =
+    #[tokio::test]
+    async fn inline_command_template_renders_without_template_lookup() {
+        let (rendered, masked, _) =
             render_commands_with_runtime_context(None, Some("show version"), json!({}), None)
+                .await
                 .expect("inline command template");
 
         assert_eq!(rendered, "show version");
         assert_eq!(masked, "show version");
     }
 
-    #[test]
-    fn command_template_source_must_be_unambiguous() {
+    #[tokio::test]
+    async fn command_template_source_must_be_unambiguous() {
         let error = render_commands_with_runtime_context(
             Some("saved-template"),
             Some("show version"),
             json!({}),
             None,
         )
-        .expect_err("ambiguous template source");
+        .await
+        .err()
+        .expect("ambiguous template source");
 
         assert!(
             error

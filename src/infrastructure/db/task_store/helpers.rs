@@ -1,66 +1,93 @@
+#[cfg(feature = "server")]
 use super::*;
 use serde_json::Value;
 
 #[cfg(feature = "server")]
-pub(super) fn row_to_task_run_record(row: sqlx::sqlite::SqliteRow) -> TaskRunRecord {
-    TaskRunRecord {
-        task_id: row.get("task_id"),
-        operation: row.get("operation"),
-        status: row.get("status"),
-        outcome: row.get("outcome"),
-        summary: row.get("summary"),
-        success: row.get::<i64, _>("success") != 0,
-        agent_name: row.get("agent_name"),
-        source: row.get("source"),
-        target_label: row.get("target_label"),
-        started_at: row.get("started_at"),
-        completed_at: row.get("completed_at"),
+pub(super) fn row_to_task_list_item(row: &sqlx::sqlite::SqliteRow) -> Result<TaskRunListItem> {
+    Ok(TaskRunListItem {
+        task_id: row.try_get("task_id")?,
+        operation: row.try_get("operation")?,
+        status: row.try_get("status")?,
+        outcome: row.try_get("outcome")?,
+        summary: row.try_get("summary")?,
+        success: row.try_get("success")?,
+        agent_name: row.try_get("agent_name")?,
+        source: row.try_get("source")?,
+        target_label: row.try_get("target_label")?,
+        started_at: row.try_get("started_at")?,
+        completed_at: row.try_get("completed_at")?,
         execution_time_ms: row
-            .get::<Option<i64>, _>("execution_time_ms")
-            .map(|value| value as u64),
-        has_recording: row.get::<i64, _>("has_recording") != 0,
-        has_error: row.get::<i64, _>("has_error") != 0,
-        result_summary: parse_optional_json(row.get("result_summary_json")),
-        result: parse_optional_json(row.get("result_json")),
-        error: parse_optional_json(row.get("error_json")),
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-    }
+            .try_get::<Option<i64>, _>("execution_time_ms")?
+            .map(u64::try_from)
+            .transpose()?,
+        has_recording: row.try_get("has_recording")?,
+        has_error: row.try_get("has_error")?,
+    })
 }
 
 #[cfg(feature = "server")]
-pub(super) fn row_to_task_event_record(row: sqlx::sqlite::SqliteRow) -> TaskEventRecord {
-    TaskEventRecord {
-        seq: row.get::<i64, _>("seq") as u64,
-        task_id: row.get("task_id"),
-        operation: row.get("operation"),
-        event_type: row.get("event_type"),
-        level: row.get("level"),
-        stage: row.get("stage"),
-        message: row.get("message"),
+pub(super) fn row_to_task_run_record(row: sqlx::sqlite::SqliteRow) -> Result<TaskRunRecord> {
+    let item = row_to_task_list_item(&row)?;
+    Ok(TaskRunRecord {
+        task_id: item.task_id,
+        operation: item.operation,
+        status: item.status,
+        outcome: item.outcome,
+        summary: item.summary,
+        success: item.success,
+        agent_name: item.agent_name,
+        source: item.source,
+        target_label: item.target_label,
+        started_at: item.started_at,
+        completed_at: item.completed_at,
+        execution_time_ms: item.execution_time_ms,
+        has_recording: item.has_recording,
+        has_error: item.has_error,
+        result_summary: parse_optional_json(row.try_get("result_summary_json")?),
+        result: parse_optional_json(row.try_get("result_json")?),
+        error: parse_optional_json(row.try_get("error_json")?),
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+#[cfg(feature = "server")]
+pub(super) fn row_to_task_event_record(row: sqlx::sqlite::SqliteRow) -> Result<TaskEventRecord> {
+    Ok(TaskEventRecord {
+        seq: row.try_get::<i64, _>("seq")?.try_into()?,
+        task_id: row.try_get("task_id")?,
+        operation: row.try_get("operation")?,
+        event_type: row.try_get("event_type")?,
+        level: row.try_get("level")?,
+        stage: row.try_get("stage")?,
+        message: row.try_get("message")?,
         progress: row
-            .get::<Option<i64>, _>("progress")
-            .map(|value| value as u8),
-        details: parse_optional_json(row.get("details_json")),
-        occurred_at: row.get("occurred_at"),
-    }
+            .try_get::<Option<i64>, _>("progress")?
+            .map(u8::try_from)
+            .transpose()?,
+        details: parse_optional_json(row.try_get("details_json")?),
+        occurred_at: row.try_get("occurred_at")?,
+    })
 }
 
 #[cfg(feature = "server")]
-pub(super) fn row_to_task_artifact_record(row: sqlx::sqlite::SqliteRow) -> TaskArtifactRecord {
-    TaskArtifactRecord {
-        id: row.get::<i64, _>("id") as u64,
-        task_id: row.get("task_id"),
-        artifact_type: row.get("artifact_type"),
-        name: row.get("name"),
-        storage_ref: row.get("storage_ref"),
-        content_type: row.get("content_type"),
+pub(super) fn row_to_task_artifact_record(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<TaskArtifactRecord> {
+    Ok(TaskArtifactRecord {
+        id: row.try_get::<i64, _>("id")?.try_into()?,
+        task_id: row.try_get("task_id")?,
+        artifact_type: row.try_get("artifact_type")?,
+        name: row.try_get("name")?,
+        storage_ref: row.try_get("storage_ref")?,
+        content_type: row.try_get("content_type")?,
         size_bytes: row
-            .get::<Option<i64>, _>("size_bytes")
-            .map(|value| value as u64),
-        content_text: row.get("content_text"),
-        created_at: row.get("created_at"),
-    }
+            .try_get::<Option<i64>, _>("size_bytes")?
+            .map(u64::try_from)
+            .transpose()?,
+        content_text: row.try_get("content_text")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 #[cfg(feature = "server")]
@@ -73,14 +100,6 @@ fn parse_optional_json(raw: Option<String>) -> Option<Value> {
             serde_json::from_str(trimmed).ok()
         }
     })
-}
-
-pub(super) fn event_status_name(event: &TaskEvent) -> &'static str {
-    match event.event_type {
-        crate::domain::task::TaskEventType::Completed => "success",
-        crate::domain::task::TaskEventType::Failed => "failed",
-        _ => "running",
-    }
 }
 
 pub(super) fn infer_target_label_from_details(details: Option<&Value>) -> Option<String> {

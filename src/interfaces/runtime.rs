@@ -37,45 +37,33 @@ struct ControlState {
 }
 
 #[cfg(feature = "server")]
-pub struct RuntimeServer {
-    http: JoinHandle<()>,
-}
-
-#[cfg(feature = "server")]
-impl RuntimeServer {
-    pub async fn start(state: Arc<AppState>, lock: &RuntimeLock) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let control = ControlState {
-            info: RuntimeInfo {
-                protocol: PROTOCOL_VERSION,
-                instance_id: new_id(),
-                endpoint: format!("http://127.0.0.1:{}", listener.local_addr()?.port()),
-                token: new_id(),
-            },
-            app: state.clone(),
-        };
-        lock.publish(&control.info)?;
-        let app = control_router(control);
-        let mut shutdown = state.subscribe_shutdown();
-        let http = tokio::spawn(async move {
-            let result = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    if !*shutdown.borrow() {
-                        let _ = shutdown.changed().await;
-                    }
-                })
-                .await;
-            if let Err(error) = result {
-                tracing::error!("local control server failed: {error}");
-                state.begin_shutdown();
-            }
-        });
-        Ok(Self { http })
-    }
-
-    pub async fn finish(self) {
-        let _ = self.http.await;
-    }
+pub(crate) async fn start_control_server(
+    state: Arc<AppState>,
+    lock: &RuntimeLock,
+) -> Result<JoinHandle<()>> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut shutdown = state.subscribe_shutdown();
+    let control = ControlState {
+        info: RuntimeInfo {
+            protocol: PROTOCOL_VERSION,
+            instance_id: new_id(),
+            endpoint: format!("http://127.0.0.1:{}", listener.local_addr()?.port()),
+            token: new_id(),
+        },
+        app: state,
+    };
+    lock.publish(&control.info)?;
+    let app = control_router(control);
+    Ok(tokio::spawn(async move {
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::error!(kind = ?error.kind(), "local control server failed");
+        }
+    }))
 }
 
 #[cfg(feature = "server")]
@@ -454,6 +442,7 @@ mod tests {
                         ..Default::default()
                     },
                 )
+                .await
                 .expect_err("partial success must return a CLI failure");
                 assert!(error.to_string().contains("failed commands"));
                 assert_eq!(std::fs::read_to_string(recording)?, expected);
@@ -586,7 +575,7 @@ mod tests {
             }))?;
             let reply = dispatch::execute(state.clone(), request.clone()).await;
             assert!(reply.success(), "workflow failed: {reply:?}");
-            let saved = crate::config::connection_store::load_connection(name)?;
+            let saved = crate::config::connection_store::require_connection(name).await?;
             assert_eq!(saved.host.as_deref(), Some("127.0.0.1"));
             assert_eq!(saved.port, Some(device.port()));
             assert_eq!(saved.device_profile.as_deref(), Some("huawei"));

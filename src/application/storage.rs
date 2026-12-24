@@ -1,11 +1,18 @@
 use crate::application::error::ApiError;
 #[cfg(feature = "server")]
-use crate::config::content_store;
+use crate::config::content_store::{Content, Metadata};
 use crate::config::device_profile::DeviceProfile;
+#[cfg(feature = "server")]
+use crate::config::interactive_template::{InteractiveTemplate, parse_interactive_template};
+#[cfg(feature = "server")]
+use crate::config::interactive_vars::interactive_runtime_var_names;
 use crate::config::template_loader;
 use crate::interfaces::api::models::{BuiltinProfileDetail, BuiltinProfileMeta};
 #[cfg(feature = "server")]
-use crate::interfaces::api::models::{CustomProfileMeta, InteractiveTemplateMeta, TemplateMeta};
+use crate::interfaces::api::models::{
+    CustomProfileMeta, InteractiveTemplateDetail, InteractiveTemplateMeta,
+    InteractiveTemplateVarField, TemplateMeta,
+};
 use rneter::templates::{TemplateCapability, by_name_config, template_catalog, template_metadata};
 
 fn builtin_aliases(name: &str) -> Vec<String> {
@@ -110,75 +117,82 @@ pub fn builtin_profile_form(name: &str) -> Option<DeviceProfile> {
 }
 
 #[cfg(feature = "server")]
-pub fn list_custom_profiles() -> Result<Vec<CustomProfileMeta>, ApiError> {
-    Ok(content_store::list_custom_profiles()
-        .map_err(ApiError::from)?
+pub async fn list_custom_profiles() -> Result<Vec<CustomProfileMeta>, ApiError> {
+    Ok(Content::Profile
+        .names()
+        .await
+        .map_err(content_error)?
         .into_iter()
-        .map(|item| CustomProfileMeta {
-            name: item.name,
-            path: item.locator,
+        .map(|name| CustomProfileMeta {
+            path: Content::Profile.locator(&name),
+            name,
         })
         .collect())
 }
 
 #[cfg(feature = "server")]
-pub fn list_templates() -> Result<Vec<TemplateMeta>, ApiError> {
-    Ok(content_store::list_command_templates()
-        .map_err(ApiError::from)?
+pub async fn list_templates() -> Result<Vec<TemplateMeta>, ApiError> {
+    Ok(Content::Command
+        .metadata()
+        .await
+        .map_err(content_error)?
         .into_iter()
         .map(|item| template_meta(item, "command", "text/plain"))
         .collect())
 }
 
 #[cfg(feature = "server")]
-pub fn list_interactive_templates() -> Result<Vec<InteractiveTemplateMeta>, ApiError> {
-    Ok(content_store::list_interactive_templates()
-        .map_err(ApiError::from)?
+pub async fn list_interactive_templates() -> Result<Vec<InteractiveTemplateMeta>, ApiError> {
+    Ok(Content::Interactive
+        .metadata()
+        .await
+        .map_err(content_error)?
         .into_iter()
         .map(|item| interactive_template_meta(item, "interactive", "application/toml"))
         .collect())
 }
 
 #[cfg(feature = "server")]
-pub fn list_tx_block_templates() -> Result<Vec<TemplateMeta>, ApiError> {
-    Ok(content_store::list_tx_block_templates()
-        .map_err(ApiError::from)?
+pub async fn list_tx_block_templates() -> Result<Vec<TemplateMeta>, ApiError> {
+    Ok(Content::TxBlock
+        .metadata()
+        .await
+        .map_err(content_error)?
         .into_iter()
         .map(|item| template_meta(item, "tx_block", "application/json"))
         .collect())
 }
 
 #[cfg(feature = "server")]
-pub fn list_tx_workflow_templates() -> Result<Vec<TemplateMeta>, ApiError> {
-    Ok(content_store::list_tx_workflow_templates()
-        .map_err(ApiError::from)?
+pub async fn list_tx_workflow_templates() -> Result<Vec<TemplateMeta>, ApiError> {
+    Ok(Content::TxWorkflow
+        .metadata()
+        .await
+        .map_err(content_error)?
         .into_iter()
         .map(|item| template_meta(item, "tx_workflow", "application/json"))
         .collect())
 }
 
 #[cfg(feature = "server")]
-pub fn list_orchestration_templates() -> Result<Vec<TemplateMeta>, ApiError> {
-    Ok(content_store::list_orchestration_templates()
-        .map_err(ApiError::from)?
+pub async fn list_orchestration_templates() -> Result<Vec<TemplateMeta>, ApiError> {
+    Ok(Content::Orchestration
+        .metadata()
+        .await
+        .map_err(content_error)?
         .into_iter()
         .map(|item| template_meta(item, "orchestration", "application/json"))
         .collect())
 }
 
 #[cfg(feature = "server")]
-fn template_meta(
-    item: content_store::StoredContent,
-    kind: &str,
-    content_type: &str,
-) -> TemplateMeta {
-    let size_bytes = item.content.len() as u64;
+fn template_meta(item: Metadata, kind: &str, content_type: &str) -> TemplateMeta {
     TemplateMeta {
         name: item.name,
         kind: kind.to_string(),
         source: "database".to_string(),
         content_type: content_type.to_string(),
-        size_bytes,
+        size_bytes: item.size_bytes,
         created_at_ms: item.created_at_ms,
         updated_at_ms: item.updated_at_ms,
     }
@@ -186,20 +200,95 @@ fn template_meta(
 
 #[cfg(feature = "server")]
 fn interactive_template_meta(
-    item: content_store::StoredContent,
+    item: Metadata,
     kind: &str,
     content_type: &str,
 ) -> InteractiveTemplateMeta {
-    let size_bytes = item.content.len() as u64;
     InteractiveTemplateMeta {
         name: item.name,
         kind: kind.to_string(),
         source: "database".to_string(),
         content_type: content_type.to_string(),
-        size_bytes,
+        size_bytes: item.size_bytes,
         created_at_ms: item.created_at_ms,
         updated_at_ms: item.updated_at_ms,
     }
+}
+
+pub(crate) fn content_error(_: anyhow::Error) -> ApiError {
+    ApiError::internal("Unable to access stored templates or profiles")
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn interactive_detail(
+    template: InteractiveTemplate,
+    builtin: bool,
+) -> Result<InteractiveTemplateDetail, ApiError> {
+    let vars_schema = interactive_runtime_var_names(&template)
+        .into_iter()
+        .map(|name| {
+            let allow_empty =
+                builtin && matches!(name.as_str(), "transfer_username" | "transfer_password");
+            InteractiveTemplateVarField::inferred(name, allow_empty)
+        })
+        .collect();
+    let content = toml::to_string_pretty(&template).map_err(ApiError::from)?;
+    Ok(InteractiveTemplateDetail {
+        name: template.name,
+        content,
+        vars_schema,
+    })
+}
+
+#[cfg(feature = "server")]
+pub(crate) enum InteractiveWrite {
+    Create,
+    Update,
+    #[cfg(feature = "agent")]
+    Upsert,
+}
+
+#[cfg(feature = "server")]
+pub(crate) async fn save_interactive_template(
+    name: &str,
+    content: &str,
+    operation: InteractiveWrite,
+) -> Result<InteractiveTemplateDetail, ApiError> {
+    let name = safe_interactive_template_name(name)?;
+    let template = parse_interactive_template(content, Some(&name))
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let detail = interactive_detail(template, false)?;
+    let store = Content::Interactive;
+    match operation {
+        InteractiveWrite::Create => {
+            if !store
+                .create(&name, &detail.content)
+                .await
+                .map_err(content_error)?
+            {
+                return Err(ApiError::bad_request(
+                    "interactive command template already exists",
+                ));
+            }
+        }
+        InteractiveWrite::Update => {
+            if !store
+                .update(&name, &detail.content)
+                .await
+                .map_err(content_error)?
+            {
+                return Err(ApiError::bad_request(
+                    "interactive command template not found",
+                ));
+            }
+        }
+        #[cfg(feature = "agent")]
+        InteractiveWrite::Upsert => store
+            .upsert(&name, &detail.content)
+            .await
+            .map_err(content_error)?,
+    }
+    Ok(detail)
 }
 
 #[cfg(feature = "server")]

@@ -8,21 +8,22 @@ use crate::application::runtime::{
     session_record_level,
 };
 use crate::config::command_blacklist;
+use crate::config::session_recording::{redacting_recorder, with_template_redaction};
 use crate::config::template_loader;
+use crate::domain::template::redaction::Redactor;
 use crate::{
     EffectiveConnection, manager_connection_request, manager_execution_context_with_security,
 };
 use anyhow::Result;
 use rneter::session::{RollbackPolicy, TxBlock, TxStep, TxWorkflow};
-use std::path::Path;
 use std::time::Instant;
 
-pub(super) fn emit_orchestration_event(
+pub(super) async fn emit_orchestration_event(
     hook: &Option<OrchestrationEventHook>,
     event: OrchestrationRuntimeEvent,
 ) {
     if let Some(hook) = hook {
-        hook(event);
+        hook(event).await;
     }
 }
 
@@ -42,12 +43,23 @@ pub(super) async fn execute_action(
     action: &OrchestrationAction,
     _target: &OrchestrationTarget,
     conn: &EffectiveConnection,
-    _plan_root: &Path,
+    redactor: &Redactor,
     record_level: RecordLevel,
 ) -> Result<ActionExecutionOutcome> {
     match action {
         OrchestrationAction::TxWorkflow(action) => {
-            execute_tx_workflow_action(plan, stage_name, job_name, action, conn, record_level).await
+            let mut redactor = redactor.clone();
+            execute_tx_workflow_action(
+                plan,
+                stage_name,
+                job_name,
+                action,
+                conn,
+                record_level,
+                &mut redactor,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(redactor.masked(error.to_string())))
         }
     }
 }
@@ -61,19 +73,22 @@ pub(super) async fn execute_compensation_action(
     action: &OrchestrationAction,
     _target: &OrchestrationTarget,
     conn: &EffectiveConnection,
-    _plan_root: &Path,
+    redactor: &Redactor,
     record_level: RecordLevel,
 ) -> Result<CompensationExecutionResult> {
     let started = Instant::now();
+    let mut redactor = redactor.clone();
     let (rollback_block, source_operation) =
-        build_compensation_block(stage_name, job_name, action, conn)?;
+        build_compensation_block(stage_name, job_name, action, conn, &mut redactor)
+            .await
+            .map_err(|error| anyhow::anyhow!(redactor.masked(error.to_string())))?;
     if rollback_block.steps.is_empty() {
         return Ok(CompensationExecutionResult {
             scope: scope.to_string(),
             attempted: false,
             success: true,
             reason: Some("no rollback operations planned".to_string()),
-            operation: Some(source_operation),
+            operation: Some(redactor.masked(source_operation)),
             duration_ms: started.elapsed().as_millis(),
             error: None,
             tx_result: None,
@@ -84,7 +99,8 @@ pub(super) async fn execute_compensation_action(
     command_blacklist::ensure_tx_block_allowed(
         &rollback_block,
         &format!("orchestration compensation '{}'", rollback_block.name),
-    )?;
+    )
+    .await?;
 
     let handler = template_loader::load_device_profile_for_connection(
         &conn.device_profile,
@@ -100,12 +116,9 @@ pub(super) async fn execute_compensation_action(
         conn.output_encoding,
     );
     let level = session_record_level(record_level);
-    let recorder = crate::config::session_recording::redacting_recorder(
-        level,
-        &conn.auth,
-        conn.enable_password.as_deref(),
-    );
-    let rollback_name = rollback_block.name.clone();
+    let recorder = redacting_recorder(level, &conn.auth, conn.enable_password.as_deref());
+    let recorder = with_template_redaction(recorder, &redactor);
+    let rollback_name = redactor.masked(rollback_block.name.clone());
     let _lease = conn.engine.acquire(&conn.host, conn.port).await;
     let workflow_result = conn
         .engine
@@ -124,7 +137,8 @@ pub(super) async fn execute_compensation_action(
             ),
             recorder.clone(),
         )
-        .await?;
+        .await
+        .map_err(|error| anyhow::anyhow!(redactor.masked(error.to_string())))?;
     let tx_result = workflow_result.block_results.first().ok_or_else(|| {
         anyhow::anyhow!("single-block compensation workflow returned no block result")
     })?;
@@ -136,8 +150,11 @@ pub(super) async fn execute_compensation_action(
         &rollback_name,
         None,
         record_level,
-    );
+    )
+    .await;
     let success = tx_result.committed;
+    let mut tx_result = serde_json::to_value(tx_result)?;
+    redactor.redact_result(&mut tx_result);
     Ok(CompensationExecutionResult {
         scope: scope.to_string(),
         attempted: true,
@@ -153,20 +170,21 @@ pub(super) async fn execute_compensation_action(
                 rollback_name
             ))
         },
-        tx_result: Some(serde_json::to_value(tx_result)?),
+        tx_result: Some(tx_result),
         recording_jsonl: Some(jsonl),
     })
 }
 
-fn build_compensation_block(
+async fn build_compensation_block(
     stage_name: &str,
     job_name: &str,
     action: &OrchestrationAction,
     conn: &EffectiveConnection,
+    redactor: &mut Redactor,
 ) -> Result<(TxBlock, String)> {
     let (operations, source_operation) = match action {
         OrchestrationAction::TxWorkflow(action) => {
-            let workflow = template_resolver::load_workflow(action, conn)?;
+            let workflow = template_resolver::load_workflow(action, conn, redactor).await?;
             (
                 workflow.compensation_operations()?,
                 format!("tx_workflow: {}", workflow.name),
@@ -194,17 +212,19 @@ async fn execute_tx_workflow_action(
     action: &TxWorkflowAction,
     conn: &EffectiveConnection,
     record_level: RecordLevel,
+    redactor: &mut Redactor,
 ) -> Result<ActionExecutionOutcome> {
-    let workflow = template_resolver::load_workflow(action, conn)?;
-    let workflow_name = workflow.name.clone();
-    let operation_name = format!(
+    let workflow = template_resolver::load_workflow(action, conn, redactor).await?;
+    let workflow_name = redactor.masked(workflow.name.clone());
+    let operation_name = redactor.masked(format!(
         "{}::{}::{}::{}",
         plan.name, stage_name, job_name, workflow_name
-    );
+    ));
     command_blacklist::ensure_tx_workflow_allowed(
         &workflow,
         &format!("orchestration tx workflow '{}'", workflow_name),
-    )?;
+    )
+    .await?;
     let handler = template_loader::load_device_profile_for_connection(
         &conn.device_profile,
         conn.linux_shell_flavor,
@@ -219,11 +239,8 @@ async fn execute_tx_workflow_action(
         conn.output_encoding,
     );
     let level = session_record_level(record_level);
-    let recorder = crate::config::session_recording::redacting_recorder(
-        level,
-        &conn.auth,
-        conn.enable_password.as_deref(),
-    );
+    let recorder = redacting_recorder(level, &conn.auth, conn.enable_password.as_deref());
+    let recorder = with_template_redaction(recorder, redactor);
     let _lease = conn.engine.acquire(&conn.host, conn.port).await;
     let workflow_result = conn
         .engine
@@ -247,8 +264,11 @@ async fn execute_tx_workflow_action(
         &operation_name,
         None,
         record_level,
-    );
+    )
+    .await;
     let recording_jsonl = Some(jsonl);
+    let mut result_value = serde_json::to_value(&workflow_result)?;
+    redactor.redact_result(&mut result_value);
 
     Ok(ActionExecutionOutcome {
         operation: format!("tx_workflow: {}", workflow_name),
@@ -262,7 +282,7 @@ async fn execute_tx_workflow_action(
             ))
         },
         tx_result: None,
-        workflow_result: Some(serde_json::to_value(&workflow_result)?),
+        workflow_result: Some(result_value),
         recording_jsonl,
     })
 }
@@ -287,8 +307,9 @@ mod tests {
     fn sample_conn() -> EffectiveConnection {
         EffectiveConnection {
             engine: crate::Engine::default(),
+            saved: None,
             connection_name: Some("edge-01".to_string()),
-            #[cfg(feature = "cli")]
+            keep_alive: None,
             credential_id: None,
             host: "192.0.2.10".to_string(),
             username: "admin".to_string(),
@@ -303,7 +324,6 @@ mod tests {
             device_profile: "linux".to_string(),
             vars: json!({}),
             force_autodetect: false,
-            #[cfg(feature = "cli")]
             retry_policy: Default::default(),
         }
     }
@@ -348,7 +368,7 @@ mod tests {
             &action,
             &sample_target(),
             &sample_conn(),
-            Path::new("."),
+            &Redactor::default(),
             RecordLevel::KeyEventsOnly,
         )
         .await
@@ -362,8 +382,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compensation_block_wraps_whole_resource_rollback_as_single_step() {
+    #[tokio::test]
+    async fn compensation_block_wraps_whole_resource_rollback_as_single_step() {
         let action = OrchestrationAction::TxWorkflow(TxWorkflowAction {
             workflow: Some(json!({
                 "name": "whole-resource-workflow",
@@ -395,9 +415,15 @@ mod tests {
             inline_template_context: None,
         });
 
-        let (compensation, source_operation) =
-            build_compensation_block("stage-a", "job-a", &action, &sample_conn())
-                .expect("compensation block");
+        let (compensation, source_operation) = build_compensation_block(
+            "stage-a",
+            "job-a",
+            &action,
+            &sample_conn(),
+            &mut Redactor::default(),
+        )
+        .await
+        .expect("compensation block");
 
         assert_eq!(source_operation, "tx_workflow: whole-resource-workflow");
         assert!(matches!(compensation.rollback_policy, RollbackPolicy::None));
@@ -431,8 +457,8 @@ mod tests {
         assert_eq!(second.description, "delete a");
     }
 
-    #[test]
-    fn workflow_compensation_reverses_blocks_before_step_rollbacks() {
+    #[tokio::test]
+    async fn workflow_compensation_reverses_blocks_before_step_rollbacks() {
         let workflow = json!({
             "name": "wf-demo",
             "blocks": [
@@ -488,9 +514,15 @@ mod tests {
             inline_template_context: None,
         });
 
-        let (compensation, source_operation) =
-            build_compensation_block("stage-a", "job-a", &action, &sample_conn())
-                .expect("workflow compensation block");
+        let (compensation, source_operation) = build_compensation_block(
+            "stage-a",
+            "job-a",
+            &action,
+            &sample_conn(),
+            &mut Redactor::default(),
+        )
+        .await
+        .expect("workflow compensation block");
 
         assert_eq!(source_operation, "tx_workflow: wf-demo");
         assert_eq!(compensation.steps.len(), 2);

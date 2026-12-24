@@ -16,11 +16,11 @@ use tonic::{Code, Status};
 pub async fn start_with_sink(
     state: Arc<AppState>,
     sink: Option<Sink>,
-) -> Result<tokio::task::JoinHandle<()>> {
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
     state.bind_netfact(sink.clone())?;
     let Some(sink) = sink else {
         store::disable_all_sinks().await?;
-        return Ok(tokio::spawn(async {}));
+        return Ok(None);
     };
     store::initialize_sink(&sink).await?;
     for status in store::statuses().await? {
@@ -32,7 +32,7 @@ pub async fn start_with_sink(
             "netfact startup queue status"
         );
     }
-    Ok(tokio::spawn(run_sink(state, sink)))
+    Ok(Some(tokio::spawn(run_sink(state, sink))))
 }
 
 async fn run_sink(state: Arc<AppState>, sink: Sink) {

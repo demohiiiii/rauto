@@ -18,10 +18,11 @@ struct TxWorkflowBlockTemplateRefPayload {
     tx_block_template_vars: Value,
 }
 
-pub(crate) fn resolve_tx_workflow_blocks_from_templates(
+pub(crate) async fn resolve_tx_workflow_blocks_from_templates(
     workflow: Value,
     conn: Option<&ResolvedConnection>,
     preview_contexts: &mut Option<Vec<Value>>,
+    redactor: &mut Redactor,
 ) -> Result<Value, ApiError> {
     let mut root = match workflow {
         Value::Object(map) => map,
@@ -70,7 +71,9 @@ pub(crate) fn resolve_tx_workflow_blocks_from_templates(
             block_ref.tx_block_template_vars,
             conn,
             preview_contexts,
-        )?;
+            redactor,
+        )
+        .await?;
         let mut tx_block: TxBlock = serde_json::from_value(rendered_value).map_err(|error| {
             ApiError::bad_request(format!("rendered transaction block is invalid: {error}"))
         })?;
@@ -90,13 +93,14 @@ pub(crate) fn resolve_tx_workflow_blocks_from_templates(
     Ok(Value::Object(root))
 }
 
-fn resolve_tx_block_value_from_input(
+async fn resolve_tx_block_value_from_input(
     tx_block: Value,
     template_name: Option<&str>,
     template_content: Option<&str>,
     template_vars: Value,
     conn: Option<&ResolvedConnection>,
     preview_contexts: &mut Option<Vec<Value>>,
+    redactor: &mut Redactor,
 ) -> Result<Value, ApiError> {
     let has_template_name = template_name
         .map(str::trim)
@@ -117,23 +121,17 @@ fn resolve_tx_block_value_from_input(
             template_name,
             template_content,
             &Value::Null,
-            |name| {
-                let safe_name = storage::safe_json_template_name(name)?;
-                let content = content_store::load_tx_block_template(&safe_name)
-                    .map_err(ApiError::from)?
-                    .map(|item| item.content);
-                Ok(content)
-            },
+            content_store::Content::TxBlock,
             "tx block template not found",
-        )?
+        )
+        .await?
     };
 
     let renderer = Renderer::new();
-    let resolved_template_vars = resolve_runtime_vars_with_connection(template_vars, conn)?;
-    let mut context = build_json_template_context(resolved_template_vars, conn);
-    enrich_context_with_connection_refs_from_value(&mut context, &source)
-        .map_err(ApiError::from)?;
-    let rendered = render_json_template_value(&source, &mut context, &renderer)?;
+    let resolved_template_vars = resolve_runtime_vars_with_connection(template_vars, conn).await?;
+    redactor.merge(resolved_template_vars.redactor);
+    let mut context = build_json_template_context(resolved_template_vars.values, conn);
+    let rendered = render_json_template_value(&source, &mut context, &renderer, redactor).await?;
     if let Some(contexts) = preview_contexts {
         contexts.push(context);
     }

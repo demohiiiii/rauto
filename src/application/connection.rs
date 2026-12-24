@@ -47,10 +47,11 @@ pub(crate) fn manager_retry_policy(opts: &ConnectionDefaults) -> RetryPolicy {
 }
 
 #[derive(Clone)]
-pub(crate) struct EffectiveConnection {
+pub struct EffectiveConnection {
     pub(crate) engine: crate::Engine,
+    pub(crate) saved: Option<Box<crate::config::connection_store::SavedConnection>>,
     pub(crate) connection_name: Option<String>,
-    #[cfg(feature = "cli")]
+    pub(crate) keep_alive: Option<crate::domain::connection::ConnectionKeepAlive>,
     pub(crate) credential_id: Option<String>,
     pub(crate) host: String,
     pub(crate) username: String,
@@ -65,34 +66,55 @@ pub(crate) struct EffectiveConnection {
     pub(crate) device_profile: String,
     pub(crate) vars: serde_json::Value,
     pub(crate) force_autodetect: bool,
-    #[cfg(feature = "cli")]
     pub(crate) retry_policy: RetryPolicy,
+}
+
+impl EffectiveConnection {
+    pub(crate) fn execution_context(&self) -> ExecutionContext {
+        crate::device::configure_keep_alive(
+            manager_execution_context_with_security(
+                None,
+                self.ssh_security,
+                self.connect_timeout_secs,
+            ),
+            self.keep_alive,
+        )
+    }
 }
 
 pub(crate) async fn resolve_autodetect_connection(
     mut conn: EffectiveConnection,
 ) -> Result<EffectiveConnection> {
-    let request = DetectRequest::new_with_auth(
-        conn.username.clone(),
-        conn.host.clone(),
-        conn.port,
-        conn.auth.clone(),
-    )
-    .with_output_encoding(conn.output_encoding.to_text_encoding());
-    let context =
-        manager_execution_context_with_security(None, conn.ssh_security, conn.connect_timeout_secs);
-    (conn.device_profile, conn.linux_shell_flavor) =
-        crate::application::autodetect::resolve_connection_profile(
-            &conn.engine,
-            request,
-            conn.enable_password.clone(),
-            context,
-            conn.device_profile,
-            conn.linux_shell_flavor,
-            conn.force_autodetect,
-        )
-        .await?;
+    let context = conn.execution_context();
+    conn.autodetect(context).await?;
     Ok(conn)
+}
+
+impl EffectiveConnection {
+    pub(crate) async fn autodetect(&mut self, context: ExecutionContext) -> Result<()> {
+        if !crate::config::template_loader::is_autodetect_profile_name(&self.device_profile) {
+            return Ok(());
+        }
+        let request = DetectRequest::new_with_auth(
+            self.username.clone(),
+            self.host.clone(),
+            self.port,
+            self.auth.clone(),
+        )
+        .with_output_encoding(self.output_encoding.to_text_encoding());
+        (self.device_profile, self.linux_shell_flavor) =
+            crate::application::autodetect::resolve_connection_profile(
+                &self.engine,
+                request,
+                self.enable_password.clone(),
+                context,
+                self.device_profile.clone(),
+                self.linux_shell_flavor,
+                self.force_autodetect,
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

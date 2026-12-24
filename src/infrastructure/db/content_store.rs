@@ -1,641 +1,285 @@
+use crate::domain::template::StoredContent;
 use crate::infrastructure::db;
 use anyhow::Result;
-use sqlx::Row;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use sqlx::{QueryBuilder, Sqlite};
 
-pub use crate::domain::template::StoredContent;
-
-pub fn storage_path() -> PathBuf {
-    db::db_path()
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Content {
+    Command,
+    Profile,
+    Interactive,
+    TxBlock,
+    TxWorkflow,
+    Orchestration,
 }
 
-pub fn template_locator(name: &str) -> String {
-    format!(
-        "sqlite://{}#templates/{}",
-        storage_path().display(),
-        name.trim()
-    )
+#[cfg(feature = "server")]
+#[derive(sqlx::FromRow)]
+pub(crate) struct Metadata {
+    pub name: String,
+    #[sqlx(try_from = "i64")]
+    pub size_bytes: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
-pub fn custom_profile_locator(name: &str) -> String {
-    format!(
-        "sqlite://{}#device-profiles/{}",
-        storage_path().display(),
-        name.trim()
-    )
+#[derive(sqlx::FromRow)]
+struct ContentRow {
+    name: String,
+    content: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
 }
 
-pub fn interactive_template_locator(name: &str) -> String {
-    format!(
-        "sqlite://{}#interactive-templates/{}",
-        storage_path().display(),
-        name.trim()
-    )
-}
+impl Content {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Command => "command_templates",
+            Self::Profile => "custom_profiles",
+            Self::Interactive => "interactive_templates",
+            Self::TxBlock => "tx_block_templates",
+            Self::TxWorkflow => "tx_workflow_templates",
+            Self::Orchestration => "orchestration_templates",
+        }
+    }
 
-pub fn tx_block_template_locator(name: &str) -> String {
-    format!(
-        "sqlite://{}#tx-block-templates/{}",
-        storage_path().display(),
-        name.trim()
-    )
-}
-
-pub fn tx_workflow_template_locator(name: &str) -> String {
-    format!(
-        "sqlite://{}#tx-workflow-templates/{}",
-        storage_path().display(),
-        name.trim()
-    )
-}
-
-pub fn orchestration_template_locator(name: &str) -> String {
-    format!(
-        "sqlite://{}#orchestration-templates/{}",
-        storage_path().display(),
-        name.trim()
-    )
-}
-
-pub fn list_command_templates() -> Result<Vec<StoredContent>> {
-    db::run_sync(async {
-        let rows = sqlx::query(
-            "SELECT name, content, created_at_ms, updated_at_ms FROM command_templates ORDER BY name ASC",
+    pub(crate) fn locator(self, name: &str) -> String {
+        let path = match self {
+            Self::Command => "templates",
+            Self::Profile => "device-profiles",
+            Self::Interactive => "interactive-templates",
+            Self::TxBlock => "tx-block-templates",
+            Self::TxWorkflow => "tx-workflow-templates",
+            Self::Orchestration => "orchestration-templates",
+        };
+        format!(
+            "sqlite://{}#{path}/{}",
+            db::db_path().display(),
+            name.trim()
         )
+    }
+
+    fn stored(self, row: ContentRow) -> StoredContent {
+        StoredContent {
+            locator: self.locator(&row.name),
+            name: row.name,
+            content: row.content,
+            created_at_ms: row.created_at_ms,
+            updated_at_ms: row.updated_at_ms,
+        }
+    }
+
+    pub(crate) async fn names(self) -> Result<Vec<String>> {
+        Ok(QueryBuilder::<Sqlite>::new("SELECT name FROM ")
+            .push(self.table())
+            .push(" ORDER BY name ASC")
+            .build_query_scalar()
+            .fetch_all(db::pool())
+            .await?)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) async fn metadata(self) -> Result<Vec<Metadata>> {
+        Ok(QueryBuilder::<Sqlite>::new(
+            "SELECT name, length(CAST(content AS BLOB)) AS size_bytes, created_at_ms, updated_at_ms FROM ",
+        )
+        .push(self.table())
+        .push(" ORDER BY name ASC")
+        .build_query_as()
         .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let name = row.get::<String, _>("name");
-                StoredContent {
-                    locator: template_locator(&name),
-                    content: row.get("content"),
-                    created_at_ms: row.get("created_at_ms"),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    name,
-                }
-            })
-            .collect())
-    })
-}
+        .await?)
+    }
 
-#[cfg(feature = "cli")]
-pub fn list_command_template_names() -> Result<Vec<String>> {
-    Ok(list_command_templates()?
-        .into_iter()
-        .map(|item| item.name)
-        .collect())
-}
-
-pub fn load_command_template(name: &str) -> Result<Option<StoredContent>> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let row = sqlx::query(
-            "SELECT content, created_at_ms, updated_at_ms FROM command_templates WHERE name = ?",
-        )
-        .bind(&safe_name)
-        .fetch_optional(db::pool())
-        .await?;
-        Ok(row.map(|row| StoredContent {
-            name: safe_name.clone(),
-            content: row.get("content"),
-            locator: template_locator(&safe_name),
-            created_at_ms: row.get("created_at_ms"),
-            updated_at_ms: row.get("updated_at_ms"),
-        }))
-    })
-}
-
-pub fn create_command_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO command_templates (name, content, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO NOTHING
-            "#,
-        )
-        .bind(&safe_name)
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(ts_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn update_command_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            "UPDATE command_templates SET content = ?, updated_at_ms = ? WHERE name = ?",
-        )
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(&safe_name)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn delete_command_template(name: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM command_templates WHERE name = ?")
-            .bind(&safe_name)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn list_custom_profiles() -> Result<Vec<StoredContent>> {
-    db::run_sync(async {
-        let rows = sqlx::query(
-            "SELECT name, content, created_at_ms, updated_at_ms FROM custom_profiles ORDER BY name ASC",
-        )
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let name = row.get::<String, _>("name");
-                StoredContent {
-                    locator: custom_profile_locator(&name),
-                    content: row.get("content"),
-                    created_at_ms: row.get("created_at_ms"),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    name,
-                }
-            })
-            .collect())
-    })
-}
-
-pub fn list_custom_profile_names() -> Result<Vec<String>> {
-    Ok(list_custom_profiles()?
-        .into_iter()
-        .map(|item| item.name)
-        .collect())
-}
-
-pub fn load_custom_profile(name: &str) -> Result<Option<StoredContent>> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let row = sqlx::query(
-            "SELECT content, created_at_ms, updated_at_ms FROM custom_profiles WHERE name = ?",
-        )
-        .bind(&safe_name)
-        .fetch_optional(db::pool())
-        .await?;
-        Ok(row.map(|row| StoredContent {
-            name: safe_name.clone(),
-            content: row.get("content"),
-            locator: custom_profile_locator(&safe_name),
-            created_at_ms: row.get("created_at_ms"),
-            updated_at_ms: row.get("updated_at_ms"),
-        }))
-    })
-}
-
-pub fn create_custom_profile(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO custom_profiles (name, content, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO NOTHING
-            "#,
-        )
-        .bind(&safe_name)
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(ts_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn update_custom_profile(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result =
-            sqlx::query("UPDATE custom_profiles SET content = ?, updated_at_ms = ? WHERE name = ?")
-                .bind(&body)
-                .bind(ts_ms)
-                .bind(&safe_name)
-                .execute(db::pool())
+    pub(crate) async fn load(self, name: &str) -> Result<Option<StoredContent>> {
+        let row =
+            QueryBuilder::<Sqlite>::new("SELECT name, content, created_at_ms, updated_at_ms FROM ")
+                .push(self.table())
+                .push(" WHERE name = ")
+                .push_bind(name.trim())
+                .build_query_as()
+                .fetch_optional(db::pool())
                 .await?;
-        Ok(result.rows_affected() > 0)
-    })
+        Ok(row.map(|row| self.stored(row)))
+    }
+
+    pub(crate) fn load_sync(self, name: &str) -> Result<Option<StoredContent>> {
+        db::run_sync(self.load(name))
+    }
+
+    pub(crate) async fn exists(self, name: &str) -> Result<bool> {
+        Ok(QueryBuilder::<Sqlite>::new("SELECT EXISTS(SELECT 1 FROM ")
+            .push(self.table())
+            .push(" WHERE name = ")
+            .push_bind(name.trim())
+            .push(")")
+            .build_query_scalar()
+            .fetch_one(db::pool())
+            .await?)
+    }
+
+    pub(crate) async fn create(self, name: &str, content: &str) -> Result<bool> {
+        let mut query = self.insert(name, content);
+        query.push(" ON CONFLICT(name) DO NOTHING");
+        write(query).await
+    }
+
+    pub(crate) async fn upsert(self, name: &str, content: &str) -> Result<()> {
+        let mut query = self.insert(name, content);
+        query.push(" ON CONFLICT(name) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms");
+        write(query).await?;
+        Ok(())
+    }
+
+    fn insert(self, name: &str, content: &str) -> QueryBuilder<Sqlite> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut query = QueryBuilder::new("INSERT INTO ");
+        query
+            .push(self.table())
+            .push(" (name, content, created_at_ms, updated_at_ms) VALUES (")
+            .push_bind(name.trim())
+            .push(", ")
+            .push_bind(content)
+            .push(", ")
+            .push_bind(now)
+            .push(", ")
+            .push_bind(now)
+            .push(")");
+        query
+    }
+
+    pub(crate) async fn update(self, name: &str, content: &str) -> Result<bool> {
+        let mut query = QueryBuilder::new("UPDATE ");
+        query
+            .push(self.table())
+            .push(" SET content = ")
+            .push_bind(content)
+            .push(", updated_at_ms = ")
+            .push_bind(chrono::Utc::now().timestamp_millis())
+            .push(" WHERE name = ")
+            .push_bind(name.trim());
+        write(query).await
+    }
+
+    pub(crate) async fn delete(self, name: &str) -> Result<bool> {
+        let mut query = QueryBuilder::new("DELETE FROM ");
+        query
+            .push(self.table())
+            .push(" WHERE name = ")
+            .push_bind(name.trim());
+        write(query).await
+    }
 }
 
-pub fn delete_custom_profile(name: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM custom_profiles WHERE name = ?")
-            .bind(&safe_name)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
+async fn write(mut query: QueryBuilder<Sqlite>) -> Result<bool> {
+    let mut transaction = db::begin_catalog_write().await?;
+    let changed = query
+        .build()
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+    transaction.commit().await?;
+    Ok(changed == 1)
 }
 
-pub fn list_interactive_templates() -> Result<Vec<StoredContent>> {
-    db::run_sync(async {
-        let rows = sqlx::query(
-            "SELECT name, content, created_at_ms, updated_at_ms FROM interactive_templates ORDER BY name ASC",
-        )
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let name = row.get::<String, _>("name");
-                StoredContent {
-                    locator: interactive_template_locator(&name),
-                    content: row.get("content"),
-                    created_at_ms: row.get("created_at_ms"),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    name,
-                }
-            })
-            .collect())
-    })
-}
-
-#[cfg(feature = "cli")]
-pub fn list_interactive_template_names() -> Result<Vec<String>> {
-    Ok(list_interactive_templates()?
+pub(crate) async fn list_custom_profiles() -> Result<Vec<StoredContent>> {
+    let rows = sqlx::query_as::<_, ContentRow>(
+        "SELECT name, content, created_at_ms, updated_at_ms FROM custom_profiles ORDER BY name ASC",
+    )
+    .fetch_all(db::pool())
+    .await?;
+    Ok(rows
         .into_iter()
-        .map(|item| item.name)
+        .map(|row| Content::Profile.stored(row))
         .collect())
 }
 
-pub fn load_interactive_template(name: &str) -> Result<Option<StoredContent>> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let row =
-            sqlx::query("SELECT content, created_at_ms, updated_at_ms FROM interactive_templates WHERE name = ?")
-            .bind(&safe_name)
-            .fetch_optional(db::pool())
-            .await?;
-        Ok(row.map(|row| StoredContent {
-            name: safe_name.clone(),
-            content: row.get("content"),
-            locator: interactive_template_locator(&safe_name),
-            created_at_ms: row.get("created_at_ms"),
-            updated_at_ms: row.get("updated_at_ms"),
-        }))
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn create_interactive_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO interactive_templates (name, content, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO NOTHING
-            "#,
-        )
-        .bind(&safe_name)
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(ts_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
+    #[tokio::test]
+    async fn content_crud_preserves_namespaces_locators_and_byte_sizes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rauto.db");
+        let _guard = db::override_test_db_path(path.clone());
+        db::init().await?;
+        let body = "交换机\0💡\n";
+        let name = "a' OR 1=1 --";
+        for (kind, namespace) in [
+            (Content::Command, "templates"),
+            (Content::Profile, "device-profiles"),
+            (Content::Interactive, "interactive-templates"),
+            (Content::TxBlock, "tx-block-templates"),
+            (Content::TxWorkflow, "tx-workflow-templates"),
+            (Content::Orchestration, "orchestration-templates"),
+        ] {
+            assert!(!kind.update(name, body).await?);
+            assert!(kind.create("z", "other").await?);
+            assert!(kind.create(&format!(" {name} "), body).await?);
+            assert!(!kind.create(name, "replacement").await?);
+            assert!(kind.exists(name).await?);
+            assert_eq!(kind.names().await?, [name, "z"]);
+            let stored = kind.load(name).await?.unwrap();
+            assert_eq!(stored.content, body);
+            assert_eq!(
+                stored.locator,
+                format!("sqlite://{}#{namespace}/{name}", path.display())
+            );
+            #[cfg(feature = "server")]
+            {
+                let metadata = kind.metadata().await?;
+                assert_eq!(metadata[0].name, name);
+                assert_eq!(metadata[0].size_bytes, body.len() as u64);
+                assert_eq!(metadata[0].created_at_ms, stored.created_at_ms);
+                assert_eq!(metadata[0].updated_at_ms, stored.updated_at_ms);
+            }
+            assert!(kind.update(name, "edited").await?);
+            let edited = kind.load(name).await?.unwrap();
+            assert_eq!(edited.content, "edited");
+            assert_eq!(edited.created_at_ms, stored.created_at_ms);
+            assert!(kind.delete(name).await?);
+            assert!(!kind.delete(name).await?);
+            assert!(kind.load(name).await?.is_none());
+            assert_eq!(kind.names().await?, ["z"]);
+        }
+        db::close_test_db(&path).await;
+        Ok(())
+    }
 
-pub fn update_interactive_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            "UPDATE interactive_templates SET content = ?, updated_at_ms = ? WHERE name = ?",
-        )
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(&safe_name)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn delete_interactive_template(name: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM interactive_templates WHERE name = ?")
-            .bind(&safe_name)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-#[cfg(feature = "server")]
-pub fn list_tx_block_templates() -> Result<Vec<StoredContent>> {
-    db::run_sync(async {
-        let rows = sqlx::query(
-            "SELECT name, content, created_at_ms, updated_at_ms FROM tx_block_templates ORDER BY name ASC",
-        )
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let name = row.get::<String, _>("name");
-                StoredContent {
-                    locator: tx_block_template_locator(&name),
-                    content: row.get("content"),
-                    created_at_ms: row.get("created_at_ms"),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    name,
-                }
-            })
-            .collect())
-    })
-}
-
-pub fn load_tx_block_template(name: &str) -> Result<Option<StoredContent>> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let row = sqlx::query(
-            "SELECT content, created_at_ms, updated_at_ms FROM tx_block_templates WHERE name = ?",
-        )
-        .bind(&safe_name)
-        .fetch_optional(db::pool())
-        .await?;
-        Ok(row.map(|row| StoredContent {
-            name: safe_name.clone(),
-            content: row.get("content"),
-            locator: tx_block_template_locator(&safe_name),
-            created_at_ms: row.get("created_at_ms"),
-            updated_at_ms: row.get("updated_at_ms"),
-        }))
-    })
-}
-
-#[cfg(feature = "server")]
-pub fn create_tx_block_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO tx_block_templates (name, content, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO NOTHING
-            "#,
-        )
-        .bind(&safe_name)
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(ts_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-#[cfg(feature = "server")]
-pub fn update_tx_block_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            "UPDATE tx_block_templates SET content = ?, updated_at_ms = ? WHERE name = ?",
-        )
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(&safe_name)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-#[cfg(feature = "server")]
-pub fn delete_tx_block_template(name: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM tx_block_templates WHERE name = ?")
-            .bind(&safe_name)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn list_tx_workflow_templates() -> Result<Vec<StoredContent>> {
-    db::run_sync(async {
-        let rows = sqlx::query(
-            "SELECT name, content, created_at_ms, updated_at_ms FROM tx_workflow_templates ORDER BY name ASC",
-        )
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let name = row.get::<String, _>("name");
-                StoredContent {
-                    locator: tx_workflow_template_locator(&name),
-                    content: row.get("content"),
-                    created_at_ms: row.get("created_at_ms"),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    name,
-                }
-            })
-            .collect())
-    })
-}
-
-pub fn load_tx_workflow_template(name: &str) -> Result<Option<StoredContent>> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let row =
-            sqlx::query("SELECT content, created_at_ms, updated_at_ms FROM tx_workflow_templates WHERE name = ?")
-            .bind(&safe_name)
-            .fetch_optional(db::pool())
-            .await?;
-        Ok(row.map(|row| StoredContent {
-            name: safe_name.clone(),
-            content: row.get("content"),
-            locator: tx_workflow_template_locator(&safe_name),
-            created_at_ms: row.get("created_at_ms"),
-            updated_at_ms: row.get("updated_at_ms"),
-        }))
-    })
-}
-
-pub fn create_tx_workflow_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO tx_workflow_templates (name, content, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO NOTHING
-            "#,
-        )
-        .bind(&safe_name)
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(ts_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn update_tx_workflow_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            "UPDATE tx_workflow_templates SET content = ?, updated_at_ms = ? WHERE name = ?",
-        )
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(&safe_name)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn delete_tx_workflow_template(name: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM tx_workflow_templates WHERE name = ?")
-            .bind(&safe_name)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn list_orchestration_templates() -> Result<Vec<StoredContent>> {
-    db::run_sync(async {
-        let rows = sqlx::query(
-            "SELECT name, content, created_at_ms, updated_at_ms FROM orchestration_templates ORDER BY name ASC",
-        )
-        .fetch_all(db::pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let name = row.get::<String, _>("name");
-                StoredContent {
-                    locator: orchestration_template_locator(&name),
-                    content: row.get("content"),
-                    created_at_ms: row.get("created_at_ms"),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    name,
-                }
-            })
-            .collect())
-    })
-}
-
-pub fn load_orchestration_template(name: &str) -> Result<Option<StoredContent>> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let row =
-            sqlx::query("SELECT content, created_at_ms, updated_at_ms FROM orchestration_templates WHERE name = ?")
-            .bind(&safe_name)
-            .fetch_optional(db::pool())
-            .await?;
-        Ok(row.map(|row| StoredContent {
-            name: safe_name.clone(),
-            content: row.get("content"),
-            locator: orchestration_template_locator(&safe_name),
-            created_at_ms: row.get("created_at_ms"),
-            updated_at_ms: row.get("updated_at_ms"),
-        }))
-    })
-}
-
-pub fn create_orchestration_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO orchestration_templates (name, content, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO NOTHING
-            "#,
-        )
-        .bind(&safe_name)
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(ts_ms)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn update_orchestration_template(name: &str, content: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    let body = content.to_string();
-    let ts_ms = now_ms() as i64;
-    db::run_sync(async move {
-        let result = sqlx::query(
-            "UPDATE orchestration_templates SET content = ?, updated_at_ms = ? WHERE name = ?",
-        )
-        .bind(&body)
-        .bind(ts_ms)
-        .bind(&safe_name)
-        .execute(db::pool())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-pub fn delete_orchestration_template(name: &str) -> Result<bool> {
-    let safe_name = name.trim().to_string();
-    db::run_sync(async move {
-        let result = sqlx::query("DELETE FROM orchestration_templates WHERE name = ?")
-            .bind(&safe_name)
-            .execute(db::pool())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    })
-}
-
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    #[tokio::test]
+    async fn content_writes_are_atomic_and_cancel_before_acquiring_the_lock() -> Result<()> {
+        use tokio::time::{Duration, timeout};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rauto.db");
+        let _guard = db::override_test_db_path(path.clone());
+        db::init().await?;
+        let kind = Content::Profile;
+        let (first, second) =
+            tokio::try_join!(kind.create("edge", "first"), kind.create("edge", "second"))?;
+        assert_ne!(first, second);
+        let initial = kind.load("edge").await?.unwrap();
+        assert_eq!(initial.content, if first { "first" } else { "second" });
+        let lock = db::pool().begin_with("BEGIN IMMEDIATE").await?;
+        for _ in 0..6 {
+            assert!(
+                timeout(Duration::from_millis(25), kind.upsert("edge", "cancelled"))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(2), kind.names()).await??,
+            ["edge"]
+        );
+        lock.rollback().await?;
+        db::close_test_db(&path).await;
+        db::init().await?;
+        assert_eq!(kind.load("edge").await?.unwrap().content, initial.content);
+        kind.upsert("edge", "updated").await?;
+        let edited = kind.load("edge").await?.unwrap();
+        assert_eq!(edited.content, "updated");
+        assert_eq!(edited.created_at_ms, initial.created_at_ms);
+        db::close_test_db(&path).await;
+        Ok(())
+    }
 }

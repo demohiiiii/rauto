@@ -10,7 +10,7 @@ pub async fn execute_interactive(
 ) -> Result<ApiResponse<ExecuteInteractiveResponse>, ApiError> {
     let record_level = req.target.record_level;
     let conn = resolve_autodetect_connection(apply_session_retry_options(
-        state.resolve_connection(req.target.connection)?,
+        state.resolve_connection(req.target.connection).await?,
         req.retry.as_ref(),
     )?)
     .await?;
@@ -26,8 +26,13 @@ pub async fn execute_interactive(
         req.builtin_template_name.as_deref(),
         req.content.as_deref(),
         "inline_interactive",
-    )?;
-    let runtime_vars = resolve_interactive_connection_vars(&template, req.vars, &conn)?;
+    )
+    .await?;
+    let ResolvedRuntimeVars {
+        values: runtime_vars,
+        mut redactor,
+    } = resolve_interactive_connection_vars(&template, req.vars, &conn).await?;
+    redactor.include(&runtime_vars);
 
     let runtime_default_mode = resolve_interactive_runtime_default_mode(
         None,
@@ -61,7 +66,8 @@ pub async fn execute_interactive(
             .map(|command| command.command.as_str()),
         "interactive command",
     )
-    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    .await
+    .map_err(ApiError::command_policy)?;
     if interactive.steps.is_empty() {
         return Err(ApiError::bad_request("interactive command has no steps"));
     }
@@ -78,9 +84,10 @@ pub async fn execute_interactive(
         profile_default_mode,
         to_record_level(record_level),
     )
-    .await?;
+    .await?
+    .with_redactor(&redactor);
 
-    remember_connection(&state, &conn)?;
+    remember_connection(&state, &conn).await?;
     let result = client.execute_sequence(interactive).await?;
     persist_history_if_recorded(
         &conn,
@@ -89,9 +96,10 @@ pub async fn execute_interactive(
         &format!("template: {}", template.name),
         Some(effective_interactive_mode.as_str()),
         record_level,
-    );
+    )
+    .await;
 
-    let outputs: Vec<CommandResult> = result
+    let mut outputs: Vec<CommandResult> = result
         .outputs
         .into_iter()
         .enumerate()
@@ -125,6 +133,9 @@ pub async fn execute_interactive(
         })
         .collect();
 
+    for output in &mut outputs {
+        redact_command_result(output, &redactor);
+    }
     let succeeded = outputs.iter().filter(|item| item.success).count() as u64;
     let failed = outputs.len() as u64 - succeeded;
     let recording_jsonl = client.recording_jsonl()?;
@@ -170,6 +181,7 @@ pub async fn execute_interactive(
 
 struct ResolvedBatchInteractiveTarget {
     name: String,
+    redactor: Redactor,
     conn: ResolvedConnection,
     interactive: rneter::session::CommandFlow,
     interactive_commands: Vec<String>,
@@ -207,7 +219,8 @@ pub async fn execute_interactive_batch(
                 "groups": &req.groups,
                 "labels": &req.labels
             }))),
-    );
+    )
+    .await?;
 
     let result: Result<InteractiveBatchExecuteResponse, ApiError> = state
         .run_until_shutdown(async {
@@ -216,8 +229,10 @@ pub async fn execute_interactive_batch(
                 req.builtin_template_name.as_deref(),
                 req.content.as_deref(),
                 "inline_interactive",
-            )?;
-            let target_names = resolve_batch_target_names(&req.targets, &req.groups, &req.labels)?;
+            )
+            .await?;
+            let target_names =
+                resolve_batch_target_names(&req.targets, &req.groups, &req.labels).await?;
             if target_names.is_empty() {
                 return Err(ApiError::bad_request(
                     "batch interactive resolved no saved connections",
@@ -258,7 +273,8 @@ pub async fn execute_interactive_batch(
                         "template_name": template.name,
                         "target_count": resolved_targets.len()
                     }))),
-            );
+            )
+            .await;
 
             let options = BatchInteractiveOptions {
                 template_name: template.name.clone(),
@@ -349,10 +365,8 @@ pub async fn execute_interactive_batch(
             stage: "precheck",
             message_prefix: "Batch interactive command failed",
         },
-        |state, task_ctx, response| {
-            emit_task_event(
-                state,
-                task_ctx,
+        |response| {
+            vec![
                 TaskEventInput::new("completed", "Batch interactive command completed")
                     .with_stage("command")
                     .with_level(if response.result_summary.success {
@@ -366,10 +380,11 @@ pub async fn execute_interactive_batch(
                         "target_count": response.targets.len(),
                         "counts": response.result_summary.counts.as_ref()
                     }))),
-            )
+            ]
         },
         |_| None,
     )
+    .await
 }
 
 async fn resolve_batch_interactive_target(
@@ -384,13 +399,17 @@ async fn resolve_batch_interactive_target(
         ..Default::default()
     };
     let conn = resolve_autodetect_connection(apply_session_retry_options(
-        state.resolve_connection(Some(connection))?,
+        state.resolve_connection(Some(connection)).await?,
         retry,
     )?)
     .await?;
     let profile_default_mode =
         template_loader::default_profile_mode_for_connection(&conn.device_profile, &conn.username)?;
-    let runtime_vars = resolve_interactive_connection_vars(template, vars.clone(), &conn)?;
+    let ResolvedRuntimeVars {
+        values: runtime_vars,
+        mut redactor,
+    } = resolve_interactive_connection_vars(template, vars.clone(), &conn).await?;
+    redactor.include(&runtime_vars);
     let runtime_default_mode = resolve_interactive_runtime_default_mode(
         None,
         template.operation.mode.as_deref(),
@@ -421,7 +440,8 @@ async fn resolve_batch_interactive_target(
             .map(|command| command.command.as_str()),
         "batch interactive command",
     )
-    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    .await
+    .map_err(ApiError::command_policy)?;
     if interactive.steps.is_empty() {
         return Err(ApiError::bad_request("interactive command has no steps"));
     }
@@ -432,6 +452,7 @@ async fn resolve_batch_interactive_target(
         .collect::<Vec<_>>();
     Ok(ResolvedBatchInteractiveTarget {
         name: name.to_string(),
+        redactor,
         conn,
         interactive,
         interactive_commands,
@@ -471,7 +492,8 @@ async fn execute_batch_interactive_target_inner(
         target.profile_default_mode.clone(),
         to_record_level(options.record_level),
     )
-    .await?;
+    .await?
+    .with_redactor(&target.redactor);
 
     let result = client.execute_sequence(target.interactive.clone()).await?;
     persist_history_if_recorded(
@@ -481,9 +503,10 @@ async fn execute_batch_interactive_target_inner(
         &format!("template: {}", options.template_name),
         Some(target.effective_interactive_mode.as_str()),
         options.record_level,
-    );
+    )
+    .await;
 
-    let outputs: Vec<CommandResult> = result
+    let mut outputs: Vec<CommandResult> = result
         .outputs
         .into_iter()
         .enumerate()
@@ -518,6 +541,9 @@ async fn execute_batch_interactive_target_inner(
         })
         .collect();
 
+    for output in &mut outputs {
+        redact_command_result(output, &target.redactor);
+    }
     Ok(InteractiveBatchTargetResponse {
         target: target.name.clone(),
         host: target.conn.host.clone(),
@@ -536,7 +562,8 @@ pub async fn execute_upload(
     let local_path = crate::infrastructure::path_policy::resolve_upload_file(&req.local_path)?;
     let local_path_display = crate::infrastructure::path_policy::upload_file_label(&local_path);
     let conn =
-        resolve_autodetect_connection(state.resolve_connection(req.target.connection)?).await?;
+        resolve_autodetect_connection(state.resolve_connection(req.target.connection).await?)
+            .await?;
     let handler = template_loader::load_device_profile_for_connection(
         &conn.device_profile,
         conn.linux_shell_flavor,
@@ -592,7 +619,8 @@ pub async fn execute_upload(
             None,
             record_level,
             &jsonl,
-        );
+        )
+        .await;
         Some(jsonl)
     } else {
         conn.engine
@@ -601,7 +629,7 @@ pub async fn execute_upload(
             .await?;
         None
     };
-    remember_connection(&state, &conn)?;
+    remember_connection(&state, &conn).await?;
 
     let local_path_str = local_path_display;
     let remote_path = req.remote_path.trim().to_string();

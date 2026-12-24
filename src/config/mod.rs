@@ -1,30 +1,24 @@
+pub(crate) use crate::infrastructure::db::{
+    autodetect_cache, command_blacklist, config_command_store, content_store,
+    custom_show_object_store, custom_textfsm_store, device_credential_store,
+    device_discovery_store, history_store, inventory_store, task_store,
+};
+
 #[cfg(all(feature = "cli", feature = "server"))]
 pub mod app_config;
-pub mod autodetect_cache;
-pub mod backup;
-pub mod command_blacklist;
 pub mod config_catalog;
-pub mod config_command_store;
 pub mod connection_import;
 pub mod connection_resolver;
 pub mod connection_store;
-pub mod content_store;
-pub mod custom_show_object_store;
-pub mod custom_textfsm_store;
 pub mod device_credential_import;
-pub mod device_credential_store;
-pub mod device_discovery_store;
 pub mod device_profile;
-pub mod history_store;
 pub mod interactive_template;
 pub mod interactive_vars;
-pub mod inventory_store;
 pub mod linux_shell;
 pub mod paths;
 pub mod session_recording;
 pub mod show_catalog;
 pub mod ssh_security;
-pub mod task_store;
 pub mod template_connection_refs;
 pub mod template_loader;
 pub mod textfsm;

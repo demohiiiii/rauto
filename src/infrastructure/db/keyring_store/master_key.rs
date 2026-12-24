@@ -6,9 +6,7 @@ use futures_util::TryStreamExt;
 use keyring_core::Entry;
 use rand::{TryRng, rngs::SysRng};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
@@ -107,6 +105,28 @@ enum Evidence {
     Mismatch,
 }
 
+async fn verification_marker(connection: &mut SqliteConnection) -> KeyResult<Option<String>> {
+    sqlx::query_scalar("SELECT ciphertext FROM master_key_verification WHERE singleton = 1")
+        .fetch_optional(connection)
+        .await
+        .map_err(history_error)
+}
+
+pub(crate) async fn validate_restored_key(
+    connection: &mut SqliteConnection,
+    database: &Path,
+) -> KeyResult<()> {
+    let path = database.with_file_name("keys").join("master.key");
+    let Some(key) = backend::read_file(&path)? else {
+        return Ok(());
+    };
+    let marker = verification_marker(connection).await?;
+    match evidence(connection, marker.as_deref(), Some(&key)).await? {
+        Evidence::Mismatch => Err(MasterKeyError::new("file", KeyIssue::Mismatch)),
+        Evidence::Empty | Evidence::Verified | Evidence::Partial => Ok(()),
+    }
+}
+
 async fn evidence(
     connection: &mut SqliteConnection,
     marker: Option<&str>,
@@ -167,11 +187,7 @@ pub(super) async fn initialize(
     let mut connection = SqliteConnection::connect_with(&options)
         .await
         .map_err(history_error)?;
-    let marker: Option<String> =
-        sqlx::query_scalar("SELECT ciphertext FROM master_key_verification WHERE singleton = 1")
-            .fetch_optional(&mut connection)
-            .await
-            .map_err(history_error)?;
+    let marker = verification_marker(&mut connection).await?;
     let file_key = file.as_ref().ok().copied().flatten();
     let file_evidence = evidence(&mut connection, marker.as_deref(), file_key.as_ref()).await?;
     if let Some(key) = file_key

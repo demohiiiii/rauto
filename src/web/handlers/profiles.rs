@@ -1,5 +1,5 @@
 use crate::application::storage;
-use crate::config::content_store;
+use crate::config::content_store::Content;
 use crate::config::device_profile::DeviceProfile;
 use crate::config::template_loader;
 use crate::web::error::ApiError;
@@ -17,7 +17,9 @@ pub async fn list_profiles(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<String>>, ApiError> {
     let _ = state;
-    let profiles = crate::config::template_loader::list_available_profiles()?;
+    let profiles = template_loader::list_available_profiles()
+        .await
+        .map_err(storage::content_error)?;
     Ok(Json(profiles))
 }
 
@@ -25,7 +27,7 @@ pub async fn profiles_overview(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DeviceProfilesOverview>, ApiError> {
     let _ = state;
-    let custom = storage::list_custom_profiles()?;
+    let custom = storage::list_custom_profiles().await?;
     Ok(Json(DeviceProfilesOverview {
         builtins: storage::builtin_profiles(),
         custom,
@@ -53,7 +55,10 @@ pub async fn get_custom_profile(
     Path(name): Path<String>,
 ) -> Result<Json<CustomProfileDetail>, ApiError> {
     let safe_name = storage::safe_profile_name(&name)?;
-    let Some(stored) = content_store::load_custom_profile(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::Profile
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request("custom profile not found"));
     };
@@ -70,12 +75,11 @@ pub async fn create_or_update_custom_profile(
     Json(req): Json<UpsertCustomProfileRequest>,
 ) -> Result<Json<CustomProfileDetail>, ApiError> {
     let safe_name = storage::safe_profile_name(&name)?;
-    let updated =
-        content_store::update_custom_profile(&safe_name, &req.content).map_err(ApiError::from)?;
-    if !updated {
-        content_store::create_custom_profile(&safe_name, &req.content).map_err(ApiError::from)?;
-    }
-    let locator = content_store::custom_profile_locator(&safe_name);
+    Content::Profile
+        .upsert(&safe_name, &req.content)
+        .await
+        .map_err(storage::content_error)?;
+    let locator = Content::Profile.locator(&safe_name);
     Ok(Json(CustomProfileDetail {
         name: safe_name,
         path: locator,
@@ -88,7 +92,10 @@ pub async fn get_custom_profile_form(
     Path(name): Path<String>,
 ) -> Result<Json<DeviceProfile>, ApiError> {
     let safe_name = storage::safe_profile_name(&name)?;
-    let Some(stored) = content_store::load_custom_profile(&safe_name).map_err(ApiError::from)?
+    let Some(stored) = Content::Profile
+        .load(&safe_name)
+        .await
+        .map_err(storage::content_error)?
     else {
         return Err(ApiError::bad_request("custom profile not found"));
     };
@@ -105,12 +112,11 @@ pub async fn upsert_custom_profile_form(
     let safe_name = storage::safe_profile_name(&name)?;
     profile.name = safe_name.clone();
     let toml_content = toml::to_string_pretty(&profile).map_err(ApiError::from)?;
-    let updated =
-        content_store::update_custom_profile(&safe_name, &toml_content).map_err(ApiError::from)?;
-    if !updated {
-        content_store::create_custom_profile(&safe_name, &toml_content).map_err(ApiError::from)?;
-    }
-    let locator = content_store::custom_profile_locator(&safe_name);
+    Content::Profile
+        .upsert(&safe_name, &toml_content)
+        .await
+        .map_err(storage::content_error)?;
+    let locator = Content::Profile.locator(&safe_name);
     Ok(Json(CustomProfileDetail {
         name: safe_name,
         path: locator,
@@ -123,7 +129,10 @@ pub async fn delete_custom_profile(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let safe_name = storage::safe_profile_name(&name)?;
-    content_store::delete_custom_profile(&safe_name).map_err(ApiError::from)?;
+    Content::Profile
+        .delete(&safe_name)
+        .await
+        .map_err(storage::content_error)?;
     Ok(Json(json!({"ok": true})))
 }
 
