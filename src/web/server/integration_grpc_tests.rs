@@ -492,27 +492,9 @@ async fn integration_grpc_has_no_management_execution_or_backup_routes() -> anyh
 #[tokio::test]
 async fn integration_grpc_projects_only_metadata_and_redacts_failures_and_logs()
 -> anyhow::Result<()> {
-    const AUDIT_HOME: &str = "RAUTO_GRPC_AUDIT_TEST_HOME";
-    if std::env::var_os(AUDIT_HOME).is_none() {
-        let home = tempfile::tempdir()?;
-        let test = std::thread::current().name().unwrap().to_owned();
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", &test])
-            .env(AUDIT_HOME, home.path())
-            .env("RAUTO_HOME", home.path())
-            .output()?;
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "isolated gRPC audit test failed"
-        );
+    let Some(mut logs) = super::isolated_audit_log()? else {
         return Ok(());
-    }
-    let mut logs = tempfile::tempfile()?;
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(logs.try_clone()?)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)?;
+    };
     let mut service = Service::start(Some(config())).await?;
     let client = &mut service.client;
     sqlx::raw_sql(r#"

@@ -1,6 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rand::{TryRng, rngs::SysRng};
@@ -119,20 +119,28 @@ pub(crate) async fn load_secret(secret_ref: Option<&str>) -> Result<Option<Strin
     Ok(Some(decrypt_secret_with_key(stored, &key)?))
 }
 
-fn decrypt_secret_with_key(stored: &str, key: &Key) -> Result<String> {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DecryptError {
+    #[error("unsupported secret format")]
+    UnsupportedFormat,
+    #[error("cannot decrypt secret")]
+    Unreadable,
+}
+
+fn decrypt_secret_with_key(stored: &str, key: &Key) -> Result<String, DecryptError> {
     let encoded = stored
         .strip_prefix(SECRET_FORMAT_PREFIX)
-        .ok_or_else(|| anyhow!("unsupported secret format"))?;
+        .ok_or(DecryptError::UnsupportedFormat)?;
     let payload = BASE64_STANDARD
         .decode(encoded)
-        .map_err(|_| anyhow!("invalid encrypted secret"))?;
+        .map_err(|_| DecryptError::Unreadable)?;
     let (nonce, ciphertext) = payload
         .split_at_checked(NONCE_LEN)
-        .ok_or_else(|| anyhow!("invalid encrypted secret length"))?;
+        .ok_or(DecryptError::Unreadable)?;
     let cipher = Aes256Gcm::new(key.into());
-    let nonce = Nonce::try_from(nonce).map_err(|_| anyhow!("invalid nonce"))?;
+    let nonce = Nonce::try_from(nonce).map_err(|_| DecryptError::Unreadable)?;
     let plaintext = cipher
         .decrypt(&nonce, ciphertext)
-        .map_err(|_| anyhow!("cannot decrypt secret"))?;
-    String::from_utf8(plaintext).map_err(|_| anyhow!("invalid secret text"))
+        .map_err(|_| DecryptError::Unreadable)?;
+    String::from_utf8(plaintext).map_err(|_| DecryptError::Unreadable)
 }

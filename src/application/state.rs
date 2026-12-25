@@ -24,6 +24,10 @@ use tokio::task::JoinHandle;
 #[derive(Clone)]
 pub struct AppState {
     pub defaults: ConnectionDefaults,
+    #[cfg(feature = "server")]
+    pub(crate) bastion: super::bastion::Bastion,
+    #[cfg(feature = "server")]
+    pub(crate) credential_exports: Option<Arc<tokio::sync::Semaphore>>,
     pub(crate) connection_overrides: Option<ConnectionRequest>,
     #[cfg(feature = "agent")]
     pub api_token: Option<String>,
@@ -69,8 +73,26 @@ pub fn current_agent_name(state: &AppState) -> String {
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(defaults: ConnectionDefaults) -> Arc<Self> {
         Arc::new(Self::local(defaults))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn for_web(
+        defaults: ConnectionDefaults,
+        bastion: crate::BastionOptions,
+        allow_credential_secret_export: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            bastion: super::bastion::Bastion::new(bastion),
+            credential_exports: allow_credential_secret_export.then(|| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    super::inventory_sync::export::MAX_CONCURRENT_EXPORTS,
+                ))
+            }),
+            ..Self::local(defaults)
+        })
     }
 
     #[cfg(feature = "agent")]
@@ -90,6 +112,10 @@ impl AppState {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             defaults,
+            #[cfg(feature = "server")]
+            bastion: super::bastion::Bastion::new(Default::default()),
+            #[cfg(feature = "server")]
+            credential_exports: None,
             connection_overrides: None,
             #[cfg(feature = "agent")]
             registrar: None,

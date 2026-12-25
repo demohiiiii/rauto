@@ -1848,7 +1848,7 @@ fn service_shutdown_closes_only_its_own_pool() {
             "test".into(),
             defaults,
             None,
-            None,
+            Default::default(),
             &lock,
             std::future::ready(()),
         )

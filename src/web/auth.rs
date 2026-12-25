@@ -34,6 +34,22 @@ pub struct WebAuth {
 struct WebSession {
     expires: Instant,
     inventory_access: InventoryAccess,
+    lifetime: tokio::sync::watch::Sender<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionLifetime {
+    expires: Instant,
+    revoked: tokio::sync::watch::Receiver<()>,
+}
+
+impl SessionLifetime {
+    pub(crate) async fn ended(mut self) {
+        tokio::select! {
+            _ = self.revoked.changed() => (),
+            _ = tokio::time::sleep_until(self.expires.into()) => (),
+        }
+    }
 }
 
 impl WebAuth {
@@ -60,25 +76,36 @@ impl WebAuth {
             WebSession {
                 expires: Instant::now() + WEB_SESSION_TTL,
                 inventory_access: InventoryAccess::WebManager,
+                lifetime: tokio::sync::watch::Sender::new(()),
             },
         );
         token
     }
 
     fn is_authenticated(&self, headers: &HeaderMap) -> bool {
-        self.inventory_access(headers).is_some()
+        self.session(headers).is_some()
     }
 
-    fn inventory_access(&self, headers: &HeaderMap) -> Option<InventoryAccess> {
+    fn session(&self, headers: &HeaderMap) -> Option<(InventoryAccess, SessionLifetime)> {
         let token = session_cookie(headers)?;
         let mut sessions = self.sessions();
         remove_expired_sessions(&mut sessions);
-        sessions.get(token).map(|session| session.inventory_access)
+        let session = sessions.get(token)?;
+        Some((
+            session.inventory_access,
+            SessionLifetime {
+                expires: session.expires,
+                revoked: session.lifetime.subscribe(),
+            },
+        ))
     }
 
     #[cfg(test)]
     pub(crate) fn restrict_inventory(&self, token: &str) {
-        self.sessions().get_mut(token).unwrap().inventory_access = InventoryAccess::InventoryOnly;
+        let mut sessions = self.sessions();
+        let session = sessions.get_mut(token).unwrap();
+        session.inventory_access = InventoryAccess::InventoryOnly;
+        session.lifetime.send_replace(());
     }
 
     fn revoke_session(&self, headers: &HeaderMap) {
@@ -191,8 +218,9 @@ pub async fn web_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Some(access) = auth.inventory_access(request.headers()) {
+    if let Some((access, lifetime)) = auth.session(request.headers()) {
         request.extensions_mut().insert(access);
+        request.extensions_mut().insert(lifetime);
         if let Some(token) = session_cookie(request.headers()) {
             let subject = WebSubject(Sha256::digest(token.as_bytes()).into());
             request.extensions_mut().insert(subject);

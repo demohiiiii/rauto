@@ -194,6 +194,84 @@ fn connection_identity(row: &SqliteRow) -> Result<String> {
 }
 
 #[cfg(feature = "server")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct TerminalLogin {
+    pub id: String,
+    pub revision: i64,
+    pub username: String,
+}
+
+#[cfg(feature = "server")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct BastionTarget {
+    pub id: String,
+    pub revision: i64,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub timeout: Option<u64>,
+    pub security: Option<crate::domain::connection::SshSecurityProfile>,
+    pub login: Option<TerminalLogin>,
+}
+
+#[cfg(feature = "server")]
+pub(crate) async fn bastion_target(
+    connection: &mut SqliteConnection,
+    id: &str,
+    include_login: bool,
+) -> Result<Option<BastionTarget>> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT c.connection_id, c.revision, c.name, c.host, c.port, c.enabled, c.connect_timeout_secs, c.ssh_security",
+    );
+    if include_login {
+        query.push(
+            ", d.id AS credential_id, d.revision AS credential_revision, d.username
+                    FROM connections c LEFT JOIN device_credentials d ON d.id = c.credential_id",
+        );
+    } else {
+        query.push(" FROM connections c");
+    }
+    let Some(row) = query
+        .push(" WHERE c.enabled = 1 AND c.connection_id = ")
+        .push_bind(id)
+        .build()
+        .fetch_optional(connection)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (Some(host), Some(port), true) = endpoint(&row)? else {
+        return Ok(None);
+    };
+    let timeout = row
+        .try_get::<Option<i64>, _>("connect_timeout_secs")?
+        .map(u64::try_from)
+        .transpose()?;
+    crate::domain::connection::validate_persisted_connect_timeout(timeout)?;
+    Ok(Some(BastionTarget {
+        id: connection_identity(&row)?,
+        revision: row.try_get("revision")?,
+        name: row.try_get("name")?,
+        host,
+        port,
+        timeout,
+        security: row
+            .try_get::<Option<&str>, _>("ssh_security")?
+            .map(super::connection_store::helpers::parse_ssh_security_profile)
+            .transpose()?,
+        login: if include_login && let Some(id) = row.try_get("credential_id")? {
+            Some(TerminalLogin {
+                id,
+                revision: row.try_get("credential_revision")?,
+                username: row.try_get("username")?,
+            })
+        } else {
+            None
+        },
+    }))
+}
+
+#[cfg(feature = "server")]
 pub async fn items(
     connection: &mut SqliteConnection,
     after: Option<&str>,

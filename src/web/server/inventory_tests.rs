@@ -18,6 +18,8 @@ const BINDINGS: &str = "/api/integrations/v1/connections?include=credentials";
 const CREDENTIALS: &str = "/api/integrations/v1/credentials";
 const CREDENTIAL_EXPORT: &str = "/api/integrations/v1/credentials/export";
 
+mod credential_export;
+
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/inventory-v1.json")).unwrap()
 }

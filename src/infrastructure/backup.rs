@@ -17,10 +17,18 @@ const STAGING_PREFIX: &str = ".rauto-backup-stage-";
 const FILE_KEY: &str = "keys/master.key";
 
 fn reserved(path: &Path) -> bool {
-    matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("backups" | "runtime.lock" | "runtime.json" | "master-key.lock")
-    ) || is_staging(path)
+    const RESERVED: &[&str] = &[
+        "backups",
+        "runtime.lock",
+        "runtime.json",
+        "master-key.lock",
+        "bastion_known_hosts",
+    ];
+    path.file_name().is_some_and(|name| {
+        RESERVED
+            .iter()
+            .any(|entry| name.eq_ignore_ascii_case(std::ffi::OsStr::new(entry)))
+    }) || is_staging(path)
 }
 
 fn is_staging(path: &Path) -> bool {
@@ -446,6 +454,25 @@ mod tests {
     use super::{backup_path_by_name_in, unpack_archive};
 
     #[test]
+    fn restore_ignores_case_variants_of_local_trust_files() -> anyhow::Result<()> {
+        for replace in [false, true] {
+            let source = tempfile::tempdir()?;
+            let target = tempfile::tempdir()?;
+            let alias = "BASTION_Known_Hosts";
+            fs::write(source.path().join(alias), "foreign trust")?;
+            fs::write(target.path().join("bastion_known_hosts"), "local trust")?;
+            super::install_restore(source.path(), target.path(), replace)?;
+            assert_eq!(
+                fs::read_to_string(target.path().join("bastion_known_hosts"))?,
+                "local trust"
+            );
+            assert_eq!(fs::read_dir(target.path())?.count(), 1);
+            assert!(source.path().join(alias).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restore_preserves_the_live_lock_inode_and_does_not_import_runtime_tokens() {
         let root = test_root();
         let archive = root.join("archive");
@@ -455,6 +482,8 @@ mod tests {
         std::fs::write(archive.join("runtime.lock"), "old lock").unwrap();
         std::fs::write(archive.join("master-key.lock"), "old lock").unwrap();
         std::fs::write(target.join("master-key.lock"), "current lock").unwrap();
+        std::fs::write(archive.join("bastion_known_hosts"), "foreign trust").unwrap();
+        std::fs::write(target.join("bastion_known_hosts"), "local trust").unwrap();
         std::fs::write(archive.join("runtime.json"), "old instance").unwrap();
         std::fs::write(archive.join("data"), "restored data").unwrap();
         std::fs::write(target.join("runtime.json"), "current instance").unwrap();
@@ -468,6 +497,10 @@ mod tests {
             .unwrap();
         lock.lock().unwrap();
         super::install_restore(&archive, &target, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("bastion_known_hosts")).unwrap(),
+            "local trust"
+        );
         assert_eq!(
             std::fs::read_to_string(target.join("master-key.lock")).unwrap(),
             "current lock"

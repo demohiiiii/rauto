@@ -1,3 +1,4 @@
+use crate::application::inventory_sync::export::{self, ExportError};
 use crate::application::inventory_sync::{self, InventoryAccess, Listing, Resource, SyncError};
 use crate::application::state::AppState;
 use crate::application::workflow_plans::{self, PlanError};
@@ -5,20 +6,23 @@ use crate::application::workflow_runs::{self, RunError, SnapshotSaveError};
 use crate::domain::task::workflow::WorkflowStatus;
 use crate::infrastructure::db::inventory_catalog::InventoryReadIssue;
 use crate::interfaces::api::models::integrations::{
-    CapabilityQuery, ConnectionQuery, IntegrationError, PageQuery, PlanRequest, SubmitRequest,
-    TaskQuery, WorkflowDetail, WorkflowSummary,
+    CapabilityQuery, ConnectionQuery, CredentialExportRequest, IntegrationError, PageQuery,
+    PlanRequest, SubmitRequest, TaskQuery, WorkflowDetail, WorkflowSummary,
 };
-use crate::web::auth::WebSubject;
+use crate::web::auth::{SessionLifetime, WebSubject};
 use axum::{
     Extension, Json,
     extract::{
-        Path, Query, State,
+        FromRequest, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use std::sync::Arc;
+
+pub(crate) mod bastion;
+mod export_body;
 
 fn error(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
     let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
@@ -49,6 +53,8 @@ pub fn unauthorized(path: &str) -> Response {
         "/api/integrations/v1/connections" => "connections",
         "/api/integrations/v1/credentials" => "credentials",
         "/api/integrations/v1/credentials/export" => "credential_export",
+        path if path.starts_with("/api/integrations/v1/terminals/") => "terminal_proxy",
+        path if path.starts_with("/api/integrations/v1/tunnels/") => "connection_tunnel",
         _ => "workflows",
     };
     let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
@@ -91,11 +97,20 @@ fn sync_response<Payload: serde::Serialize>(
 }
 
 pub async fn capabilities(
+    State(state): State<Arc<AppState>>,
     Extension(access): Extension<InventoryAccess>,
     query: Result<Query<CapabilityQuery>, QueryRejection>,
 ) -> Response {
     let result = match query {
-        Ok(Query(query)) => inventory_sync::capabilities(access, query.include).await,
+        Ok(Query(query)) => {
+            inventory_sync::capabilities(
+                access,
+                query.include,
+                &state.bastion.options,
+                state.credential_exports.is_some(),
+            )
+            .await
+        }
         Err(_) => Err(SyncError::InvalidQuery),
     };
     sync_response("capabilities", result)
@@ -136,15 +151,125 @@ pub async fn credentials(
     sync_response("credentials", result)
 }
 
-pub async fn deny_credential_export() -> Response {
+pub(crate) async fn export_credentials(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<InventoryAccess>,
+    Extension(lifetime): Extension<SessionLifetime>,
+    request: Request,
+) -> Response {
     let trace_id = format!("trace_{}", crate::infrastructure::runtime::new_id());
-    tracing::info!(%trace_id, resource = "credential_export", code = "forbidden", "integration request failed");
-    error_response(
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        "Credential export is disabled",
-        trace_id,
-    )
+    let Some(slots) = state.credential_exports.as_ref().filter(|_| {
+        access == InventoryAccess::WebManager && !request.headers().contains_key(header::ORIGIN)
+    }) else {
+        tracing::info!(%trace_id, resource = "credential_export", code = "forbidden", "integration request failed");
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Credential export is disabled",
+            trace_id,
+        );
+    };
+    let operation = async {
+        let Json(input) = Json::<CredentialExportRequest>::from_request(request, &())
+            .await
+            .map_err(|_| ExportError::Invalid)?;
+        let permit = slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ExportError::Busy)?;
+        let snapshot = export::export(input).await?;
+        tokio::task::spawn_blocking(move || {
+            let body = export_body::encode(&snapshot, permit)?;
+            let ids = snapshot
+                .items
+                .iter()
+                .map(|item| item.credential_id.clone())
+                .collect::<Vec<_>>();
+            Ok::<_, ExportError>((body, ids))
+        })
+        .await
+        .map_err(|_| ExportError::Storage)?
+    };
+    let result = tokio::select! {
+        biased;
+        _ = lifetime.ended() => return unauthorized("/api/integrations/v1/credentials/export"),
+        result = operation => result,
+    };
+    match result {
+        Ok((body, credential_ids)) => {
+            tracing::info!(%trace_id, resource = "credential_export", count = credential_ids.len(), ?credential_ids, "credential export authorized");
+            (
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::PRAGMA, "no-cache"),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        Err(failure) => export_error(failure, trace_id),
+    }
+}
+
+fn export_error(failure: ExportError, trace_id: String) -> Response {
+    let (status, code, message) = match failure {
+        ExportError::TooLarge => (
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "Credential batch exceeds 8 MiB; request fewer credentials",
+        ),
+        ExportError::Busy => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_exports",
+            "Credential export busy; retry later",
+        ),
+        ExportError::Invalid => (
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "Invalid credential selection; request at most 200 credentials",
+        ),
+        ExportError::Missing => (
+            StatusCode::NOT_FOUND,
+            "credential_not_found",
+            "Credential not found",
+        ),
+        ExportError::Changed => (
+            StatusCode::CONFLICT,
+            "snapshot_changed",
+            "Credential catalog changed; refresh and retry",
+        ),
+        failure => {
+            match failure {
+                ExportError::Key {
+                    credential_id,
+                    field,
+                    source,
+                } => {
+                    tracing::error!(%trace_id, %credential_id, %field, resource = "credential_export", stage = "master_key", backend = source.backend,
+                    error_kind = %source.issue, retryable = source.retryable(), os_status = source.os_status, "credential export failed")
+                }
+                ExportError::Decryption {
+                    credential_id,
+                    field,
+                    kind,
+                } => {
+                    tracing::error!(%trace_id, %credential_id, %field, resource = "credential_export", stage = "decryption", error_kind = kind, "credential export failed")
+                }
+                _ => {
+                    tracing::error!(%trace_id, resource = "credential_export", stage = "storage", error_kind = "read_failed", "credential export failed")
+                }
+            }
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "credential_secret_read_failed",
+                "Cannot read device credentials",
+                trace_id,
+            );
+        }
+    };
+    tracing::info!(%trace_id, resource = "credential_export", code, "integration request failed");
+    error_response(status, code, message, trace_id)
 }
 
 impl IntoResponse for PlanError {

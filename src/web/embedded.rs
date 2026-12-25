@@ -7,10 +7,17 @@ use tokio::net::TcpListener;
 use tokio::runtime::RuntimeFlavor;
 use tokio::sync::oneshot;
 
+/// Optional capabilities for [`serve_with_options`]. All are disabled by default.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct ServeOptions {
+    /// Enable the configured gRPC integration endpoints.
     pub integration_grpc: Option<crate::IntegrationGrpcConfig>,
+    /// Allow Web managers to export all plaintext device secrets, including unbound credentials.
+    /// Enable only on a trusted local connection or behind a trusted HTTPS gateway.
+    pub allow_credential_secret_export: bool,
+    /// SSH terminal and TCP tunnel policies for native Web clients.
+    pub bastion: crate::BastionOptions,
 }
 
 /// Startup and runtime failures of the embedded API service.
@@ -91,7 +98,7 @@ pub async fn serve_with_options(
             password,
             ConnectionDefaults::default(),
             None,
-            options.integration_grpc,
+            options,
             &lock,
             stopped,
         )

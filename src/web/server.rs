@@ -92,13 +92,22 @@ pub(crate) async fn run_web_server(
     password: String,
     defaults: ConnectionDefaults,
     netfact_sink: Option<Sink>,
-    integration_grpc: Option<crate::IntegrationGrpcConfig>,
+    options: crate::ServeOptions,
     runtime_lock: &RuntimeLock,
     shutdown: impl Future + Send + 'static,
 ) -> Result<()> {
-    let state = AppState::new(defaults);
+    if options.allow_credential_secret_export {
+        tracing::warn!(
+            "Credential secret export enabled: Web managers can download all device secrets. Use HTTPS or a trusted local connection."
+        );
+    }
+    let state = AppState::for_web(
+        defaults,
+        options.bastion,
+        options.allow_credential_secret_export,
+    );
     crate::application::workflow_runs::recover().await?;
-    let app = build_web_app(Arc::clone(&state), &password, integration_grpc);
+    let app = build_web_app(Arc::clone(&state), &password, options.integration_grpc);
     let worker = crate::application::workflow_runs::run(Arc::clone(&state));
     lifecycle::serve(
         listener,
@@ -194,9 +203,11 @@ fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
         )
         .route(
             "/api/integrations/v1/credentials/export",
-            post(integrations::deny_credential_export),
+            post(integrations::export_credentials)
+                .layer(axum::extract::DefaultBodyLimit::max(65536)),
         )
         .merge(workflow_routes())
+        .merge(integrations::bastion::routes())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             web_auth_middleware,
@@ -703,6 +714,8 @@ async fn disable_cache(req: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
+mod bastion_tests;
+#[cfg(test)]
 mod integration_grpc_tests;
 #[cfg(test)]
 mod inventory_tests;
@@ -712,6 +725,32 @@ mod workflow_plan_tests;
 
 #[cfg(test)]
 mod rneter_integration_tests;
+
+#[cfg(test)]
+fn isolated_audit_log() -> anyhow::Result<Option<std::fs::File>> {
+    const MARKER: &str = "RAUTO_ISOLATED_AUDIT_TEST";
+    let test = std::thread::current().name().unwrap().to_owned();
+    if std::env::var(MARKER).as_deref() != Ok(&test) {
+        let home = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &test])
+            .env(MARKER, &test)
+            .env("RAUTO_HOME", home.path())
+            .output()?;
+        anyhow::ensure!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated audit test failed: {test}"
+        );
+        return Ok(None);
+    }
+    let logs = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(logs.try_clone()?)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)?;
+    Ok(Some(logs))
+}
 
 #[cfg(test)]
 mod tests {

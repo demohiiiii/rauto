@@ -24,6 +24,7 @@ fn live_backups_include_committed_wal_data_and_never_archive_the_output() -> Res
     let database = db::db_path();
     let root = database.parent().unwrap();
     let output = root.join("uploads/report.tar.gz");
+    fs::write(root.join("Bastion_Known_Hosts"), "local trust")?;
     let restored = tempfile::tempdir()?;
     assert!(create_in(root, Some(&root.join("keys/master.key"))).is_err());
     assert!(!root.join("keys/master.key").exists());
@@ -53,6 +54,7 @@ fn live_backups_include_committed_wal_data_and_never_archive_the_output() -> Res
         .collect::<Result<Vec<_>>>()?;
     assert!(names.contains(&"rauto-data/rauto.db".into()));
     for path in names {
+        assert!(!path.ends_with("Bastion_Known_Hosts"));
         assert!(!path.ends_with("report.tar.gz"));
         assert!(!path.to_string_lossy().contains(super::STAGING_PREFIX));
         assert!(!super::SIDECARS.iter().any(|name| path.ends_with(name)));

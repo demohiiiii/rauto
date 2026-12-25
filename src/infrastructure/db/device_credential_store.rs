@@ -236,6 +236,131 @@ pub(crate) async fn resolve_credential(id: &str) -> Result<ResolvedDeviceCredent
         .map_err(|error| CredentialError::classify(error).into())
 }
 
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub(crate) enum SecretField {
+    #[error("login_secret")]
+    Login,
+    #[error("enable_secret")]
+    Enable,
+    #[error("auth_metadata")]
+    Metadata,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AuthDataError {
+    #[error("invalid stored SSH auth metadata")]
+    Metadata,
+    #[error("invalid stored SSH auth data")]
+    Secret,
+    #[error("missing login password")]
+    MissingPassword,
+}
+
+#[cfg(feature = "server")]
+pub(crate) struct ExportRecord(SqliteRow);
+
+#[cfg(feature = "server")]
+impl ExportRecord {
+    pub(crate) fn id(&self) -> Result<String> {
+        Ok(self.0.try_get("id")?)
+    }
+
+    pub(crate) async fn resolve(self) -> Result<(i64, DeviceCredentialInput)> {
+        use anyhow::Context;
+
+        let row = self.0;
+        let revision = row.try_get("revision")?;
+        let mut input = DeviceCredentialInput {
+            name: row.try_get("name")?,
+            username: row.try_get("username")?,
+            auth_type: stored_auth_type(&row)?,
+            enable_enabled: row.try_get("enable_enabled")?,
+            ..Default::default()
+        };
+        let metadata = parse_auth_metadata(row.try_get("auth_metadata_json")?)
+            .context(SecretField::Metadata)?;
+        let stored = zeroize::Zeroizing::new(
+            keyring_store::load_secret(Some(row.try_get("password_ref")?))
+                .await
+                .context(SecretField::Login)?,
+        );
+        let mut enable = zeroize::Zeroizing::new(if input.enable_enabled {
+            keyring_store::load_secret(row.try_get("enable_password_ref")?)
+                .await
+                .context(SecretField::Enable)?
+        } else {
+            None
+        });
+        decode_login(&mut input, metadata, stored.as_deref())?;
+        input.enable_password = enable.take();
+        Ok((revision, input))
+    }
+}
+
+#[cfg(feature = "server")]
+fn export_query(columns: &'static str, ids: &[String], limit: u16) -> Result<QueryBuilder<Sqlite>> {
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+    query.push(columns).push(" FROM device_credentials");
+    if !ids.is_empty() {
+        query
+            .push(" WHERE id IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(ids)?)
+            .push("))");
+    }
+    query.push(" ORDER BY id LIMIT ").push_bind(limit);
+    Ok(query)
+}
+
+#[cfg(feature = "server")]
+pub(crate) async fn export_selection(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    ids: &[String],
+    limit: u16,
+    byte_limit: usize,
+) -> Result<Option<Vec<ExportRecord>>> {
+    let sizes = export_query(
+        "length(CAST(id AS BLOB)) + length(CAST(name AS BLOB)) + length(CAST(username AS BLOB))
+         + length(CAST(auth_type AS BLOB)) + length(CAST(auth_metadata_json AS BLOB))
+         + length(CAST(password_ref AS BLOB)) + coalesce(length(CAST(enable_password_ref AS BLOB)), 0)",
+        ids,
+        limit,
+    )?
+    .build_query_scalar::<i64>()
+    .fetch_all(&mut **transaction)
+    .await?;
+    if sizes.iter().sum::<i64>() > i64::try_from(byte_limit)? {
+        return Ok(None);
+    }
+    let records = export_query(
+        "id, revision, name, username, auth_type, auth_metadata_json, password_ref,
+         enable_enabled, enable_password_ref",
+        ids,
+        limit,
+    )?
+    .build()
+    .fetch_all(&mut **transaction)
+    .await?
+    .into_iter()
+    .map(ExportRecord)
+    .collect();
+    Ok(Some(records))
+}
+
+#[cfg(feature = "server")]
+pub(crate) async fn terminal_auth(
+    login: &super::inventory_catalog::TerminalLogin,
+) -> Result<Option<SshAuthMethod>> {
+    let Some(row) = sqlx::query("SELECT password_ref, auth_type, auth_metadata_json FROM device_credentials WHERE id = ? AND revision = ?")
+        .bind(&login.id).bind(login.revision).fetch_optional(db::pool()).await? else { return Ok(None) };
+    let metadata = parse_auth_metadata(row.try_get("auth_metadata_json")?)?;
+    let secret = zeroize::Zeroizing::new(
+        keyring_store::load_secret(Some(row.try_get("password_ref")?)).await?,
+    );
+    let auth = resolve_auth_method(stored_auth_type(&row)?, metadata, secret.as_deref())?;
+    Ok(Some(auth))
+}
+
 pub(crate) async fn resolve_credential_on<'db>(
     connection: impl sqlx::Executor<'db, Database = Sqlite>,
     id: &str,
@@ -250,7 +375,11 @@ pub(crate) async fn resolve_credential_on<'db>(
     let auth_type = stored_auth_type(&row)?;
     let metadata = parse_auth_metadata(row.try_get("auth_metadata_json")?)?;
     let stored_secret = keyring_store::load_secret(Some(row.try_get("password_ref")?)).await?;
-    let (auth, password) = resolve_auth_method(auth_type, &metadata, stored_secret.as_deref(), id)?;
+    let auth = resolve_auth_method(auth_type, metadata, stored_secret.as_deref())?;
+    let password = match &auth {
+        SshAuthMethod::Password(password) => password.clone(),
+        _ => String::new(),
+    };
     let enable_password = keyring_store::load_secret(row.try_get("enable_password_ref")?)
         .await?
         .filter(|value| !value.is_empty());
@@ -630,65 +759,87 @@ async fn prepare_auth(
     })
 }
 
-fn resolve_auth_method(
-    auth_type: DeviceAuthType,
-    metadata: &AuthMetadata,
+fn decode_login(
+    input: &mut DeviceCredentialInput,
+    metadata: AuthMetadata,
     secret: Option<&str>,
-    credential_id: &str,
-) -> Result<(SshAuthMethod, String)> {
-    match auth_type {
-        DeviceAuthType::Password => {
-            let password = non_empty(secret)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "device credential '{}' is missing its login password",
-                        credential_id
-                    )
-                })?
-                .to_string();
-            Ok((SshAuthMethod::password(password.clone()), password))
+) -> Result<(), AuthDataError> {
+    let validate_passphrase = |value: Option<&str>| {
+        if metadata.has_passphrase != value.is_some()
+            || value.is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(AuthDataError::Secret);
         }
-        DeviceAuthType::PrivateKey => match parse_required_stored_secret(secret, credential_id)? {
-            StoredAuthSecret::PrivateKey {
+        Ok(())
+    };
+    match input.auth_type {
+        DeviceAuthType::Password => {
+            input.password = Some(
+                non_empty(secret)
+                    .ok_or(AuthDataError::MissingPassword)?
+                    .to_owned(),
+            );
+        }
+        DeviceAuthType::PrivateKey => {
+            let StoredAuthSecret::PrivateKey {
                 key_data,
                 passphrase,
-            } => Ok((
-                SshAuthMethod::private_key(key_data, passphrase),
-                String::new(),
-            )),
-            _ => Err(anyhow!(
-                "credential '{}' has invalid private-key data",
-                credential_id
-            )),
-        },
+            } = parse_stored_auth_secret(secret.ok_or(AuthDataError::Secret)?)?
+            else {
+                return Err(AuthDataError::Secret);
+            };
+            if key_data.trim().is_empty() {
+                return Err(AuthDataError::Secret);
+            }
+            validate_passphrase(passphrase.as_deref())?;
+            input.private_key = Some(key_data);
+            input.passphrase = passphrase;
+        }
         DeviceAuthType::PrivateKeyFile => {
-            let path = metadata.private_key_path.as_deref().ok_or_else(|| {
-                anyhow!(
-                    "credential '{}' is missing its private key file path",
-                    credential_id
-                )
-            })?;
-            let passphrase = match secret {
-                Some(secret) => match parse_stored_auth_secret(secret)? {
-                    StoredAuthSecret::PrivateKeyFile { passphrase } => passphrase,
-                    _ => {
-                        return Err(anyhow!(
-                            "credential '{}' has invalid private-key-file data",
-                            credential_id
-                        ));
-                    }
-                },
+            let path = metadata
+                .private_key_path
+                .filter(|path| !path.trim().is_empty())
+                .ok_or(AuthDataError::Metadata)?;
+            let passphrase = match secret.map(parse_stored_auth_secret).transpose()? {
+                Some(StoredAuthSecret::PrivateKeyFile { passphrase }) => passphrase,
+                Some(StoredAuthSecret::PrivateKey { .. }) => return Err(AuthDataError::Secret),
                 None => None,
             };
-            Ok((
-                SshAuthMethod::private_key_file(PathBuf::from(path), passphrase),
-                String::new(),
-            ))
+            validate_passphrase(passphrase.as_deref())?;
+            input.private_key_path = Some(path);
+            input.passphrase = passphrase;
         }
+        DeviceAuthType::Agent => (),
+    }
+    Ok(())
+}
+
+fn resolve_auth_method(
+    auth_type: DeviceAuthType,
+    metadata: AuthMetadata,
+    secret: Option<&str>,
+) -> Result<SshAuthMethod> {
+    let mut login = DeviceCredentialInput {
+        auth_type,
+        ..Default::default()
+    };
+    decode_login(&mut login, metadata, secret)?;
+    match auth_type {
+        DeviceAuthType::Password => Ok(SshAuthMethod::password(
+            login.password.ok_or(CredentialError::Storage)?,
+        )),
+        DeviceAuthType::PrivateKey => Ok(SshAuthMethod::private_key(
+            login.private_key.ok_or(CredentialError::Storage)?,
+            login.passphrase,
+        )),
+        DeviceAuthType::PrivateKeyFile => Ok(SshAuthMethod::private_key_file(
+            PathBuf::from(login.private_key_path.ok_or(CredentialError::Storage)?),
+            login.passphrase,
+        )),
         DeviceAuthType::Agent => {
             #[cfg(not(target_os = "windows"))]
             {
-                Ok((SshAuthMethod::agent(), String::new()))
+                Ok(SshAuthMethod::agent())
             }
             #[cfg(target_os = "windows")]
             {
@@ -700,24 +851,12 @@ fn resolve_auth_method(
     }
 }
 
-fn parse_required_stored_secret(
-    secret: Option<&str>,
-    credential_id: &str,
-) -> Result<StoredAuthSecret> {
-    parse_stored_auth_secret(secret.ok_or_else(|| {
-        anyhow!(
-            "device credential '{}' is missing authentication data",
-            credential_id
-        )
-    })?)
+fn parse_stored_auth_secret(secret: &str) -> Result<StoredAuthSecret, AuthDataError> {
+    serde_json::from_str(secret).map_err(|_| AuthDataError::Secret)
 }
 
-fn parse_stored_auth_secret(secret: &str) -> Result<StoredAuthSecret> {
-    serde_json::from_str(secret).map_err(|_| anyhow!("invalid stored SSH auth data"))
-}
-
-fn parse_auth_metadata(raw: &str) -> Result<AuthMetadata> {
-    serde_json::from_str(raw).map_err(|_| anyhow!("invalid stored SSH auth metadata"))
+fn parse_auth_metadata(raw: &str) -> Result<AuthMetadata, AuthDataError> {
+    serde_json::from_str(raw).map_err(|_| AuthDataError::Metadata)
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {

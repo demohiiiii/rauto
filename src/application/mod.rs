@@ -1,5 +1,7 @@
 mod async_tasks;
 pub(crate) mod autodetect;
+#[cfg(feature = "server")]
+pub(crate) mod bastion;
 pub(crate) mod connection;
 pub(crate) mod device_discovery;
 pub(crate) mod device_facts;

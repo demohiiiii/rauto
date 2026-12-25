@@ -153,7 +153,19 @@ async fn launch(cli: Cli) -> Result<()> {
 }
 
 fn init_tracing(cli: &Cli) {
-    let _ = tracing_log::LogTracer::init();
+    let tracer = tracing_log::LogTracer::builder();
+    #[cfg(feature = "server")]
+    let tracer = match &cli.command {
+        Commands::Serve(args) if args.enable_terminal_proxy || args.enable_connection_tunnel => {
+            tracer.ignore_all(["tungstenite", "tokio_tungstenite", "russh"])
+        }
+        #[cfg(feature = "web")]
+        Commands::Web(args) if args.enable_terminal_proxy || args.enable_connection_tunnel => {
+            tracer.ignore_all(["tungstenite", "tokio_tungstenite", "russh"])
+        }
+        _ => tracer,
+    };
+    let _ = tracer.init();
     let default_level = if cli.command.is_service() {
         "info"
     } else {
@@ -360,6 +372,17 @@ async fn start_service(
         .map(crate::IntegrationGrpcConfig::from_file)
         .transpose()?;
     let sink = args.netfact.build_sink()?;
+    let options = crate::ServeOptions {
+        integration_grpc,
+        allow_credential_secret_export: args.allow_credential_secret_export,
+        bastion: crate::BastionOptions {
+            enable_terminal_proxy: args.enable_terminal_proxy,
+            enable_connection_tunnel: args.enable_connection_tunnel,
+            max_proxy_sessions: args.max_proxy_sessions,
+            proxy_idle_timeout_secs: args.proxy_idle_timeout_secs,
+            proxy_max_lifetime_secs: args.proxy_max_lifetime_secs,
+        },
+    };
     let password = config::app_config::load_or_create_web_password()?;
     if password.generated {
         println!("Generated Web login password: {}", password.password);
@@ -372,7 +395,7 @@ async fn start_service(
             password.password,
             defaults,
             sink,
-            integration_grpc,
+            options,
             &lock,
             stopped,
         )

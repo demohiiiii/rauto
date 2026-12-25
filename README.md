@@ -121,7 +121,8 @@ rauto web --bind 127.0.0.1 --port 3000
 - **Data Backup & Restore**: Backup full `~/.rauto` runtime data and restore when needed.
 - **Async Task Tracking**: Inspect queued/running/completed async jobs, events, artifacts, and recordings in Web UI.
 - **[Reusable timers](docs/en/timers.md)** let scheduled tasks share a cron expression and time zone.
-- **[Read-only inventory sync](docs/en/inventory-sync.md)** lets terminal clients such as Netterm track connections by stable ID and optionally fetch credential bindings and SSH usernames, never authentication secrets.
+- **[Inventory and credential sync](docs/en/inventory-sync.md)** lets native clients such as Netterm track connections by stable ID. Sync is metadata-only by default, with opt-in [one-click credential sync](docs/en/inventory-sync.md#one-click-credential-sync).
+- **[Bastion access](docs/en/bastion.md)** offers a managed SSH terminal and a TCP tunnel to enabled inventory connections. Both are independently opt-in.
 - **[Read-only gRPC preview](docs/en/integration-grpc.md)** optionally exposes three inventory RPCs on the same port as `serve` or `web`, using independent expiring tokens.
 - **[Terminal workflows](docs/en/workflow-plans.md)** support server-side previews for one saved target. For workflows enabled by an administrator, clients can submit plans, recover receipts, poll progress and request cancellation.
 - **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
@@ -191,11 +192,11 @@ Completions are generated from the CLI definition and run locally in your shell.
 
 ## Rust library and build features
 
-For a local Rust project next to this checkout, add the following dependency. Cargo fetches the pinned [rneter revision](https://github.com/demohiiiii/rneter/commit/7cf38ceafde1e81af818c25ffade2de42729068c) from GitHub for the `DeviceSession` API.
+The `rauto 0.5.3` package on crates.io contains only the CLI, so this example pins a Git revision with the same version number that includes the SDK.
 
 ```toml
 [dependencies]
-rauto = { path = "../rauto", default-features = false }
+rauto = { version = "0.5.3", default-features = false, git = "https://github.com/demohiiiii/rauto.git", rev = "c52b71777ea51e78b690f371f238fdd22ea3d0aa" }
 serde_json = "1"
 ```
 
@@ -993,7 +994,7 @@ Each credential contains:
 
 Passwords, inline private keys, and private-key passphrases are encrypted before being stored in `~/.rauto/rauto.db`. The master key normally resides in the OS keyring. On the first encrypted write, a new deployment without a Linux session bus or a macOS default user keychain (`-25307`) can initialize a private `keys/master.key` under `RAUTO_HOME` (default `~/.rauto`). Existing file deployments keep using their verified key. A locked or inaccessible keyring never triggers a replacement key. The database retains an encrypted verification record, so keep the matching key even after deleting credentials and plans. `RAUTO_HOME` isolates files and SQLite, not the OS user's keyring. See [master key recovery](docs/en/workflow-plans.md#master-key-recovery).
 
-Private-key file credentials store the path and load the key when connecting, while SSH-agent credentials use the agent available to the rauto process. Web, Agent, and CLI query output expose only credential metadata and secret-presence flags, never plaintext authentication data or encryption references. Full session recordings redact configured authentication and Enable secrets before storing or broadcasting events. A credential referenced by one or more connections cannot be deleted until those references are removed.
+Private-key file credentials store the path and load the key when connecting, while SSH-agent credentials use the agent available to the rauto process. Ordinary Web, Agent, and CLI queries return only metadata and secret-presence flags. Only `--allow-credential-secret-export` lets Web managers retrieve plaintext authentication material through a dedicated sync endpoint. Full session recordings redact configured authentication and Enable secrets before storing or broadcasting events. A credential referenced by one or more connections cannot be deleted until those references are removed.
 
 Manage credentials from the CLI:
 

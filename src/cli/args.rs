@@ -338,6 +338,44 @@ pub struct WebArgs {
     )]
     pub integration_grpc_config: Option<PathBuf>,
 
+    #[arg(
+        long,
+        env = "RAUTO_ALLOW_CREDENTIAL_SECRET_EXPORT",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = "Allow Web managers to download device secrets for credential sync (requires a trusted transport)"
+    )]
+    pub allow_credential_secret_export: bool,
+
+    #[arg(long, env = "RAUTO_ENABLE_TERMINAL_PROXY", value_parser = clap::builder::BoolishValueParser::new(), help = "Allow Web managers to open SSH terminals on pinned inventory devices")]
+    pub enable_terminal_proxy: bool,
+
+    #[arg(long, env = "RAUTO_ENABLE_CONNECTION_TUNNEL", value_parser = clap::builder::BoolishValueParser::new(), help = "Allow Web managers to open TCP tunnels to saved SSH endpoints")]
+    pub enable_connection_tunnel: bool,
+
+    #[arg(
+        long,
+        env = "RAUTO_MAX_PROXY_SESSIONS",
+        default_value = "32",
+        help = "Shared limit for terminals and tunnels"
+    )]
+    pub max_proxy_sessions: std::num::NonZeroU16,
+
+    #[arg(
+        long,
+        env = "RAUTO_PROXY_IDLE_TIMEOUT_SECS",
+        default_value = "1800",
+        help = "Close proxies after this many seconds without data"
+    )]
+    pub proxy_idle_timeout_secs: std::num::NonZeroU32,
+
+    #[arg(
+        long,
+        env = "RAUTO_PROXY_MAX_LIFETIME_SECS",
+        default_value = "28800",
+        help = "Maximum lifetime of each proxy session in seconds"
+    )]
+    pub proxy_max_lifetime_secs: std::num::NonZeroU32,
+
     #[command(flatten)]
     pub netfact: NetfactArgs,
 }

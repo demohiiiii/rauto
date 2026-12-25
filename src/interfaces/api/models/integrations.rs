@@ -1,11 +1,12 @@
 use crate::domain::connection::InventoryItem;
-use crate::domain::credential::CredentialInventoryItem;
+use crate::domain::credential::{CredentialInventoryItem, DeviceAuthType};
 use crate::domain::task::workflow::{BlockCounts, WorkflowEvent, WorkflowReason, WorkflowStatus};
 use crate::domain::task::{TaskOperation, TaskResultOutcome};
 use crate::domain::template::workflow_publication::{Parameter, PlanBlocker, Risk};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use zeroize::Zeroize;
 
 #[derive(Serialize)]
 pub struct Capabilities {
@@ -19,11 +20,18 @@ pub struct Capabilities {
 #[derive(Serialize)]
 pub struct Limits {
     pub max_page_size: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_proxy_sessions: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_idle_timeout_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_max_lifetime_secs: Option<u32>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityInclude {
+    Bastion,
     Credentials,
     Workflows,
 }
@@ -53,6 +61,46 @@ pub struct ConnectionQuery {
 pub struct PageQuery {
     pub limit: Option<u16>,
     pub cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CredentialExportRequest {
+    pub expected_credential_catalog_revision: Option<u64>,
+    pub credential_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CredentialExportResponse {
+    pub instance_id: String,
+    pub catalog_epoch: String,
+    pub credential_catalog_revision: i64,
+    pub items: Vec<CredentialSecretItem>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CredentialSecretItem {
+    pub credential_id: String,
+    pub revision: i64,
+    pub name: String,
+    pub username: String,
+    pub auth_type: DeviceAuthType,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub private_key_path: Option<String>,
+    pub passphrase: Option<String>,
+    pub enable_enabled: bool,
+    pub enable_password: Option<String>,
+}
+
+impl Drop for CredentialSecretItem {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.private_key.zeroize();
+        self.private_key_path.zeroize();
+        self.passphrase.zeroize();
+        self.enable_password.zeroize();
+    }
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,62 @@
+# 跳板机接入 v1
+
+[English](../en/bastion.md) | [简体中文](bastion.md)
+
+原生终端客户端先完成[只读连接同步](inventory-sync.md)，再按需打开 WebSocket。只支持普通 `rauto serve`、`rauto web` 或嵌入式服务的 Web 管理会话，不开放给只读会话、Agent、gRPC 或浏览器页面。无需迁移数据库。
+
+## 部署
+
+```sh
+cargo build --locked --no-default-features --features cli,server --bin rauto
+target/debug/rauto serve --bind 127.0.0.1 --port 3000 \
+  --enable-terminal-proxy --enable-connection-tunnel
+```
+
+按需保留开关。嵌入式调用使用 `serve_with_options` 的 `ServeOptions.bastion`，类型为 `BastionOptions`。
+
+| 参数 | 环境变量 | 默认值 |
+| --- | --- | --- |
+| `--enable-terminal-proxy` | `RAUTO_ENABLE_TERMINAL_PROXY=1` | 关闭 |
+| `--enable-connection-tunnel` | `RAUTO_ENABLE_CONNECTION_TUNNEL=1` | 关闭 |
+| `--max-proxy-sessions` | `RAUTO_MAX_PROXY_SESSIONS` | 32，两种模式共享，含建链中 |
+| `--proxy-idle-timeout-secs` | `RAUTO_PROXY_IDLE_TIMEOUT_SECS` | 1800 秒 |
+| `--proxy-max-lifetime-secs` | `RAUTO_PROXY_MAX_LIFETIME_SECS` | 28800 秒 |
+
+三个上限均为正整数。建链使用设备 `connect_timeout_secs`，默认 60 秒，最多 300 秒。心跳和调整窗口不延长空闲时间。退出登录、会话失效、服务关闭、超时或任一端断开都会结束转发。
+
+**安全边界**：生产环境使用受信任的 HTTPS/WSS 网关，转发 HTTP/1.1 Upgrade 和 Cookie，禁用缓存，网关超时应容许空闲会话。客户端不发 `Origin`；服务拒绝所有携带 `Origin` 的请求，网关不要剥离该头。Web 管理者也可以修改清单，稳定 ID 不能代替网络访问控制；应通过出站 ACL 限制服务进程可达的设备和端口。原始代理不执行命令黑名单或工作流审批，托管终端拥有目标账号的交互权限。
+
+### 托管终端的主机信任
+
+先从设备控制台或可信配置管理系统核对主机公钥的算法和 SHA-256 指纹。将每个端点的唯一记录写入 `$RAUTO_HOME/bastion_known_hosts`（未设置时为 `~/.rauto/bastion_known_hosts`）。这是 rneter 指纹格式，不是 OpenSSH 的公钥文件，示意如下：
+
+```text
+edge.example.net:22 ssh-ed25519 SHA256:<已核实的指纹>
+[2001:db8::1]:2222 ssh-ed25519 SHA256:<已核实的指纹>
+```
+
+主机名必须与清单一致。仅允许服务账户读写和锁定该文件（Unix 建议 `0600`）；备份和恢复不包含此文件。缺失、冲突或变更时不会发送登录凭证。轮换前独立核验新指纹，再替换原记录。
+
+当前清单仅标识 SSH，不按端口猜测 Telnet。托管终端使用绑定的登录凭证，不读取 Enable 口令。支持密码、服务端私钥文件、非 Windows 的服务端 SSH Agent，以及 Linux 上通过 `memfd` 和 `/proc/self/fd` 使用的内联私钥。直接使用的密钥请选 Ed25519/ECDSA，rneter 交互接口禁用直接 RSA 私钥。`balanced` 使用现代算法，`legacy-compatible` 可在协商失败时回退；当前 rneter 交互接口不能强制 `secure`，该模式返回 `unsupported_security_profile`，不降级。需要客户端认证策略时使用隧道。
+
+## 客户端协议
+
+1. 复用 `POST /api/auth/login` 返回的 Cookie。请求 `GET /api/integrations/v1/capabilities?include=bastion`，按 `terminal.proxy`、`tunnel.connect` 分别展示入口。旧版本返回 `400 invalid_query` 或能力缺失时隐藏相应入口，不影响普通同步或本地跳板。启用时 `limits` 额外返回 `max_proxy_sessions`、`proxy_idle_timeout_secs`、`proxy_max_lifetime_secs`。不带 `include` 的响应不变。
+2. 使用已启用且端点完整的 `connection_id`，建议传入单条连接的 `revision` 作为 `expected_revision`，不是目录修订。只能传下方列出的参数，不能指定主机、端口或认证材料。
+3. 用同一 Cookie 升级连接。等待 `ready` 后才发业务帧；客户端每条消息和每帧最多 65536 字节。忽略服务端新增的 JSON 字段。双向二进制为原始字节，不保证消息边界对应字符、命令或 SSH 数据包。
+
+**托管终端**：`GET /api/integrations/v1/terminals/{connection_id}?expected_revision=7&cols=120&rows=36&term=xterm-256color`。行列为 1–4096，终端类型为 1–64 个 ASCII 字母、数字或 `-._+`，示例即默认窗口和类型。文本帧示例（依次为服务端就绪、客户端调整窗口、客户端心跳、服务端应答、服务端结束）：
+
+```jsonl
+{"type":"ready","session_id":"term_01","connection_id":"conn_01","protocol":"ssh","device_name":"edge"}
+{"type":"resize","cols":140,"rows":42}
+{"type":"ping","ts":1735000000}
+{"type":"pong","ts":1735000000}
+{"type":"closed","reason":"eof"}
+```
+
+`closed` 为尽力发送，rneter 未提供退出码。其他原因包括 `idle_timeout`、`max_lifetime`、`session_expired`、`server_shutdown`、`protocol_error` 和 `upstream_error`。
+
+**连接隧道**：`GET /api/integrations/v1/tunnels/{connection_id}?expected_revision=7`。收到 `{"type":"ready","session_id":"tun_01","connection_id":"conn_01"}` 后只传二进制和 WebSocket 原生控制帧，关闭即流结束。rauto 不读取凭证库、不验证 TCP 内层协议。客户端必须自行验证目标主机密钥，并用本机密钥或 Agent 完成 SSH/SFTP 认证。
+
+**失败与审计**：升级前为 `{code,message,trace_id}`，包括 `401 unauthorized`、`403 forbidden`、`400 invalid_query`、`400 invalid_upgrade`、`404 connection_not_found`、`409 snapshot_changed`、`429 too_many_sessions`。升级后建链失败返回 `{"type":"error","code":"host_key_untrusted","message":"Cannot open upstream session","trace_id":"trace_01"}` 等事件后关闭。按 `trace_id`、`session_id` 查找 `bastion session` 日志，记录连接 ID、模式、直接对端（可能是反向代理）、起止、耗时及原因，不记录终端内容。嵌入式服务须自行禁用底层 WebSocket/SSH 帧跟踪和敏感请求头日志。

@@ -54,9 +54,18 @@ Netterm 可通过普通 `rauto serve`、`rauto web` 或嵌入式 HTTP 服务按�
 
 凭证目录修订从 0 开始。创建、保存、删除凭证，以及带绑定的连接增删、设绑、换绑或解绑，均在同一事务内推进一次。未引用的凭证变化也可导致跳号。只改地址、分组或启停仅推进资产修订；地址和绑定一起修改则两边各推进一次。计数溢出或写入失败时整笔回滚。CLI、Web 及批量导入复用相同规则，导入按成功行提交。
 
-Netterm 应按 `connection_id` 确认设备，即使资产修订不变也检查换绑、用户名和凭证修订。用最终用户名去重；仅旧服务或明确空绑定可使用默认用户名。新映射默认为「待配置」，核对目标、用户名和关联设备后再应用本机密码、密钥文件或 Agent。来源消失不删除本机凭证。同步不解析或传输密码、密钥、口令、Enable 配置、令牌、密文、存储引用、文件路径或连接变量。工作流仍由服务端独立解析认证材料。
+Netterm 应按 `connection_id` 确认设备，即使资产修订不变也检查换绑、用户名和凭证修订。用最终用户名去重；仅旧服务或明确空绑定可使用默认用户名。新映射默认为「待配置」，核对目标、用户名和关联设备后再应用本机密码、密钥文件或 Agent。来源消失不删除本机凭证。上述分页接口不解析或传输密码、密钥、口令、Enable 配置、令牌、密文、存储引用、文件路径或连接变量。工作流仍由服务端独立解析认证材料。
 
-当前服务不声明 `credentials.secrets.read`。Netterm 应使用元数据同步，并绑定本机 SSH Agent 或本机凭证。`POST /api/integrations/v1/credentials/export` 在 Web 会话无效时返回 `401 unauthorized`，即使已登录 Web 管理员也返回 `403 forbidden`。服务不读取请求中的凭证。客户端无需重试导出，也不要清空本机绑定。
+## 完整凭证一键同步
+
+默认关闭。只在可信环境下用 `rauto serve --bind 127.0.0.1 --allow-credential-secret-export` 或 `rauto web --allow-credential-secret-export` 启动，也可设置 `RAUTO_ALLOW_CREDENTIAL_SECRET_EXPORT=1`。嵌入式服务设置 `ServeOptions.allow_credential_secret_export = true`。去掉开关和环境变量并重启即可关闭，已同步到客户端的凭证不会被撤回。
+
+**开启后，持有 Web 管理会话的客户端可以下载所有设备的明文凭证，包括未绑定账号。** 远程连接必须经可信 HTTPS 网关，禁止记录请求头和响应体。服务本身不强制 TLS，不能将启用导出的明文 HTTP 端口直接暴露到网络。若不希望认证材料离开 rauto，改用[托管 SSH 终端](bastion.md)。
+
+1. 在 Netterm 凭证中心选择「从 rauto 同步」。客户端使用 Web 登录 Cookie 请求 `GET /api/integrations/v1/capabilities?include=credentials`。只有 Web 管理员且开关开启时才声明 `credentials.secrets.read`。能力缺失或遇到 `403`、旧服务 `404` 时保留本机绑定，回退到元数据模式。Agent 和 gRPC 不支持导出。
+2. 核对来源和同步范围。原生客户端以 `application/json` 调用 `POST /api/integrations/v1/credentials/export`，不发送 `Origin`（服务拒绝带该头的请求）。单条或多条用 `{"credential_ids":["cred_01"],"expected_credential_catalog_revision":12}`；全部用 `{"credential_ids":[]}`。必须明确给出数组。目录修订可省略，合并设备绑定时应传入。请求体最多 64 KiB，去重后最多 200 条；所选存储字段总量和序列化响应分别不得超过 8 MiB。超限返回 `400 invalid_query` 而非截断，此时先用 `GET /api/credentials` 取得 ID 和修订，再按同一修订分小批请求。每个服务最多同时导出两批，包含尚未释放的响应缓冲区。收到 `429 too_many_exports` 时稍后重试。
+3. 响应包含 `instance_id`、`catalog_epoch`、`credential_catalog_revision` 和 `items`。按 `credential_id` 匹配，不依赖返回顺序。每项含 `revision`、`name`、`username`、`auth_type`、`password`、`private_key`、`private_key_path`、`passphrase`、`enable_enabled`、`enable_password`，不适用的认证字段为 `null`。内联私钥返回内容；文件型只返回服务端路径和可选口令，不读取文件；Agent 不提供密钥。后两种需本机已有相应文件或 Agent。
+4. 核对实例、代次、修订后再整批应用，敏感内容只存入本机安全存储。缺少指定 ID 返回 `404 credential_not_found`，目录变化返回 `409 snapshot_changed`，密钥不可用或解密失败返回 `500 credential_secret_read_failed`。失败不返回部分数据；保留原绑定并按 `trace_id` 排查。响应禁止缓存，成功审计仅记录追踪 ID、数量和凭证 ID。
 
 ## 凭证中心：全部账号的元数据
 

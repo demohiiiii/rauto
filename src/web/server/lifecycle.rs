@@ -43,6 +43,7 @@ pub(super) async fn serve(
             }
         },
     );
+    state.bastion.drain().await;
     state.finish_discovery_runs().await;
     #[cfg(feature = "agent")]
     if let Some(registrar) = state.registrar() {
@@ -66,15 +67,18 @@ async fn serve_http(
     stop: impl Future + Send + 'static,
 ) -> std::io::Result<()> {
     let shutdown_state = Arc::clone(state);
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let mut shutdown = shutdown_state.subscribe_shutdown();
-            tokio::select! {
-                _ = stop => shutdown_state.begin_shutdown(),
-                _ = shutdown.wait_for(|stop| *stop) => (),
-            }
-        })
-        .await;
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let mut shutdown = shutdown_state.subscribe_shutdown();
+        tokio::select! {
+            _ = stop => shutdown_state.begin_shutdown(),
+            _ = shutdown.wait_for(|stop| *stop) => (),
+        }
+    })
+    .await;
     state.begin_shutdown();
     result
 }

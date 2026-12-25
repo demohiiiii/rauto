@@ -11,6 +11,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+pub(crate) mod export;
+
 pub async fn preview_connections(
     include_credentials: bool,
     visit: impl FnMut(inventory_catalog::SshPreview) -> anyhow::Result<()>,
@@ -36,9 +38,7 @@ pub(crate) async fn credential_catalog(
 ) -> Result<CredentialCatalog, SyncError> {
     let mut transaction = db::pool().begin().await.map_err(anyhow::Error::from)?;
     let catalog = inventory_catalog::read(&mut transaction).await?;
-    if expected_revision.is_some_and(|expected| {
-        i64::try_from(expected).ok() != Some(catalog.credential_catalog_revision)
-    }) {
+    if !matches_credential_revision(&catalog, expected_revision) {
         return Err(SyncError::SnapshotChanged);
     }
     let items = device_credential_store::list_credentials_on(&mut transaction).await?;
@@ -49,6 +49,11 @@ pub(crate) async fn credential_catalog(
         revision: catalog.credential_catalog_revision,
         items,
     })
+}
+
+fn matches_credential_revision(catalog: &Catalog, expected: Option<u64>) -> bool {
+    expected
+        .is_none_or(|value| i64::try_from(value).ok() == Some(catalog.credential_catalog_revision))
 }
 
 pub(super) const SCOPE: &str = "web_inventory_v1";
@@ -176,16 +181,39 @@ impl Cursor {
 pub async fn capabilities(
     access: InventoryAccess,
     include: Option<CapabilityInclude>,
+    bastion: &crate::BastionOptions,
+    allow_credential_secret_export: bool,
 ) -> Result<Capabilities, SyncError> {
     let mut connection = db::pool().acquire().await.map_err(anyhow::Error::from)?;
     let catalog = inventory_catalog::read(&mut connection).await?;
+    let proxy = (access == InventoryAccess::WebManager
+        && matches!(include, Some(CapabilityInclude::Bastion))
+        && (bastion.enable_terminal_proxy || bastion.enable_connection_tunnel))
+        .then_some(bastion);
     Ok(Capabilities {
         api_version: 1,
         instance_id: catalog.instance_id,
         catalog_epoch: catalog.catalog_epoch,
         capabilities: match (access, include) {
+            (InventoryAccess::WebManager, Some(CapabilityInclude::Bastion)) => match (
+                bastion.enable_terminal_proxy,
+                bastion.enable_connection_tunnel,
+            ) {
+                (true, true) => &["inventory.read", "terminal.proxy", "tunnel.connect"],
+                (true, false) => &["inventory.read", "terminal.proxy"],
+                (false, true) => &["inventory.read", "tunnel.connect"],
+                (false, false) => &["inventory.read"],
+            },
             (InventoryAccess::WebManager, Some(CapabilityInclude::Credentials)) => {
-                &["inventory.read", "credentials.metadata.read"]
+                if allow_credential_secret_export {
+                    &[
+                        "inventory.read",
+                        "credentials.metadata.read",
+                        "credentials.secrets.read",
+                    ]
+                } else {
+                    &["inventory.read", "credentials.metadata.read"]
+                }
             }
             (InventoryAccess::WebManager, Some(CapabilityInclude::Workflows)) => &[
                 "inventory.read",
@@ -198,6 +226,9 @@ pub async fn capabilities(
         },
         limits: Limits {
             max_page_size: MAX_PAGE_SIZE,
+            max_proxy_sessions: proxy.map(|config| config.max_proxy_sessions.get()),
+            proxy_idle_timeout_secs: proxy.map(|config| config.proxy_idle_timeout_secs.get()),
+            proxy_max_lifetime_secs: proxy.map(|config| config.proxy_max_lifetime_secs.get()),
         },
     })
 }

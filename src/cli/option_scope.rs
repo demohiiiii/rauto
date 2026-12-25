@@ -106,6 +106,12 @@ fn option_order(path: &[&str], id: &str) -> (OptionSection, usize) {
             &[
                 "bind",
                 "port",
+                "allow_credential_secret_export",
+                "enable_terminal_proxy",
+                "enable_connection_tunnel",
+                "max_proxy_sessions",
+                "proxy_idle_timeout_secs",
+                "proxy_max_lifetime_secs",
                 "agent_token",
                 "heartbeat_interval",
                 "probe_report_interval",
