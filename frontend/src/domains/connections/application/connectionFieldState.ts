@@ -81,6 +81,7 @@ const CONNECTION_DRAFT_FIELDS: [string, keyof ConnectionDraft][] = [
   ["output_encoding", "outputEncoding"],
   ["device_profile", "deviceProfile"],
   ["device_model", "deviceModel"],
+  ["serial_number", "serialNumber"],
   ["software_version", "softwareVersion"],
 ];
 const SAVED_CONNECTION_EDITOR_DRAFT_FIELDS: [string, keyof ConnectionDraft][] =
@@ -118,6 +119,7 @@ function connectionDraftDefaults(
     linuxShellFlavor: "",
     outputEncoding: "utf8",
     port: "",
+    serialNumber: "",
     sshSecurity: "",
     softwareVersion: "",
     ...overrides,
@@ -170,6 +172,7 @@ export function connectionBasicFieldsPresentation({
       "connectTimeoutSecsPlaceholder",
     ),
     deviceModelInput: connectionInputDisplay("deviceModelPlaceholder"),
+    serialNumberInput: connectionInputDisplay("serialNumberPlaceholder"),
     deviceProfileSelect: {
       ariaLabelText: deviceProfileTitle,
       deviceProfileOptionRows: [
@@ -219,6 +222,7 @@ export function connectionBasicFieldsPresentation({
       linuxShellFlavor: displayString(fieldValues.linuxShellFlavor),
       outputEncoding: displayString(fieldValues.outputEncoding || "utf8"),
       port: displayString(fieldValues.port),
+      serialNumber: displayString(fieldValues.serialNumber),
       sshSecurity: displayString(fieldValues.sshSecurity),
       softwareVersion: displayString(fieldValues.softwareVersion),
     },

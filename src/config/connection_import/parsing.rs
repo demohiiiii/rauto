@@ -128,6 +128,7 @@ pub(super) fn parse_row(
     let mut connect_timeout_secs = None;
     let mut device_model = None;
     let mut software_version = None;
+    let mut serial_number = None;
     let mut ssh_security = None;
     let mut linux_shell_flavor = None;
     let mut output_encoding = None;
@@ -156,6 +157,7 @@ pub(super) fn parse_row(
             }
             ColumnKey::DeviceModel => device_model = normalize_text(raw),
             ColumnKey::SoftwareVersion => software_version = normalize_text(raw),
+            ColumnKey::SerialNumber => serial_number = normalize_text(raw),
             ColumnKey::SshSecurity => {
                 ssh_security = parse_ssh_security(raw).with_context(|| {
                     format!("row {} has invalid ssh_security '{}'", row_number, raw)
@@ -201,6 +203,7 @@ pub(super) fn parse_row(
             connect_timeout_secs,
             device_model,
             software_version,
+            serial_number,
             ssh_security,
             linux_shell_flavor,
             output_encoding: Default::default(),
@@ -254,6 +257,9 @@ fn map_header(header: &str) -> Option<ColumnKey> {
         }
         "softwareversion" | "osversion" | "version" | "软件版本" | "系统版本" | "版本" => {
             Some(ColumnKey::SoftwareVersion)
+        }
+        "serial" | "serialnumber" | "sn" | "chassisserial" | "设备序列号" | "序列号" => {
+            Some(ColumnKey::SerialNumber)
         }
         "sshsecurity" | "security" | "securityprofile" | "ssh安全" | "ssh安全级别" | "安全级别" => {
             Some(ColumnKey::SshSecurity)

@@ -312,6 +312,7 @@ impl DiscoveryTui {
                         .cloned()
                         .unwrap_or_else(|| default_discovery_connection_name(result)),
                     credential_id: result.credential_id.clone(),
+                    serial_number: result.serial_number.clone(),
                     groups: None,
                     labels: None,
                     overwrite: false,
@@ -660,6 +661,11 @@ impl DiscoveryTui {
                         result.device_model.as_deref().unwrap_or("-"),
                         Style::default().fg(Color::LightBlue),
                     ),
+                    Span::styled("   SERIAL  ", muted_style()),
+                    Span::styled(
+                        result.serial_number.as_deref().unwrap_or("-"),
+                        Style::default().fg(Color::LightBlue),
+                    ),
                     Span::styled("   VERSION  ", muted_style()),
                     Span::styled(
                         result.software_version.as_deref().unwrap_or("-"),
@@ -926,6 +932,7 @@ mod tests {
             device_profile: Some("cisco_ios".to_string()),
             device_model: Some("C9300".to_string()),
             software_version: Some("17.9".to_string()),
+            serial_number: None,
             linux_shell_flavor: None,
             existing_connection_name: None,
             imported_connection_name: None,

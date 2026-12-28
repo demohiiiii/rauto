@@ -1084,6 +1084,7 @@ Credential behavior:
 - `--save-device` (used in `exec` and `device test`) saves the effective credential reference together with the connection settings.
 - Passing `--credential <name-or-id>` on a direct target selects that reusable credential. A saved connection automatically resolves its stored credential.
 - A connection must reference a valid credential before test, autodetect, or execution.
+- `device test` and the Web/gRPC connection test check SSH login and the device prompt in an independent session. They skip Enable and session hooks, even when an Enable password is configured. Autodetection can still send profile probes. A successful test does not verify privileged commands.
 - `--ssh-security <secure|balanced|legacy-compatible>` controls SSH algorithm compatibility and is also stored in saved connections. When omitted, rauto uses `legacy-compatible` for the broadest device compatibility.
 - `--linux-shell-flavor <posix|fish>` controls Linux shell exit-code parsing strategy (`posix` also accepts `bash` alias).
 

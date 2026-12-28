@@ -186,9 +186,9 @@ pub async fn upsert_result(result: &DiscoveryResultRecord) -> Result<()> {
         r#"
         INSERT INTO device_discovery_results (
             run_id, host, port, status, latency_ms, credential_id, device_profile,
-            device_model, software_version, linux_shell_flavor, existing_connection_name,
-            imported_connection_name, error, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            device_model, software_version, serial_number, linux_shell_flavor,
+            existing_connection_name, imported_connection_name, error, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, host, port) DO UPDATE SET
             status = excluded.status,
             latency_ms = COALESCE(excluded.latency_ms, device_discovery_results.latency_ms),
@@ -196,6 +196,7 @@ pub async fn upsert_result(result: &DiscoveryResultRecord) -> Result<()> {
             device_profile = COALESCE(excluded.device_profile, device_discovery_results.device_profile),
             device_model = COALESCE(excluded.device_model, device_discovery_results.device_model),
             software_version = COALESCE(excluded.software_version, device_discovery_results.software_version),
+            serial_number = COALESCE(excluded.serial_number, device_discovery_results.serial_number),
             linux_shell_flavor = COALESCE(excluded.linux_shell_flavor, device_discovery_results.linux_shell_flavor),
             existing_connection_name = COALESCE(excluded.existing_connection_name, device_discovery_results.existing_connection_name),
             imported_connection_name = COALESCE(excluded.imported_connection_name, device_discovery_results.imported_connection_name),
@@ -212,6 +213,7 @@ pub async fn upsert_result(result: &DiscoveryResultRecord) -> Result<()> {
     .bind(&result.device_profile)
     .bind(&result.device_model)
     .bind(&result.software_version)
+    .bind(&result.serial_number)
     .bind(result.linux_shell_flavor.map(|value| value.to_string()))
     .bind(&result.existing_connection_name)
     .bind(&result.imported_connection_name)
@@ -244,7 +246,7 @@ pub async fn list_results(run_id: &str) -> Result<Vec<DiscoveryResultRecord>> {
         r#"
         SELECT result.run_id, result.host, result.port, result.status, result.latency_ms,
                result.credential_id, result.device_profile, result.device_model,
-               result.software_version, result.linux_shell_flavor,
+               result.software_version, result.serial_number, result.linux_shell_flavor,
                (
                    SELECT connection.name
                    FROM connections AS connection
@@ -341,6 +343,7 @@ fn row_to_result(row: sqlx::sqlite::SqliteRow) -> DiscoveryResultRecord {
         device_profile: row.get("device_profile"),
         device_model: row.get("device_model"),
         software_version: row.get("software_version"),
+        serial_number: row.get("serial_number"),
         linux_shell_flavor: row
             .get::<Option<String>, _>("linux_shell_flavor")
             .and_then(|value| value.parse().ok()),
@@ -435,6 +438,7 @@ mod tests {
             device_profile: Some("linux".to_string()),
             device_model: None,
             software_version: None,
+            serial_number: None,
             linux_shell_flavor: Some(LinuxShellFlavor::Fish),
             existing_connection_name: None,
             imported_connection_name: None,

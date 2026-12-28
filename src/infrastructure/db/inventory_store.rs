@@ -192,6 +192,7 @@ mod tests {
             connect_timeout_secs: None,
             device_model: None,
             software_version: None,
+            serial_number: None,
             device_profile: Some("linux".into()),
             enabled: true,
             labels: vec!["edge".into()],

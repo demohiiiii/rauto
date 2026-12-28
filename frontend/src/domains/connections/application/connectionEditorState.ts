@@ -41,6 +41,7 @@ interface SavedConnectionEditorFormState extends Record<string, unknown> {
   name: string;
   output_encoding: string;
   port: string;
+  serial_number: string;
   software_version: string;
   ssh_security: string;
 }
@@ -81,6 +82,7 @@ let savedConnectionEditorFormState: SavedConnectionEditorFormState = {
   output_encoding: "utf8",
   name: "",
   port: "",
+  serial_number: "",
   ssh_security: "",
   software_version: "",
 };
@@ -192,6 +194,7 @@ function savedConnectionEditorFormStateFromDraft(
     output_encoding: draft.outputEncoding || "utf8",
     name: draft.name || "",
     port: draft.port,
+    serial_number: draft.serialNumber || "",
     ssh_security: draft.sshSecurity,
     software_version: draft.softwareVersion,
   };
@@ -233,6 +236,7 @@ function applySavedConnectionEditorDraftChange(
         "outputEncoding",
         "name",
         "port",
+        "serialNumber",
         "sshSecurity",
         "softwareVersion",
       ].includes(field),
@@ -257,10 +261,12 @@ export function detectedConnectionFactsPatch(
   const deviceModel = safeString(result.device_model || "").trim();
   const linuxShellFlavor = safeString(result.linux_shell_flavor || "").trim();
   const softwareVersion = safeString(result.software_version || "").trim();
+  const serialNumber = safeString(result.serial_number || "").trim();
   if (deviceProfile) patch.deviceProfile = deviceProfile;
   if (deviceModel) patch.deviceModel = deviceModel;
   if (linuxShellFlavor) patch.linuxShellFlavor = linuxShellFlavor;
   if (softwareVersion) patch.softwareVersion = softwareVersion;
+  if (serialNumber) patch.serialNumber = serialNumber;
   return patch;
 }
 
@@ -280,6 +286,11 @@ export function savedConnectionEditorBasicFieldWiring(draft: ConnectionDraft) {
     onSoftwareVersionInput(fieldValue: unknown) {
       applySavedConnectionEditorDraftChange(draft, {
         softwareVersion: safeString(fieldValue || ""),
+      });
+    },
+    onSerialNumberInput(fieldValue: unknown) {
+      applySavedConnectionEditorDraftChange(draft, {
+        serialNumber: safeString(fieldValue || ""),
       });
     },
   };
@@ -308,6 +319,9 @@ function updateSavedConnectionAutodetectUi(): void {
     detectedVersion: safeString(
       savedConnectionAutodetectResult?.software_version || "",
     ).trim(),
+    detectedSerialNumber: safeString(
+      savedConnectionAutodetectResult?.serial_number || "",
+    ).trim(),
     warning: safeString(savedConnectionAutodetectResult?.warning || "").trim(),
   });
 }
@@ -335,6 +349,7 @@ function savedConnectionEditorPayload(
     ssh_security: safeString(formState.ssh_security || "").trim() || null,
     software_version:
       safeString(formState.software_version || "").trim() || null,
+    serial_number: safeString(formState.serial_number || "").trim() || null,
     linux_shell_flavor:
       safeString(formState.linux_shell_flavor || "").trim() || null,
     output_encoding:
@@ -428,6 +443,7 @@ function applySavedConnectionEditorForm(
     output_encoding: safeString(connection.output_encoding || "utf8"),
     name: savedConnectionName || "",
     port: safeString(connection.port || 22),
+    serial_number: safeString(connection.serial_number || ""),
     ssh_security: safeString(connection.ssh_security || ""),
     software_version: safeString(connection.software_version || ""),
   });
@@ -478,6 +494,9 @@ export async function detectSavedConnectionProfile(draft: ConnectionDraft) {
         : {}),
       ...(detectedPatch.softwareVersion
         ? { software_version: detectedPatch.softwareVersion }
+        : {}),
+      ...(detectedPatch.serialNumber
+        ? { serial_number: detectedPatch.serialNumber }
         : {}),
     });
     setSavedConnectionAutodetectState({

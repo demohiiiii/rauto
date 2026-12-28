@@ -162,6 +162,7 @@ export function filterDiscoveryResults(
       result.port,
       result.device_profile,
       result.device_model,
+      result.serial_number,
       result.software_version,
       result.existing_connection_name,
       result.error,

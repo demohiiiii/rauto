@@ -1072,6 +1072,7 @@ rauto session list lab1 --limit 20
 - 在 `exec` 或 `device test` 中使用 `--save-device` 时，会保存当前生效的凭证引用和连接配置。
 - 直接执行目标传入 `--credential <名称或 ID>` 时使用指定凭证；通过 `--device` 加载的连接会自动解析其已保存的凭证。
 - 连接必须引用有效凭证后，才能进行测试、自动探测或执行。
+- `device test` 和 Web/gRPC 连接测试在独立会话中验证 SSH 登录和设备提示符。即使已配置 Enable 密码，也不提权、不运行会话钩子。自动识别仍可能发送探测命令。测试成功不代表有权执行特权命令。
 - `--ssh-security <secure|balanced|legacy-compatible>` 用于控制 SSH 算法兼容档位，并会一起保存到连接配置中。未指定时默认使用兼容性最广的 `legacy-compatible`。
 - `--linux-shell-flavor <posix|fish>` 用于控制 Linux shell 的退出码解析策略（`posix` 同时接受 `bash` 别名）。
 

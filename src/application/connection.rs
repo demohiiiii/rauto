@@ -1,11 +1,12 @@
+use crate::application::autodetect::{ProfileResolution, resolve_connection_profile};
 use crate::application::options::ConnectionDefaults;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::{SshSecurityProfile, connection_security_options};
 use crate::domain::device::DeviceEncoding;
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use rneter::device::DeviceHandler;
 use rneter::session::{
-    ConnectionRequest as ManagerConnectionRequest, DetectRequest, ExecutionContext, RetryPolicy,
+    ConnectionMode, ConnectionRequest as ManagerConnectionRequest, ExecutionContext, RetryPolicy,
     SshAuthMethod,
 };
 use std::time::Duration;
@@ -86,35 +87,36 @@ pub(crate) async fn resolve_autodetect_connection(
     mut conn: EffectiveConnection,
 ) -> Result<EffectiveConnection> {
     let context = conn.execution_context();
-    conn.autodetect(context).await?;
+    resolve_connection_profile(&mut conn, context).await?;
     Ok(conn)
 }
 
-impl EffectiveConnection {
-    pub(crate) async fn autodetect(&mut self, context: ExecutionContext) -> Result<()> {
-        if !crate::config::template_loader::is_autodetect_profile_name(&self.device_profile) {
-            return Ok(());
-        }
-        let request = DetectRequest::new_with_auth(
-            self.username.clone(),
-            self.host.clone(),
-            self.port,
-            self.auth.clone(),
-        )
-        .with_output_encoding(self.output_encoding.to_text_encoding());
-        (self.device_profile, self.linux_shell_flavor) =
-            crate::application::autodetect::resolve_connection_profile(
-                &self.engine,
-                request,
-                self.enable_password.clone(),
-                context,
-                self.device_profile.clone(),
-                self.linux_shell_flavor,
-                self.force_autodetect,
-            )
-            .await?;
-        Ok(())
+pub(crate) async fn test_connection(mut conn: EffectiveConnection) -> Result<EffectiveConnection> {
+    let context = conn
+        .execution_context()
+        .with_connection_mode(ConnectionMode::OneShot)
+        .with_keep_alive(false)
+        .with_retry_policy(conn.retry_policy);
+    if let ProfileResolution::Known = resolve_connection_profile(&mut conn, context.clone()).await?
+    {
+        let mut profile =
+            crate::config::template_loader::load_device_profile_form(&conn.device_profile)?;
+        profile.hooks = Default::default();
+        let request = manager_connection_request(
+            conn.username.clone(),
+            conn.host.clone(),
+            conn.port,
+            conn.auth.clone(),
+            None,
+            profile.to_device_handler()?,
+            conn.output_encoding,
+        );
+        conn.engine
+            .connect(request, context, None)
+            .await
+            .map_err(|error| anyhow!("Failed to connect: {error}"))?;
     }
+    Ok(conn)
 }
 
 #[cfg(test)]

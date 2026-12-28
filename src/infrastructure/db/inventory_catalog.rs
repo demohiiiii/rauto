@@ -283,7 +283,7 @@ pub async fn items(
     use sqlx::{QueryBuilder, Sqlite};
     let mut query = QueryBuilder::<Sqlite>::new(
         "SELECT connection_id, revision, name, host, port, enabled, labels_json,
-                device_profile, device_model, software_version,
+                device_profile, device_model, software_version, serial_number,
                 (SELECT json_group_array(group_name) FROM (
                     SELECT group_name FROM inventory_group_members
                     WHERE connection_name = connections.name ORDER BY group_name
@@ -324,6 +324,7 @@ pub async fn items(
                 device_profile: row.try_get("device_profile")?,
                 device_model: row.try_get("device_model")?,
                 software_version: row.try_get("software_version")?,
+                serial_number: row.try_get("serial_number")?,
             };
             Ok((item, credential_id))
         })

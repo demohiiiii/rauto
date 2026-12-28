@@ -37,6 +37,7 @@ enum ColumnKey {
     Port,
     ConnectTimeoutSecs,
     DeviceModel,
+    SerialNumber,
     SoftwareVersion,
     SshSecurity,
     LinuxShellFlavor,
@@ -161,6 +162,9 @@ fn merge_with_existing(
         software_version: incoming
             .software_version
             .or_else(|| existing.and_then(|item| item.software_version.clone())),
+        serial_number: incoming
+            .serial_number
+            .or_else(|| existing.and_then(|item| item.serial_number.clone())),
         ssh_security: incoming
             .ssh_security
             .or_else(|| existing.and_then(|item| item.ssh_security)),
@@ -374,6 +378,7 @@ mod tests {
             connect_timeout_secs: Some(30),
             device_model: Some("C9300-48P".to_string()),
             software_version: Some("17.9.5".to_string()),
+            serial_number: None,
             ssh_security: Some(SshSecurityProfile::Balanced),
             linux_shell_flavor: None,
             output_encoding: Default::default(),
@@ -392,6 +397,7 @@ mod tests {
                 connect_timeout_secs: None,
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: None,
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),

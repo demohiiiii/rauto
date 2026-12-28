@@ -49,6 +49,7 @@ export interface DiscoveryRun {
 export interface DiscoveryResult {
   credential_id: string | null;
   device_model: string | null;
+  serial_number?: string | null;
   device_profile: string | null;
   error: string | null;
   existing_connection_name: string | null;
@@ -144,6 +145,7 @@ export interface CreateDiscoveryRunPayload {
 export interface ImportDiscoveryItem {
   connection_name: string;
   credential_id?: string | null;
+  serial_number?: string | null;
   host: string;
   overwrite: false;
   port: number;

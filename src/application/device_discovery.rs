@@ -357,6 +357,7 @@ async fn execute_discovery_run(
             device_profile: None,
             device_model: None,
             software_version: None,
+            serial_number: None,
             linux_shell_flavor: None,
             existing_connection_name,
             imported_connection_name: None,
@@ -582,6 +583,7 @@ async fn probe_reachable_target(
                     device_profile: Some(facts.device_profile),
                     device_model: facts.device_model,
                     software_version: facts.software_version,
+                    serial_number: facts.serial_number,
                     linux_shell_flavor: facts.linux_shell_flavor,
                     existing_connection_name,
                     imported_connection_name: None,
@@ -614,6 +616,7 @@ async fn probe_reachable_target(
         device_profile: None,
         device_model: None,
         software_version: None,
+        serial_number: None,
         linux_shell_flavor: None,
         existing_connection_name,
         imported_connection_name: None,
@@ -714,6 +717,11 @@ async fn import_discovery_result(
         connect_timeout_secs: existing.and_then(|connection| connection.connect_timeout_secs),
         device_model: result.device_model.clone(),
         software_version: result.software_version.clone(),
+        serial_number: item
+            .serial_number
+            .clone()
+            .and_then(|value| crate::domain::connection::normalize_optional_text(Some(value)))
+            .or_else(|| result.serial_number.clone()),
         ssh_security: existing.and_then(|connection| connection.ssh_security),
         linux_shell_flavor: result
             .linux_shell_flavor
@@ -1038,6 +1046,7 @@ mod tests {
             groups: None,
             labels: None,
             overwrite: false,
+            serial_number: None,
         };
         let error = import_discovery_result(&run, &item).await.unwrap_err();
         assert!(!error.to_string().contains("private-detail"));

@@ -334,6 +334,7 @@
                       >{[
                         device.vendor,
                         device.device_model,
+                        device.serial_number,
                         device.software_version,
                       ]
                         .filter(Boolean)

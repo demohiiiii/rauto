@@ -111,6 +111,7 @@ const _: &str =
     include_str!("../../../migrations/202609231900_add_discovery_linux_shell_flavor.sql");
 const _: &str =
     include_str!("../../../migrations/202612180001_runtime_and_workflow_integrations.sql");
+const _: &str = include_str!("../../../migrations/202612250001_add_serial_number.sql");
 #[cfg(test)]
 const V0_5_3_SCHEMA: i64 = 202609231900;
 #[cfg(not(test))]

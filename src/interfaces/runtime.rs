@@ -614,6 +614,7 @@ mod tests {
                 connect_timeout_secs: None,
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: None,
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),

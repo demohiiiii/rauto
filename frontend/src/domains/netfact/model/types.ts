@@ -131,6 +131,7 @@ export interface NetfactRuleMatch {
   profile: string | null;
   vendor: string | null;
   device_model: string | null;
+  serial_number: string | null;
   software_version: string | null;
   groups: string[];
   labels: string[];

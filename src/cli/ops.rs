@@ -6,7 +6,6 @@ use crate::config::connection_import::{self, ConnectionImportReport};
 use crate::config::connection_store::{self, delete_connection};
 use crate::config::device_credential_import::{self, DeviceCredentialImportReport};
 use crate::config::{command_blacklist, content_store::Content, inventory_store, template_loader};
-use crate::device::DeviceClient;
 use anyhow::{Context, Result, anyhow};
 use rneter::session::DetectRequest;
 use rneter::templates::{
@@ -287,38 +286,7 @@ pub(crate) async fn run_device_command(
     match cmd {
         DeviceCommands::Test => {
             let conn = crate::resolve_effective_connection(global_opts).await?;
-            let conn = crate::resolve_autodetect_connection(conn).await?;
-            let handler = template_loader::load_device_profile_for_connection(
-                &conn.device_profile,
-                conn.linux_shell_flavor,
-            )?;
-            let default_mode = template_loader::default_profile_mode_for_connection(
-                &conn.device_profile,
-                &conn.username,
-            )?;
-            let request = crate::manager_connection_request(
-                conn.username.clone(),
-                conn.host.clone(),
-                conn.port,
-                conn.auth.clone(),
-                conn.enable_password.clone(),
-                handler,
-                conn.output_encoding,
-            );
-            let context = crate::manager_execution_context_with_security(
-                None,
-                conn.ssh_security,
-                conn.connect_timeout_secs,
-            )
-            .with_retry_policy(conn.retry_policy);
-            let _client = DeviceClient::connect_with_context(
-                &conn.engine,
-                request,
-                context,
-                default_mode,
-                None,
-            )
-            .await?;
+            let conn = crate::application::connection::test_connection(conn).await?;
             crate::maybe_save_connection_profile(global_opts, &conn).await?;
             println!(
                 "Connection OK: {}@{}:{} ({}, ssh_security={}, linux_shell_flavor={})",

@@ -261,7 +261,7 @@ mod tests {
 
     #[tokio::test]
     async fn device_client_collects_paged_output_from_virtual_device() -> Result<()> {
-        let persona = DevicePersona::builtin("cisco_ios")?.with_paged_reply(
+        let persona = DevicePersona::builtin("cisco_asa")?.with_paged_reply(
             "show inventory",
             "<--- More --->",
             ["NAME: first", "NAME: second", "NAME: third"],
@@ -272,13 +272,11 @@ mod tests {
             &crate::Engine::default(),
             device.connection_request()?,
             device.execution_context(),
-            "User".to_string(),
+            "Enable".to_string(),
             None,
         )
         .await?;
-        let output = client
-            .execute_output("show inventory", Some("Enable"))
-            .await?;
+        let output = client.execute_output("show inventory", None).await?;
 
         assert!(output.content.contains("NAME: first"));
         assert!(output.content.contains("NAME: second"));

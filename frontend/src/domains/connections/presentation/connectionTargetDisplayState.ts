@@ -67,6 +67,7 @@ function savedConnectionRowPresentation(
     safeString(connection.device_profile || "autodetect").trim() ||
     "autodetect";
   const deviceModel = safeString(connection.device_model || "").trim();
+  const serialNumber = safeString(connection.serial_number || "").trim();
   const softwareVersion = safeString(connection.software_version || "").trim();
   const tag =
     firstValue(connection.labels) ||
@@ -93,6 +94,7 @@ function savedConnectionRowPresentation(
       String(port),
       profile,
       deviceModel,
+      serialNumber,
       softwareVersion,
       tag,
       statusLabel,
@@ -100,6 +102,7 @@ function savedConnectionRowPresentation(
       .join(" ")
       .toLowerCase(),
     statusLabel,
+    serialNumber,
     session,
     softwareVersion,
     summary: `${credentialName} · ${host}:${port}`,
@@ -239,6 +242,9 @@ function connectionAutodetectPresentation(
   const detectedVersion = safeString(
     autodetectState?.detectedVersion || "",
   ).trim();
+  const detectedSerialNumber = safeString(
+    autodetectState?.detectedSerialNumber || "",
+  ).trim();
   const warning = safeString(autodetectState?.warning || "").trim();
   return {
     buttons: {
@@ -250,14 +256,17 @@ function connectionAutodetectPresentation(
     detectedModel,
     detectedProfile,
     detectedVersion,
+    detectedSerialNumber,
     detectedProfileLabel: tr("savedConnAutodetectDetected"),
     detectedModelLabel: tr("savedConnAutodetectModel"),
     detectedVersionLabel: tr("savedConnAutodetectVersion"),
+    detectedSerialNumberLabel: tr("savedConnAutodetectSerialNumber"),
     fields: {
       deviceInfo: tr("savedConnDeviceInfoTitle"),
       deviceInfoHint: tr("savedConnDeviceInfoHint"),
       deviceModel: tr("deviceModelLabel"),
       softwareVersion: tr("softwareVersionLabel"),
+      serialNumber: tr("serialNumberLabel"),
     },
     warning,
   };

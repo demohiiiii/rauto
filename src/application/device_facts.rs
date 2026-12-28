@@ -9,6 +9,7 @@ use crate::config::{
     custom_textfsm_store, show_catalog, template_loader, textfsm::extract_device_facts,
 };
 use crate::device::DeviceClient;
+use crate::domain::device::DeviceFacts;
 use crate::interfaces::api::models::{ConnectionFactsDetectResponse, ConnectionTestRequest};
 use serde_json::Value;
 use std::sync::Arc;
@@ -20,6 +21,15 @@ pub(crate) fn connection_facts_response(
     warning: Option<String>,
 ) -> ConnectionFactsDetectResponse {
     let facts = parsed_output.map(extract_device_facts).unwrap_or_default();
+    connection_facts_response_from_facts(device_profile, linux_shell_flavor, facts, warning)
+}
+
+fn connection_facts_response_from_facts(
+    device_profile: &str,
+    linux_shell_flavor: Option<crate::domain::device::LinuxShellFlavor>,
+    facts: DeviceFacts,
+    warning: Option<String>,
+) -> ConnectionFactsDetectResponse {
     let missing_facts = [
         facts.device_model.is_none().then_some("device model"),
         facts
@@ -48,6 +58,7 @@ pub(crate) fn connection_facts_response(
         device_model: facts.device_model,
         linux_shell_flavor,
         software_version: facts.software_version,
+        serial_number: facts.serial_number,
         warning,
     }
 }
@@ -105,8 +116,61 @@ pub(crate) async fn detect_connection_facts(
         ));
     }
 
-    let textfsm_template_content = show
-        .textfsm_template_name
+    let textfsm_template_content = load_textfsm_template_content(&show)?;
+    let (parsed_output, parse_error) = parse_show_output(
+        &output.content,
+        &show.command,
+        textfsm_template_content.as_deref(),
+        &conn.device_profile,
+    );
+    let mut facts = parsed_output
+        .as_ref()
+        .map(extract_device_facts)
+        .unwrap_or_default();
+
+    if facts.serial_number.is_none()
+        && let Some(object) = show_catalog::serial_number_probe_object(platform.as_deref())
+        && let Ok(probe) =
+            show_catalog::resolve_show_command(object, platform.as_deref(), &conn.device_profile)
+        && probe.command != show.command
+        && let Ok(mode) =
+            resolve_effective_mode(probe.mode.as_deref(), &conn.device_profile, &conn.username)
+        && let Ok(probe_output) = client
+            .execute_output(&probe.command, Some(mode.as_str()))
+            .await
+        && probe_output.exit_code.is_none_or(|code| code == 0)
+        && let Ok(template_content) = load_textfsm_template_content(&probe)
+    {
+        let (parsed_probe, _) = parse_show_output(
+            &probe_output.content,
+            &probe.command,
+            template_content.as_deref(),
+            &conn.device_profile,
+        );
+        if let Some(parsed_probe) = parsed_probe {
+            let probe_facts = extract_device_facts(&parsed_probe);
+            facts.serial_number = probe_facts.serial_number;
+            if facts.device_model.is_none() {
+                facts.device_model = probe_facts.device_model;
+            }
+            if facts.software_version.is_none() {
+                facts.software_version = probe_facts.software_version;
+            }
+        }
+    }
+
+    Ok(connection_facts_response_from_facts(
+        &conn.device_profile,
+        conn.linux_shell_flavor,
+        facts,
+        parse_error,
+    ))
+}
+
+fn load_textfsm_template_content(
+    show: &show_catalog::ShowCommand,
+) -> Result<Option<String>, ApiError> {
+    show.textfsm_template_name
         .as_deref()
         .map(|name| {
             custom_textfsm_store::load_template(name)
@@ -116,21 +180,23 @@ pub(crate) async fn detect_connection_facts(
                     ApiError::bad_request(format!("TextFSM template '{}' not found", name))
                 })
         })
-        .transpose()?;
-    let (parsed_output, parse_error) = parse_textfsm_output_optional(
-        &output.content,
-        &show.command,
+        .transpose()
+}
+
+fn parse_show_output(
+    output: &str,
+    command: &str,
+    template_content: Option<&str>,
+    device_profile: &str,
+) -> (Option<Value>, Option<String>) {
+    parse_textfsm_output_optional(
+        output,
+        command,
         WebTextfsmParseOptions {
-            template_content: textfsm_template_content.as_deref(),
+            template_content,
             enabled: true,
-            device_profile: Some(conn.device_profile.as_str()),
+            device_profile: Some(device_profile),
             ..Default::default()
         },
-    );
-    Ok(connection_facts_response(
-        &conn.device_profile,
-        conn.linux_shell_flavor,
-        parsed_output.as_ref(),
-        parse_error,
-    ))
+    )
 }

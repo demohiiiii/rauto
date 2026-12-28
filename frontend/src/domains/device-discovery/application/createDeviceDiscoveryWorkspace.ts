@@ -268,6 +268,9 @@ export function createDeviceDiscoveryWorkspace(
             port: result.port,
             connection_name: display.connectionNames[key] || "",
             credential_id: result.credential_id,
+            ...(result.serial_number
+              ? { serial_number: result.serial_number }
+              : {}),
             overwrite: false,
           };
         }),

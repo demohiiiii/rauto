@@ -174,6 +174,7 @@ impl RouteTestContext {
                 connect_timeout_secs: Some(10),
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: Some(SshSecurityProfile::TestNoCheck),
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),
@@ -1606,7 +1607,11 @@ fn business_command_delta(device: &FakeSshDevice, cursor: &mut usize) -> Vec<Str
         .filter(|command| {
             !matches!(
                 command.as_str(),
-                "enable" | DEFAULT_ENABLE_PASSWORD | "terminal pager 0" | "disable"
+                "enable"
+                    | DEFAULT_ENABLE_PASSWORD
+                    | "terminal pager 0"
+                    | "terminal length 0"
+                    | "disable"
             )
         })
         .cloned()
@@ -1857,6 +1862,123 @@ fn service_shutdown_closes_only_its_own_pool() {
         assert!(service.is_closed());
         assert!(!independent.is_closed());
         assert_eq!(host.close_all().await.unwrap(), 1);
+    });
+}
+
+#[test]
+fn cisco_serial_number_is_a_scalar_in_detection_and_saved_connections() {
+    run_route_test(|context| async move {
+        let persona = DevicePersona::builtin("cisco_asa").unwrap().with_canned_reply(
+            "show version",
+            "Cisco Adaptive Security Appliance Software Version 9.16(4)\nHardware: ASA5516\nSerial Number: FCH00123456",
+        );
+        let device = context
+            .spawn_with_profile("asa-serial", "cisco_asa", persona, vec![], vec![])
+            .await;
+        let response = context
+            .post_json(
+                "/api/connection/detect-facts",
+                json!({"connection": {"connection_name": device.connection_name}}),
+            )
+            .await;
+        assert_eq!(response.assert_ok()["serial_number"], "FCH00123456");
+        assert_eq!(command_attempts(&device.handle, "show inventory"), 0);
+
+        let mut saved = db::connection_store::require_connection(&device.connection_name)
+            .await
+            .unwrap();
+        saved.serial_number = Some("FCH00123456".into());
+        db::connection_store::store_connection(&device.connection_name, saved)
+            .await
+            .unwrap();
+        let list = context.get_json("/api/connections").await;
+        assert_eq!(list.assert_ok()[0]["serial_number"], "FCH00123456");
+        let detail = context.get_json("/api/connections/asa-serial").await;
+        assert_eq!(
+            detail.assert_ok()["connection"]["serial_number"],
+            "FCH00123456"
+        );
+        let stored = db::connection_store::require_connection(&device.connection_name)
+            .await
+            .unwrap();
+        assert_eq!(stored.serial_number.as_deref(), Some("FCH00123456"));
+    });
+}
+
+#[test]
+fn empty_cisco_serial_number_falls_back_to_inventory() {
+    run_route_test(|context| async move {
+        let persona = DevicePersona::builtin("cisco_ios").unwrap().with_canned_reply(
+            "show inventory",
+            "NAME: \"Chassis\", DESCR: \"Cisco Catalyst\"\nPID: C9300-24P, VID: V01, SN: FOC00001234",
+        );
+        let device = context
+            .spawn_cisco_with("ios-serial", persona, vec![], vec![])
+            .await;
+        let response = context
+            .post_json(
+                "/api/connection/detect-facts",
+                json!({"connection": {"connection_name": device.connection_name}}),
+            )
+            .await;
+        assert_eq!(response.assert_ok()["serial_number"], "FOC00001234");
+        assert_eq!(command_attempts(&device.handle, "show inventory"), 1);
+    });
+}
+
+#[test]
+fn connection_test_checks_only_login_even_with_enable_configured() {
+    run_route_test(|context| async move {
+        let device = context
+            .spawn_with_profile(
+                "asa-login",
+                "cisco_asa",
+                DevicePersona::builtin("cisco_asa").unwrap(),
+                vec![],
+                vec![],
+            )
+            .await;
+        let login_only = create_credential(&DeviceCredentialInput {
+            name: "login-only".into(),
+            username: DEFAULT_USERNAME.into(),
+            password: Some(DEFAULT_PASSWORD.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        for credential in [&context.credential_id, &login_only.id] {
+            let response = context
+                .post_json(
+                    "/api/connection/test",
+                    json!({"connection": {"connection_name": device.connection_name, "credential_id": credential}}),
+                )
+                .await;
+            assert_eq!(response.assert_ok()["device_profile"], "cisco_asa");
+            assert!(device.handle.received_commands().is_empty());
+        }
+
+        let autodetect = json!({"connection": {"connection_name": device.connection_name, "device_profile": "autodetect"}});
+        let response = context
+            .post_json("/api/connection/test", autodetect.clone())
+            .await;
+        assert_eq!(response.assert_ok()["device_profile"], "cisco_asa");
+        assert!(command_attempts(&device.handle, "show version") > 0);
+        assert_eq!(command_attempts(&device.handle, "enable"), 0);
+        let probes = device.handle.received_commands();
+        context
+            .post_json("/api/connection/test", autodetect)
+            .await
+            .assert_ok();
+        assert_eq!(device.handle.received_commands(), probes);
+
+        context
+            .post_json(
+                "/api/connection/connect",
+                json!({"connection": {"connection_name": device.connection_name}}),
+            )
+            .await
+            .assert_ok();
+        assert_eq!(command_attempts(&device.handle, "enable"), 1);
+        assert_eq!(command_attempts(&device.handle, "terminal pager 0"), 1);
     });
 }
 
@@ -4070,6 +4192,7 @@ fn http_orchestration_preview_preserves_types_when_tokens_and_passwords_match_th
                     connect_timeout_secs: None,
                     device_model: None,
                     software_version: None,
+                    serial_number: None,
                     ssh_security: None,
                     linux_shell_flavor: None,
                     output_encoding: Default::default(),

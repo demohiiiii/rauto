@@ -9,6 +9,8 @@
     detectedProfileLabel?: string;
     detectedVersion?: string;
     detectedVersionLabel?: string;
+    detectedSerialNumber?: string;
+    detectedSerialNumberLabel?: string;
     warning?: string;
   }
 
@@ -19,12 +21,14 @@
     detectedProfileLabel = "",
     detectedVersion = "",
     detectedVersionLabel = "",
+    detectedSerialNumber = "",
+    detectedSerialNumberLabel = "",
     warning = "",
   }: Props = $props();
 </script>
 
 <div class="min-w-0" aria-live="polite">
-  {#if detectedProfile || detectedModel || detectedVersion}
+  {#if detectedProfile || detectedModel || detectedVersion || detectedSerialNumber}
     <div class="flex min-h-8 min-w-0 flex-wrap items-center gap-2 text-sm">
       <RadarIcon class="size-4 shrink-0 text-primary" aria-hidden="true" />
       {#if detectedProfile}
@@ -49,6 +53,14 @@
         </span>
         <Badge variant="outline" class="max-w-full font-mono">
           <span class="truncate">{detectedVersion}</span>
+        </Badge>
+      {/if}
+      {#if detectedSerialNumber}
+        <span class="shrink-0 text-muted-foreground">
+          {detectedSerialNumberLabel}
+        </span>
+        <Badge variant="outline" class="max-w-full font-mono">
+          <span class="truncate">{detectedSerialNumber}</span>
         </Badge>
       {/if}
     </div>

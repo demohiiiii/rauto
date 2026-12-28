@@ -40,6 +40,7 @@
       reuseHint: t("connLibraryReuseHint"),
       fieldPlatform: t("showResultPlatform"),
       fieldModel: t("savedConnAutodetectModel"),
+      fieldSerialNumber: t("savedConnAutodetectSerialNumber"),
       fieldSoftwareVersion: t("savedConnAutodetectVersion"),
       fieldPort: t("fieldPort"),
       fieldLabels: t("batchShowLabelsLabel"),
@@ -380,6 +381,20 @@
             </p>
             <p class="mt-2 truncate font-mono text-lg font-bold">
               {selectedConnectionRow?.softwareVersion || "-"}
+            </p>
+          </div>
+          <div
+            class="col-span-full flex flex-wrap items-center gap-x-4 gap-y-1 rounded-2xl border border-border bg-card px-4 py-3 shadow-xs"
+          >
+            <p
+              class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+            >
+              {i18nLabels.fieldSerialNumber}
+            </p>
+            <p
+              class="min-w-0 select-all break-all font-mono text-base font-bold"
+            >
+              {selectedConnectionRow?.serialNumber || "-"}
             </p>
           </div>
           <div class="rounded-2xl border border-border bg-card p-4 shadow-xs">

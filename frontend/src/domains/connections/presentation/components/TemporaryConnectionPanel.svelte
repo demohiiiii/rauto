@@ -65,6 +65,7 @@
     onTemporaryPortInput,
     onTemporarySshSecurityChange,
     onTemporarySoftwareVersionInput,
+    onTemporarySerialNumberInput,
     setPanelContext,
     setEnabled: setTemporaryConnectionEnabled,
     temporaryBasicFieldsDisplayStateStore,
@@ -161,7 +162,7 @@
           temporaryDisplay.fields.deviceInfo,
           temporaryDisplay.fields.deviceInfoHint,
         )}
-        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div class="grid gap-1.5">
             <span
               class="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
@@ -174,6 +175,20 @@
               placeholderText={temporaryBasicFieldsDisplay.deviceModelInput
                 .placeholder}
               onValueInput={onTemporaryDeviceModelInput}
+            />
+          </div>
+          <div class="grid gap-1.5">
+            <span
+              class="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
+            >
+              {temporaryDisplay.fields.serialNumber}
+            </span>
+            <PlainInputField
+              value={temporaryDraft.serialNumber}
+              aria-label={temporaryDisplay.fields.serialNumber}
+              placeholderText={temporaryBasicFieldsDisplay.serialNumberInput
+                .placeholder}
+              onValueInput={onTemporarySerialNumberInput}
             />
           </div>
           <div class="grid gap-1.5">
@@ -261,6 +276,8 @@
         detectedProfileLabel={temporaryDisplay.detectedProfileLabel}
         detectedVersion={temporaryDisplay.detectedVersion}
         detectedVersionLabel={temporaryDisplay.detectedVersionLabel}
+        detectedSerialNumber={temporaryDisplay.detectedSerialNumber}
+        detectedSerialNumberLabel={temporaryDisplay.detectedSerialNumberLabel}
         warning={temporaryDisplay.warning}
       />
     </div>

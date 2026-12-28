@@ -121,7 +121,7 @@ dns = "show dns"
 "fw-stat" = "fw stat"
 
 [platforms.cisco_asa]
-version = "show version"
+version = { command = "show version", mode = "Login|Enable" }
 interfaces = "show interface"
 "interface-brief" = "show interface ip brief"
 route = "show route"
@@ -139,7 +139,7 @@ policy = "show access-list"
 "bgp-summary" = "show bgp summary"
 "ospf-neighbor" = "show ospf neighbor"
 module = "show module"
-inventory = "show inventory"
+inventory = { command = "show inventory", mode = "Login|Enable" }
 logging = "show logging"
 failover = "show failover"
 "license-all" = "show license all"
@@ -158,7 +158,7 @@ name = "show name"
 dir = "dir"
 
 [platforms.cisco_ios]
-version = "show version"
+version = { command = "show version", mode = "Login|Enable" }
 interfaces = "show interfaces"
 "interface-brief" = "show ip interface brief"
 "interfaces-description" = "show interfaces description"
@@ -192,7 +192,7 @@ bgp = "show ip bgp"
 "snmp-community" = "show snmp community"
 temperature = "show environment temperature"
 module = "show module"
-inventory = "show inventory"
+inventory = { command = "show inventory", mode = "Login|Enable" }
 "cdp-neighbors" = "show cdp neighbors"
 "cdp-neighbors-detail" = "show cdp neighbors detail"
 "etherchannel-summary" = "show etherchannel summary"
@@ -347,6 +347,7 @@ clock = "display clock"
 
 [platforms.juniper_junos]
 version = "show version"
+"chassis-hardware" = "show chassis hardware"
 interfaces = "show interfaces"
 route = "show route summary"
 arp = "show arp no-resolve"
@@ -390,6 +391,7 @@ arp = "show arp"
 
 [platforms.linux]
 version = "cat /etc/os-release"
+hardware = "dmidecode -t system"
 hostname = "hostname"
 kernel = "uname -a"
 uptime = "uptime"

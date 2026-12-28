@@ -13,15 +13,41 @@ import {
   savedConnectionEditorDetectionPayload,
   savedConnectionEditorTestPayload,
 } from "../src/domains/connections/application/connectionEditorState.js";
+import { savedConnectionLibraryPresentation } from "../src/domains/connections/presentation/connectionTargetDisplayState.js";
+
+test("the workbench displays and searches the selected device serial without carrying it to another target", () => {
+  const connections = [
+    { name: "core", serial_number: null },
+    { name: "edge", serial_number: " FCH00123456 " },
+  ];
+  const selected = savedConnectionLibraryPresentation({
+    connections,
+    selected: "edge",
+  });
+  assert.equal(selected.selectedConnectionRow?.serialNumber, "FCH00123456");
+  assert.deepEqual(
+    selected.connectionRows
+      .filter((row) => row.searchText.includes("fch0012"))
+      .map((row) => row.name),
+    ["edge"],
+  );
+  const switched = savedConnectionLibraryPresentation({
+    connections,
+    selected: "core",
+  });
+  assert.equal(switched.selectedConnectionRow?.serialNumber, "");
+});
 
 test("saved connection draft carries optional device facts", () => {
   const draft = savedConnectionEditorDraftDefaults();
   applySavedConnectionEditorDraftFromFormState(draft, {
     device_model: "C9300-48P",
+    serial_number: "FOC00123456",
     software_version: "17.9.5",
   });
 
   assert.equal(draft.deviceModel, "C9300-48P");
+  assert.equal(draft.serialNumber, "FOC00123456");
   assert.equal(draft.softwareVersion, "17.9.5");
 });
 
@@ -29,10 +55,12 @@ test("temporary connection draft carries optional device facts", () => {
   const draft = temporaryConnectionDraftDefaults();
   applyTemporaryConnectionDraftFromFormState(draft, {
     device_model: "CE6857-48S6CQ",
+    serial_number: "SN-00042",
     software_version: "V300R023C10SPC500",
   });
 
   assert.equal(draft.deviceModel, "CE6857-48S6CQ");
+  assert.equal(draft.serialNumber, "SN-00042");
   assert.equal(draft.softwareVersion, "V300R023C10SPC500");
   assert.equal(draft.deviceProfile, "autodetect");
 });
@@ -42,6 +70,7 @@ test("detected facts only replace draft fields when values are non-empty", () =>
     detectedConnectionFactsPatch({
       device_profile: "cisco_ios",
       device_model: "",
+      serial_number: "  ",
       software_version: null,
     }),
     { deviceProfile: "cisco_ios" },
@@ -50,11 +79,13 @@ test("detected facts only replace draft fields when values are non-empty", () =>
     detectedConnectionFactsPatch({
       device_profile: "juniper_junos",
       device_model: "MX204",
+      serial_number: " JN-123 ",
       software_version: "23.4R1-S2.1",
     }),
     {
       deviceModel: "MX204",
       deviceProfile: "juniper_junos",
+      serialNumber: "JN-123",
       softwareVersion: "23.4R1-S2.1",
     },
   );

@@ -54,6 +54,8 @@ pub struct ImportDiscoveryResultItem {
     #[serde(default)]
     pub credential_id: Option<String>,
     #[serde(default)]
+    pub serial_number: Option<String>,
+    #[serde(default)]
     pub groups: Option<Vec<String>>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,

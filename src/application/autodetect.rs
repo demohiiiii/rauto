@@ -1,37 +1,38 @@
+use crate::application::connection::EffectiveConnection;
 use crate::config::autodetect_cache;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::template_loader;
 use anyhow::Result;
-use rneter::session::{DetectRequest, ExecutionContext};
+use rneter::session::{ConnectionMode, DetectRequest, ExecutionContext};
 use rneter::templates::DetectConnectPolicy;
 use tracing::{info, warn};
 
-pub(crate) async fn resolve_connection_profile(
-    engine: &crate::Engine,
-    request: DetectRequest,
-    enable_password: Option<String>,
+pub(super) enum ProfileResolution {
+    Known,
+    Connected,
+}
+
+pub(super) async fn resolve_connection_profile(
+    conn: &mut EffectiveConnection,
     context: ExecutionContext,
-    mut device_profile: String,
-    mut linux_shell_flavor: Option<LinuxShellFlavor>,
-    force_autodetect: bool,
-) -> Result<(String, Option<LinuxShellFlavor>)> {
-    if !template_loader::is_autodetect_profile_name(&device_profile) {
-        return Ok((device_profile, linux_shell_flavor));
+) -> Result<ProfileResolution> {
+    if !template_loader::is_autodetect_profile_name(&conn.device_profile) {
+        return Ok(ProfileResolution::Known);
     }
 
-    let host = request.addr.clone();
-    let port = request.port;
-    if force_autodetect {
+    let host = conn.host.as_str();
+    let port = conn.port;
+    if conn.force_autodetect {
         info!("Bypassing autodetect cache and reprobe requested for {host}:{port}");
     } else {
-        match autodetect_cache::load_cached_profile(&host, port).await {
+        match autodetect_cache::load_cached_profile(host, port).await {
             Ok(Some(profile)) => {
                 info!("Reusing cached autodetected device profile '{profile}' for {host}:{port}");
-                device_profile = profile;
                 // Older cache entries only contain the profile. Reprobe Linux
                 // targets without an explicit shell so fish is handled correctly.
-                if !device_profile.eq_ignore_ascii_case("linux") || linux_shell_flavor.is_some() {
-                    return Ok((device_profile, linux_shell_flavor));
+                if !profile.eq_ignore_ascii_case("linux") || conn.linux_shell_flavor.is_some() {
+                    conn.device_profile = profile;
+                    return Ok(ProfileResolution::Known);
                 }
                 info!(
                     "Cached Linux profile for {host}:{port} has no shell flavor; reprobing shell"
@@ -42,15 +43,33 @@ pub(crate) async fn resolve_connection_profile(
         }
     }
 
-    let _lease = engine.acquire(&host, port).await;
-    let connected = engine
+    let request = DetectRequest::new_with_auth(
+        conn.username.clone(),
+        conn.host.clone(),
+        port,
+        conn.auth.clone(),
+    )
+    .with_output_encoding(conn.output_encoding.to_text_encoding());
+    let mut templates = template_loader::autodetect_template_definitions().await?;
+    let enable_password = match context.connection_mode {
+        ConnectionMode::Pooled => conn.enable_password.clone(),
+        ConnectionMode::OneShot => {
+            for template in &mut templates {
+                template.handler_config.hooks = Default::default();
+            }
+            None
+        }
+    };
+    let _lease = conn.engine.acquire(host, port).await;
+    let connected = conn
+        .engine
         .manager
         .autodetect_and_connect_with_templates_and_context(
             request,
             enable_password,
             context,
             DetectConnectPolicy::default(),
-            template_loader::autodetect_template_definitions().await?,
+            templates,
         )
         .await?;
     let best = connected
@@ -62,33 +81,31 @@ pub(crate) async fn resolve_connection_profile(
         "Device profile autodetected as '{}' (confidence={:?}, score={})",
         best.template_name, best.confidence, best.score
     );
-    if let Err(err) = autodetect_cache::save_cached_profile(&host, port, &best.template_name).await
-    {
+    if let Err(err) = autodetect_cache::save_cached_profile(host, port, &best.template_name).await {
         warn!(
             "failed to save autodetect cache for {host}:{port} -> {}: {err}",
             best.template_name
         );
     }
-    device_profile = best.template_name.clone();
-    if device_profile.eq_ignore_ascii_case("linux") && linux_shell_flavor.is_none() {
-        linux_shell_flavor = connected
+    conn.device_profile = best.template_name.clone();
+    if conn.device_profile.eq_ignore_ascii_case("linux") && conn.linux_shell_flavor.is_none() {
+        conn.linux_shell_flavor = connected
             .report
             .linux_shell_flavor
             .map(LinuxShellFlavor::from_device_shell_flavor);
         info!(
             "Detected Linux shell flavor '{}' for {host}:{port}",
-            linux_shell_flavor
+            conn.linux_shell_flavor
                 .map(|flavor| flavor.to_string())
                 .unwrap_or_else(|| "posix".to_string())
         );
     }
-    Ok((device_profile, linux_shell_flavor))
+    Ok(ProfileResolution::Connected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EffectiveConnection;
     use crate::config::ssh_security::SshSecurityProfile;
     use crate::infrastructure::db;
     use rneter::testkit::{DevicePersona, FakeSshDevice};

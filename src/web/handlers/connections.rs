@@ -14,13 +14,10 @@ use crate::web::models::{
     SavedConnectionMeta, UpsertConnectionRequest, UpsertInventoryGroupRequest,
     UpsertInventoryLabelRequest,
 };
-use crate::web::state::{
-    AppState, merge_connection_options, resolve_autodetect_connection,
-    resolve_autodetect_connection_with_mode,
-};
+use crate::web::state::{AppState, merge_connection_options, resolve_autodetect_connection};
 use axum::Json;
 use axum::extract::{Multipart, Path, Query, State};
-use rneter::session::{ConnectionMode, SessionRecorder};
+use rneter::session::SessionRecorder;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -90,34 +87,8 @@ pub async fn test_connection(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ConnectionTestRequest>,
 ) -> Result<Json<ConnectionTestResponse>, ApiError> {
-    let conn = resolve_autodetect_connection_with_mode(
-        merge_connection_options(&state.defaults, req.connection).await?,
-        ConnectionMode::OneShot,
-    )
-    .await?;
-    let context = conn
-        .execution_context()
-        .with_connection_mode(ConnectionMode::OneShot)
-        .with_keep_alive(false)
-        .with_retry_policy(conn.retry_policy);
-    let handler = template_loader::load_device_profile_for_connection(
-        &conn.device_profile,
-        conn.linux_shell_flavor,
-    )?;
-    let default_mode =
-        template_loader::default_profile_mode_for_connection(&conn.device_profile, &conn.username)?;
-    let request = crate::manager_connection_request(
-        conn.username.clone(),
-        conn.host.clone(),
-        conn.port,
-        conn.auth,
-        conn.enable_password,
-        handler,
-        conn.output_encoding,
-    );
-    let _client =
-        DeviceClient::connect_with_context(&conn.engine, request, context, default_mode, None)
-            .await?;
+    let conn = merge_connection_options(&state.defaults, req.connection).await?;
+    let conn = crate::application::connection::test_connection(conn).await?;
     Ok(Json(ConnectionTestResponse {
         ok: true,
         host: conn.host,
@@ -164,6 +135,7 @@ pub async fn list_connections() -> Result<Json<Vec<SavedConnectionMeta>>, ApiErr
                 connect_timeout_secs: data.connect_timeout_secs,
                 device_model: data.device_model,
                 software_version: data.software_version,
+                serial_number: data.serial_number,
                 ssh_security: data.ssh_security,
                 linux_shell_flavor: data.linux_shell_flavor,
                 output_encoding: data.output_encoding,
@@ -397,6 +369,7 @@ pub async fn upsert_connection(
         connect_timeout_secs: input.connect_timeout_secs,
         device_model: normalize_optional_text(input.device_model),
         software_version: normalize_optional_text(input.software_version),
+        serial_number: normalize_optional_text(input.serial_number),
         ssh_security: input
             .ssh_security
             .or_else(|| existing.and_then(|item| item.ssh_security)),

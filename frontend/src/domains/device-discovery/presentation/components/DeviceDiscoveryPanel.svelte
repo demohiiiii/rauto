@@ -433,6 +433,7 @@
               </Table.Head>
               <Table.Head>{t("showResultPlatform")}</Table.Head>
               <Table.Head>{t("savedConnAutodetectModel")}</Table.Head>
+              <Table.Head>{t("savedConnAutodetectSerialNumber")}</Table.Head>
               <Table.Head>{t("savedConnAutodetectVersion")}</Table.Head>
               <Table.Head>{t("credentialName")}</Table.Head>
               <Table.Head class="min-w-56">
@@ -471,6 +472,7 @@
                   </Table.Cell>
                   <Table.Cell>{result.device_profile || "-"}</Table.Cell>
                   <Table.Cell>{result.device_model || "-"}</Table.Cell>
+                  <Table.Cell>{result.serial_number || "-"}</Table.Cell>
                   <Table.Cell>{result.software_version || "-"}</Table.Cell>
                   <Table.Cell>{result.credentialName}</Table.Cell>
                   <Table.Cell>
@@ -491,7 +493,7 @@
             {:else}
               <Table.Row>
                 <Table.Cell
-                  colspan={9}
+                  colspan={10}
                   class="h-32 text-center text-muted-foreground"
                 >
                   {t("deviceDiscoveryResultsEmpty")}

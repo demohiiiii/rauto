@@ -56,6 +56,7 @@
     onSavedEditorPortInput,
     onSavedEditorSshSecurityChange,
     onSavedEditorSoftwareVersionInput,
+    onSavedEditorSerialNumberInput,
     saveConnection,
     setEnabled: setEditorEnabled,
     setEditorContext,
@@ -144,7 +145,7 @@
           editorDisplay.fields.deviceInfo,
           editorDisplay.fields.deviceInfoHint,
         )}
-        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div class="grid gap-1.5">
             <span
               class="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
@@ -157,6 +158,20 @@
               placeholderText={editorBasicFieldsDisplay.deviceModelInput
                 .placeholder}
               onValueInput={onSavedEditorDeviceModelInput}
+            />
+          </div>
+          <div class="grid gap-1.5">
+            <span
+              class="text-xs font-semibold uppercase tracking-wide text-muted-foreground"
+            >
+              {editorDisplay.fields.serialNumber}
+            </span>
+            <PlainInputField
+              value={editorDraft.serialNumber}
+              aria-label={editorDisplay.fields.serialNumber}
+              placeholderText={editorBasicFieldsDisplay.serialNumberInput
+                .placeholder}
+              onValueInput={onSavedEditorSerialNumberInput}
             />
           </div>
           <div class="grid gap-1.5">
@@ -221,6 +236,8 @@
         detectedProfileLabel={editorDisplay.detectedProfileLabel}
         detectedVersion={editorDisplay.detectedVersion}
         detectedVersionLabel={editorDisplay.detectedVersionLabel}
+        detectedSerialNumber={editorDisplay.detectedSerialNumber}
+        detectedSerialNumberLabel={editorDisplay.detectedSerialNumberLabel}
         warning={editorDisplay.warning}
       />
     </div>

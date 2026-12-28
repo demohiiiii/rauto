@@ -41,7 +41,7 @@ async fn devices(
     name: Option<&str>,
 ) -> Result<Vec<BindingDevice>> {
     let rows = sqlx::query(
-        "SELECT c.name,c.host,c.device_profile,c.device_model,c.software_version,c.enabled,c.labels_json,c.vars_json,(SELECT json_group_array(group_name) FROM (SELECT group_name FROM inventory_group_members WHERE connection_name=c.name ORDER BY group_name)) AS groups_json FROM connections c WHERE (? IS NULL OR c.name=?) ORDER BY c.name",
+        "SELECT c.name,c.host,c.device_profile,c.device_model,c.software_version,c.serial_number,c.enabled,c.labels_json,c.vars_json,(SELECT json_group_array(group_name) FROM (SELECT group_name FROM inventory_group_members WHERE connection_name=c.name ORDER BY group_name)) AS groups_json FROM connections c WHERE (? IS NULL OR c.name=?) ORDER BY c.name",
     ).bind(name).bind(name).fetch_all(&mut **tx).await?;
     rows.into_iter()
         .map(|row| {
@@ -66,6 +66,7 @@ async fn devices(
                 vendor,
                 device_model: row.get("device_model"),
                 software_version: row.get("software_version"),
+                serial_number: row.get("serial_number"),
                 groups: serde_json::from_str(&row.get::<String, _>("groups_json"))?,
                 labels: serde_json::from_str(&row.get::<String, _>("labels_json"))?,
                 enabled: row.get("enabled"),

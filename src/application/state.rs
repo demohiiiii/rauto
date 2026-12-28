@@ -452,6 +452,7 @@ pub async fn merge_connection_options(
         connect_timeout_secs: None,
         device_model: None,
         software_version: None,
+        serial_number: None,
         ssh_security: None,
         linux_shell_flavor: None,
         output_encoding: None,
@@ -486,18 +487,9 @@ pub async fn merge_connection_options(
 pub async fn resolve_autodetect_connection(
     conn: ResolvedConnection,
 ) -> Result<ResolvedConnection, ApiError> {
-    resolve_autodetect_connection_with_mode(conn, rneter::session::ConnectionMode::Pooled).await
-}
-
-pub async fn resolve_autodetect_connection_with_mode(
-    mut conn: ResolvedConnection,
-    connection_mode: rneter::session::ConnectionMode,
-) -> Result<ResolvedConnection, ApiError> {
-    let context = conn
-        .execution_context()
-        .with_connection_mode(connection_mode);
-    conn.autodetect(context).await?;
-    Ok(conn)
+    crate::application::connection::resolve_autodetect_connection(conn)
+        .await
+        .map_err(ApiError::from)
 }
 
 async fn merge_connection_sources(
@@ -720,6 +712,7 @@ mod tests {
             connect_timeout_secs: Some(45),
             device_model: None,
             software_version: None,
+            serial_number: None,
             ssh_security: Some(SshSecurityProfile::Secure),
             linux_shell_flavor: None,
             output_encoding: DeviceEncoding::Gbk,
@@ -745,6 +738,7 @@ mod tests {
             connect_timeout_secs: None,
             device_model: None,
             software_version: None,
+            serial_number: None,
             ssh_security: Some(SshSecurityProfile::LegacyCompatible),
             linux_shell_flavor: None,
             output_encoding: None,

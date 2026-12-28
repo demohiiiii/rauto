@@ -85,6 +85,7 @@ const CONNECTION_FORM_TEXT_FIELDS: (keyof TemporaryConnectionFormState)[] = [
   "linux_shell_flavor",
   "output_encoding",
   "port",
+  "serial_number",
   "ssh_security",
   "software_version",
 ];
@@ -109,6 +110,7 @@ let temporaryConnectionFormState: TemporaryConnectionFormState = {
   linux_shell_flavor: "",
   output_encoding: "utf8",
   port: "",
+  serial_number: "",
   ssh_security: "",
   software_version: "",
 };
@@ -131,6 +133,7 @@ function temporaryConnectionFormStateFromDraft(
     linux_shell_flavor: draft.linuxShellFlavor,
     output_encoding: draft.outputEncoding || "utf8",
     port: draft.port,
+    serial_number: draft.serialNumber || "",
     ssh_security: draft.sshSecurity,
     software_version: draft.softwareVersion,
   };
@@ -176,6 +179,11 @@ export function temporaryConnectionBasicFieldWiring(draft: ConnectionDraft) {
     onSoftwareVersionInput(fieldValue: unknown) {
       applyTemporaryConnectionDraftChange(draft, {
         softwareVersion: safeString(fieldValue || ""),
+      });
+    },
+    onSerialNumberInput(fieldValue: unknown) {
+      applyTemporaryConnectionDraftChange(draft, {
+        serialNumber: safeString(fieldValue || ""),
       });
     },
   };
@@ -281,6 +289,7 @@ function savedConnectionDetails(
     credentialRequired: savedConnection.credential_required === true,
     profile: profile || "autodetect",
     device_model: safeString(savedConnection.device_model || "").trim(),
+    serial_number: safeString(savedConnection.serial_number || "").trim(),
     software_version: safeString(savedConnection.software_version || "").trim(),
     ssh_security: safeString(savedConnection.ssh_security || "").trim(),
     linux_shell_flavor: safeString(linuxShellFlavor).trim(),
@@ -322,6 +331,9 @@ function buildCurrentTemporaryConnectionDetails(): ConnectionTargetDetails {
     software_version: safeString(
       temporaryConnectionFormState.software_version || "",
     ).trim(),
+    serial_number: safeString(
+      temporaryConnectionFormState.serial_number || "",
+    ).trim(),
     kind: "temporary",
     note: t("sidebarConnectionTemporaryHint"),
   };
@@ -342,6 +354,7 @@ function buildTemporaryConnectionDetailsFromPersisted(
     profile:
       safeString(parsed.device_profile || "autodetect").trim() || "autodetect",
     device_model: safeString(parsed.device_model || "").trim(),
+    serial_number: safeString(parsed.serial_number || "").trim(),
     software_version: safeString(parsed.software_version || "").trim(),
     kind: "temporary",
     note: t("sidebarConnectionTemporaryHint"),
@@ -359,6 +372,7 @@ function persistedTemporaryConnectionTarget(
     device_profile:
       safeString(details.profile || "autodetect").trim() || "autodetect",
     device_model: safeString(details.device_model || "").trim(),
+    serial_number: safeString(details.serial_number || "").trim(),
     software_version: safeString(details.software_version || "").trim(),
     ssh_security: safeString(
       temporaryConnectionFormState.ssh_security || "",
@@ -386,6 +400,7 @@ function restoreTemporaryConnectionFormFromPersisted(
   setTemporaryConnectionFormValues({
     credential_id: safeString(parsed.credential_id || "").trim(),
     device_model: safeString(parsed.device_model || "").trim(),
+    serial_number: safeString(parsed.serial_number || "").trim(),
     device_profile:
       safeString(parsed.device_profile || "autodetect").trim() || "autodetect",
     enabled: parsed.enabled !== false,
@@ -478,6 +493,7 @@ function applyConnectionForm(
   setTemporaryConnectionFormValues({
     credential_id: displayString(connection.credential_id || ""),
     device_model: displayString(connection.device_model || ""),
+    serial_number: displayString(connection.serial_number || ""),
     device_profile: displayString(connection.device_profile || ""),
     enabled: connection.enabled !== false,
     host: displayString(connection.host || ""),
@@ -680,6 +696,7 @@ function connectionPayloadFromValues(
       safeString(values.output_encoding || "utf8").trim() || "utf8",
     device_profile: safeString(values.device_profile || "").trim() || null,
     device_model: safeString(values.device_model || "").trim() || null,
+    serial_number: safeString(values.serial_number || "").trim() || null,
     software_version: safeString(values.software_version || "").trim() || null,
     enabled: values.enabled !== false,
     labels: Array.isArray(labels) ? [...labels] : [],
@@ -770,6 +787,7 @@ export async function detectTemporaryConnectionFacts(): Promise<ConnectionFactsR
     ...(patch.softwareVersion
       ? { software_version: patch.softwareVersion }
       : {}),
+    ...(patch.serialNumber ? { serial_number: patch.serialNumber } : {}),
   });
   refreshActiveTemporaryConnectionTarget();
   return detectResult;

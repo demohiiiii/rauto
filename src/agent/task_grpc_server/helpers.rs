@@ -467,6 +467,7 @@ pub(super) fn connection_ref_to_request(
         connect_timeout_secs: None,
         device_model: optional_string(connection.device_model),
         software_version: optional_string(connection.software_version),
+        serial_number: None,
         ssh_security: parse_ssh_security(&connection.ssh_security)?,
         linux_shell_flavor: parse_linux_shell_flavor(&connection.linux_shell_flavor)?,
         output_encoding: parse_output_encoding(&connection.output_encoding)?,

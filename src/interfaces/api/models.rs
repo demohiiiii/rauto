@@ -60,6 +60,8 @@ pub struct ConnectionRequest {
     pub device_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
     pub ssh_security: Option<SshSecurityProfile>,
     pub linux_shell_flavor: Option<LinuxShellFlavor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +114,7 @@ pub struct ConnectionFactsDetectResponse {
     pub device_model: Option<String>,
     pub linux_shell_flavor: Option<LinuxShellFlavor>,
     pub software_version: Option<String>,
+    pub serial_number: Option<String>,
     pub warning: Option<String>,
 }
 
@@ -166,6 +169,7 @@ pub struct SavedConnectionMeta {
     pub connect_timeout_secs: Option<u64>,
     pub device_model: Option<String>,
     pub software_version: Option<String>,
+    pub serial_number: Option<String>,
     pub ssh_security: Option<SshSecurityProfile>,
     pub linux_shell_flavor: Option<LinuxShellFlavor>,
     pub output_encoding: DeviceEncoding,

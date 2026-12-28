@@ -151,6 +151,11 @@ export function createSavedConnectionEditorWorkspace() {
     publishEditorDraft();
   }
 
+  function onSavedEditorSerialNumberInput(fieldValue: unknown): void {
+    savedEditorFieldWiring.onSerialNumberInput(fieldValue);
+    publishEditorDraft();
+  }
+
   const editorDisplayStateStore = derived(
     [
       savedConnectionEditorStatusState,
@@ -249,6 +254,7 @@ export function createSavedConnectionEditorWorkspace() {
     onSavedEditorPortInput,
     onSavedEditorSshSecurityChange,
     onSavedEditorSoftwareVersionInput,
+    onSavedEditorSerialNumberInput,
     savedConnectionEditorLoadingStateStore: loadingStateStore,
     saveConnection,
     setEnabled,
@@ -268,6 +274,7 @@ export function createTemporaryConnectionPanelWorkspace() {
     detectedModel: "",
     detectedProfile: "",
     detectedVersion: "",
+    detectedSerialNumber: "",
     warning: "",
   });
   const temporaryDraftStateStore = writable({ ...temporaryDraft });
@@ -312,6 +319,7 @@ export function createTemporaryConnectionPanelWorkspace() {
       detectedModel: "",
       detectedProfile: "",
       detectedVersion: "",
+      detectedSerialNumber: "",
       warning: "",
     });
   }
@@ -371,6 +379,12 @@ export function createTemporaryConnectionPanelWorkspace() {
 
   function onTemporarySoftwareVersionInput(fieldValue: unknown): void {
     temporaryFieldWiring.onSoftwareVersionInput(fieldValue);
+    clearTemporaryAutodetectResult();
+    publishTemporaryDraft();
+  }
+
+  function onTemporarySerialNumberInput(fieldValue: unknown): void {
+    temporaryFieldWiring.onSerialNumberInput(fieldValue);
     clearTemporaryAutodetectResult();
     publishTemporaryDraft();
   }
@@ -466,6 +480,9 @@ export function createTemporaryConnectionPanelWorkspace() {
           detectedVersion: safeString(
             detectResult?.software_version || "",
           ).trim(),
+          detectedSerialNumber: safeString(
+            detectResult?.serial_number || "",
+          ).trim(),
           warning: safeString(detectResult?.warning || "").trim(),
         });
         const message =
@@ -512,6 +529,7 @@ export function createTemporaryConnectionPanelWorkspace() {
     onTemporaryPortInput,
     onTemporarySshSecurityChange,
     onTemporarySoftwareVersionInput,
+    onTemporarySerialNumberInput,
     setEnabled,
     setPanelContext,
     testConnection,

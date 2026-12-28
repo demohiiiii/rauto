@@ -287,6 +287,7 @@ async fn save_discovery_results<'a>(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| default_discovery_connection_name(result)),
             credential_id: result.credential_id.clone(),
+            serial_number: result.serial_number.clone(),
             groups: None,
             labels: None,
             overwrite,
@@ -476,6 +477,7 @@ pub(crate) fn discovery_result_matches_query(result: &DiscoveryResultRecord, que
             Some(result.host.as_str()),
             result.device_profile.as_deref(),
             result.device_model.as_deref(),
+            result.serial_number.as_deref(),
             result.software_version.as_deref(),
             result.existing_connection_name.as_deref(),
             result.imported_connection_name.as_deref(),
@@ -610,15 +612,16 @@ fn print_discovery_results(detail: &DiscoveryRunDetailResponse, filter: Discover
         return;
     }
 
-    println!("HOST\tPORT\tSTATUS\tPROFILE\tMODEL\tVERSION\tCREDENTIAL\tCONNECTION\tERROR");
+    println!("HOST\tPORT\tSTATUS\tPROFILE\tMODEL\tSERIAL\tVERSION\tCREDENTIAL\tCONNECTION\tERROR");
     for result in &detail.results {
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             clean_cell(Some(&result.host)),
             result.port,
             displayed_result_status(result),
             clean_cell(result.device_profile.as_deref()),
             clean_cell(result.device_model.as_deref()),
+            clean_cell(result.serial_number.as_deref()),
             clean_cell(result.software_version.as_deref()),
             clean_cell(result.credential_id.as_deref()),
             clean_cell(
@@ -661,6 +664,7 @@ mod tests {
             device_profile: None,
             device_model: None,
             software_version: None,
+            serial_number: None,
             linux_shell_flavor: None,
             existing_connection_name: None,
             imported_connection_name: None,

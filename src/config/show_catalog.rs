@@ -54,6 +54,22 @@ pub fn platform_for_show(device_profile: &str) -> Option<String> {
     textfsm::ntc_platform_for_device_profile(device_profile)
 }
 
+/// Return the show object that can provide a serial number when the version
+/// output does not contain one. The object is deliberately limited to one
+/// command per platform because inventory commands can be expensive or
+/// unsupported on some devices.
+pub fn serial_number_probe_object(platform: Option<&str>) -> Option<&'static str> {
+    match platform.map(str::trim).filter(|value| !value.is_empty()) {
+        Some("arista_eos" | "cisco_asa" | "cisco_ios" | "cisco_nxos") => Some("inventory"),
+        Some("aruba_aoscx") => Some("system"),
+        Some("huawei_vrp") => Some("sn-licence"),
+        Some("hp_comware") => Some("device-manuinfo"),
+        Some("juniper_junos") => Some("chassis-hardware"),
+        Some("linux") => Some("hardware"),
+        _ => None,
+    }
+}
+
 pub fn resolve_show_command(
     object: &str,
     platform: Option<&str>,
@@ -278,8 +294,8 @@ fn load_friendly_show_commands() -> Vec<ShowCommand> {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_show_object, platform_for_show, show_commands_for_platform,
-        show_commands_for_profile,
+        normalize_show_object, platform_for_show, serial_number_probe_object,
+        show_commands_for_platform, show_commands_for_profile,
     };
 
     fn builtin_command(platform: &str, object: &str) -> super::ShowCommand {
@@ -410,6 +426,42 @@ mod tests {
     }
 
     #[test]
+    fn serial_number_probe_uses_ntc_backed_inventory_commands() {
+        assert_eq!(
+            serial_number_probe_object(Some("cisco_ios")),
+            Some("inventory")
+        );
+        assert_eq!(
+            serial_number_probe_object(Some("juniper_junos")),
+            Some("chassis-hardware")
+        );
+        assert_eq!(
+            serial_number_probe_object(Some("huawei_vrp")),
+            Some("sn-licence")
+        );
+        assert_eq!(serial_number_probe_object(Some("linux")), Some("hardware"));
+        assert_eq!(serial_number_probe_object(Some("unknown")), None);
+    }
+
+    #[test]
+    fn serial_number_probe_commands_are_available_in_the_catalog() {
+        for (platform, object) in [
+            ("arista_eos", "inventory"),
+            ("aruba_aoscx", "system"),
+            ("cisco_asa", "inventory"),
+            ("cisco_ios", "inventory"),
+            ("cisco_nxos", "inventory"),
+            ("huawei_vrp", "sn-licence"),
+            ("hp_comware", "device-manuinfo"),
+            ("juniper_junos", "chassis-hardware"),
+            ("linux", "hardware"),
+        ] {
+            let command = builtin_command(platform, object);
+            assert!(!command.command.trim().is_empty());
+        }
+    }
+
+    #[test]
     fn venustech_exposes_confirmed_policy_without_guessing_nat() {
         assert_eq!(
             builtin_command_for_profile("venustech", "policy").command,
@@ -445,6 +497,20 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!hp_objects.iter().any(|object| object == "policy"));
         assert!(!hp_objects.iter().any(|object| object == "nat-policy"));
+    }
+
+    #[test]
+    fn cisco_fact_probes_accept_login_without_relaxing_other_commands() {
+        for platform in ["cisco_ios", "cisco_asa"] {
+            for object in ["version", "inventory"] {
+                let command = builtin_command(platform, object);
+                assert_eq!(command.mode.as_deref(), Some("Login|Enable"));
+            }
+            assert_eq!(
+                builtin_command(platform, "interfaces").mode.as_deref(),
+                Some("Enable")
+            );
+        }
     }
 
     #[test]

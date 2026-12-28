@@ -183,6 +183,7 @@ fn saved_connection_detail_response(
             connect_timeout_secs: data.connect_timeout_secs,
             device_model: data.device_model.clone(),
             software_version: data.software_version.clone(),
+            serial_number: data.serial_number.clone(),
             ssh_security: data.ssh_security,
             linux_shell_flavor: data.linux_shell_flavor,
             output_encoding: Some(data.output_encoding),

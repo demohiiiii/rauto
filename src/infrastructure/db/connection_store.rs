@@ -7,8 +7,9 @@ use std::path::PathBuf;
 pub(super) mod helpers;
 use self::helpers::{parse_device_encoding, parse_linux_shell_flavor, parse_ssh_security_profile};
 use crate::domain::connection::{
-    SshSecurityProfile, normalize_name_list, normalize_vars_json, parse_labels_json,
-    parse_vars_json, validate_persisted_connect_timeout, validate_persisted_port,
+    SshSecurityProfile, normalize_name_list, normalize_optional_text, normalize_vars_json,
+    parse_labels_json, parse_vars_json, validate_persisted_connect_timeout,
+    validate_persisted_port,
 };
 use crate::domain::device::{DeviceEncoding, LinuxShellFlavor};
 
@@ -113,7 +114,7 @@ pub(crate) struct ConnectionRecord {
 fn connection_query(with_credential: bool) -> QueryBuilder<Sqlite> {
     let mut query = QueryBuilder::new(
         "SELECT c.name, c.revision, c.host, c.credential_id, c.port, c.connect_timeout_secs, c.device_model,
-                c.software_version, c.ssh_security, c.linux_shell_flavor, c.output_encoding,
+                c.software_version, c.serial_number, c.ssh_security, c.linux_shell_flavor, c.output_encoding,
                 c.device_profile, c.enabled, c.labels_json, c.vars_json,
                 (SELECT json_group_array(group_name) FROM (
                     SELECT group_name FROM inventory_group_members
@@ -150,6 +151,7 @@ fn decode_connection(row: &SqliteRow) -> Result<SavedConnection> {
             .transpose()?,
         device_model: row.try_get("device_model")?,
         software_version: row.try_get("software_version")?,
+        serial_number: row.try_get("serial_number")?,
         ssh_security: row
             .try_get::<Option<String>, _>("ssh_security")?
             .map(|value| parse_ssh_security_profile(&value))
@@ -336,6 +338,7 @@ impl ConnectionWrite {
         validate_persisted_connect_timeout(data.connect_timeout_secs)?;
         data.groups = normalize_name_list(&data.groups)?;
         data.labels = normalize_name_list(&data.labels)?;
+        data.serial_number = normalize_optional_text(data.serial_number);
         let credential = match data.credential_id.as_deref() {
             Some(id) => device_credential_store::binding_summary(&mut transaction, id).await?,
             None => Default::default(),
@@ -396,15 +399,16 @@ async fn upsert_connection_row(
     let revision = sqlx::query_scalar(
             r"
             INSERT INTO connections (
-                name, host, credential_id, port, connect_timeout_secs, device_model, software_version,
+                name, host, credential_id, port, connect_timeout_secs, device_model, software_version, serial_number,
                 ssh_security, linux_shell_flavor, output_encoding, device_profile, enabled, labels_json,
                 vars_json, created_at_ms, updated_at_ms
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 revision = revision + (? OR host IS NOT excluded.host OR port IS NOT excluded.port
                     OR device_model IS NOT excluded.device_model
                     OR software_version IS NOT excluded.software_version
+                    OR serial_number IS NOT excluded.serial_number
                     OR device_profile IS NOT excluded.device_profile
                     OR enabled IS NOT excluded.enabled OR labels_json IS NOT excluded.labels_json),
                 host = excluded.host,
@@ -413,6 +417,7 @@ async fn upsert_connection_row(
                 connect_timeout_secs = excluded.connect_timeout_secs,
                 device_model = excluded.device_model,
                 software_version = excluded.software_version,
+                serial_number = excluded.serial_number,
                 ssh_security = excluded.ssh_security,
                 linux_shell_flavor = excluded.linux_shell_flavor,
                 output_encoding = excluded.output_encoding,
@@ -431,6 +436,7 @@ async fn upsert_connection_row(
         .bind(stored.connect_timeout_secs.map(i64::try_from).transpose()?)
         .bind(&stored.device_model)
         .bind(&stored.software_version)
+        .bind(&stored.serial_number)
         .bind(stored.ssh_security.map(|value| value.to_string()))
         .bind(stored.linux_shell_flavor.map(|value| value.to_string()))
         .bind(stored.output_encoding.to_string())
@@ -549,6 +555,7 @@ mod tests {
                 connect_timeout_secs: None,
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: Some(SshSecurityProfile::Balanced),
                 linux_shell_flavor: None,
                 output_encoding: DeviceEncoding::Gbk,
@@ -568,6 +575,7 @@ mod tests {
                 connect_timeout_secs: None,
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: Some(SshSecurityProfile::Balanced),
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),
@@ -606,6 +614,7 @@ mod tests {
                 connect_timeout_secs: None,
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: Some(SshSecurityProfile::Balanced),
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),
@@ -625,6 +634,7 @@ mod tests {
                 connect_timeout_secs: None,
                 device_model: None,
                 software_version: None,
+                serial_number: None,
                 ssh_security: Some(SshSecurityProfile::Balanced),
                 linux_shell_flavor: None,
                 output_encoding: Default::default(),

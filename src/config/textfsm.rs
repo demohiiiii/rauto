@@ -970,6 +970,70 @@ ID=debian
     }
 
     #[test]
+    fn parses_serial_numbers_from_ntc_probe_templates() {
+        let _db_guard = isolated_parse_database();
+        let cases = [
+            (
+                "cisco_asa",
+                "show version",
+                "Cisco Adaptive Security Appliance Software Version 9.16(4)\nSerial Number: FCH00123456\n",
+                "FCH00123456",
+            ),
+            (
+                "cisco_ios",
+                "show version",
+                "Processor board ID FOC00123456\nProcessor board ID FOC00654321\n",
+                "FOC00123456",
+            ),
+            (
+                "cisco_ios",
+                "show inventory",
+                "NAME: \"Chassis\", DESCR: \"Cisco Catalyst\"\nPID: C9300-24P, VID: V01, SN: FOC123456\n",
+                "FOC123456",
+            ),
+            (
+                "huawei",
+                "display sn licence",
+                "ESN of device: 2102354195ABCDEF\n",
+                "2102354195ABCDEF",
+            ),
+            (
+                "h3c_comware",
+                "display device manuinfo",
+                "Chassis 1\nDEVICE_NAME : S5130\nDEVICE_SERIAL_NUMBER : CN123456\nVENDOR_NAME : H3C\n",
+                "CN123456",
+            ),
+            (
+                "aruba_aoscx",
+                "show system",
+                "Hostname : switch-01\nVendor : Aruba\nProduct Name : 6300\nChassis Serial Nbr : SG123456\nAOS-CX Version : 10.13.1000\nUp Time : 1 weeks, 2 days, 3 hours, 4 minutes\n",
+                "SG123456",
+            ),
+            (
+                "linux",
+                "dmidecode -t system",
+                "# dmidecode 3.4\n# SMBIOS 3.2.0 present.\n\nHandle 0x0001, DMI type 1, 27 bytes\nSystem Information\n\tManufacturer: Example\n\tProduct Name: Server\n\tVersion: 1\n\tSerial Number: SYS123456\n\tUUID: 00000000-0000-0000-0000-000000000000\n\tWake-up Type: Power Switch\n\tSKU Number: SKU\n\tFamily: Server\n",
+                "SYS123456",
+            ),
+        ];
+
+        for (profile, command, output, expected) in cases {
+            let parsed = parse_command_output(
+                output,
+                command,
+                &ParseOptions {
+                    enabled: true,
+                    device_profile: Some(profile.to_string()),
+                    ..ParseOptions::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{profile} {command} should parse: {error}"));
+            let facts = extract_device_facts(&parsed);
+            assert_eq!(facts.serial_number.as_deref(), Some(expected), "{profile}");
+        }
+    }
+
+    #[test]
     fn returns_empty_facts_for_unstructured_or_empty_ntc_output() {
         assert_eq!(extract_device_facts(&Value::Null), DeviceFacts::default());
         assert_eq!(

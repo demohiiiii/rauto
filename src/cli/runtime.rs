@@ -103,6 +103,7 @@ pub(crate) async fn save_named_connection(
         connect_timeout_secs: conn.connect_timeout_secs,
         device_model: None,
         software_version: None,
+        serial_number: None,
         ssh_security: Some(conn.ssh_security),
         linux_shell_flavor: conn.linux_shell_flavor,
         output_encoding: conn.output_encoding,

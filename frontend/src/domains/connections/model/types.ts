@@ -13,6 +13,7 @@ export interface ConnectionDraft {
   name?: string;
   outputEncoding: string;
   port: string;
+  serialNumber?: string;
   softwareVersion: string;
   sshSecurity: string;
   [key: string]: ConnectionFieldValue;
@@ -164,6 +165,7 @@ export interface SavedConnection {
   credential_required?: boolean;
   device_model?: string | null;
   device_profile?: string | null;
+  serial_number?: string | null;
   enabled?: boolean;
   group?: string;
   groups?: string[];
@@ -214,6 +216,7 @@ export interface ConnectionRequestPayload {
   linux_shell_flavor?: string | null;
   output_encoding?: string | null;
   port?: number | null;
+  serial_number?: string | null;
   software_version?: string | null;
   ssh_security?: string | null;
   vars?: Record<string, unknown>;
@@ -258,6 +261,7 @@ export interface ConnectionFactsResponse {
   linux_shell_flavor: string | null;
   ok: boolean;
   software_version: string | null;
+  serial_number: string | null;
   warning: string | null;
 }
 
@@ -312,6 +316,7 @@ export interface TemporaryConnectionFormState extends Record<
   linux_shell_flavor: string;
   output_encoding: string;
   port: string;
+  serial_number: string;
   software_version: string;
   ssh_security: string;
 }
@@ -326,6 +331,7 @@ export interface ConnectionAutodetectState {
   detectedModel?: string;
   detectedProfile?: string;
   detectedVersion?: string;
+  detectedSerialNumber?: string;
   warning?: string;
 }
 

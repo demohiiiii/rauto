@@ -77,6 +77,8 @@ pub struct InventoryItem {
     pub device_profile: Option<String>,
     pub device_model: Option<String>,
     pub software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +108,8 @@ pub struct SavedConnection<SshSecurity, LinuxShell, Encoding> {
     pub device_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
     pub ssh_security: Option<SshSecurity>,
     pub linux_shell_flavor: Option<LinuxShell>,
     #[serde(default)]

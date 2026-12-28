@@ -55,6 +55,7 @@ fn saved_connection_detail_response_redacts_secrets() {
             connect_timeout_secs: Some(17),
             device_model: Some("WS-C2960X-48FPS-L".to_string()),
             software_version: Some("15.2(7)E10".to_string()),
+            serial_number: None,
             ssh_security: Some(SshSecurityProfile::Balanced),
             linux_shell_flavor: None,
             output_encoding: Default::default(),
