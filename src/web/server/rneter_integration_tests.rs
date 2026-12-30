@@ -1866,6 +1866,53 @@ fn service_shutdown_closes_only_its_own_pool() {
 }
 
 #[test]
+fn interactive_render_needs_no_device_and_never_resolves_credential_references() {
+    run_route_test(|context| async move {
+        let endpoint = "/api/interactive/render";
+        let content = r#"name = "confirm"
+command = "show {{item}}"
+timeout_secs = 12
+[[prompts]]
+patterns = ["Continue:"]
+response = "{{answer}}"
+append_newline = true"#;
+        let response = context.post_json(endpoint, json!({
+            "content":content, "default_mode":"Enable", "vars":{"item":"status", "answer":"yes"}
+        })).await;
+        let flow: rneter::session::CommandFlow =
+            serde_json::from_value(response.assert_ok().clone()).unwrap();
+        assert_eq!(flow.steps.len(), 1);
+        let step = &flow.steps[0];
+        assert_eq!(step.mode, "Enable");
+        assert_eq!(step.command, "show status");
+        assert_eq!(step.timeout, Some(12));
+        assert_eq!(step.interaction.prompts[0].response, "yes\n");
+        assert!(!step.interaction.prompts[0].record_input);
+        for input in [
+            json!({"content":content,"template_name":"other"}),
+            json!({"content":content,"default_mode":"Enable","vars":{"item":"status"}}),
+            json!({"content":"name='test'\nmode='Login'\ncommand='{{edge.password}}'"}),
+            json!({"content":"name='test'\ncommand='show version'"}),
+        ] {
+            assert_eq!(
+                context.post_json(endpoint, input).await.status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let response = context.post_json(endpoint, json!({
+            "builtin_template_name":"cisco-like-copy", "vars":{
+                "command":"copy", "server_addr":"192.0.2.1", "remote_path":"example", "transfer_username":"sample",
+                "transfer_password":"{{edge.password}}", "overwrite_answer":"no"
+            }
+        })).await;
+        assert_eq!(
+            response.assert_ok()["steps"][0]["interaction"]["prompts"][4]["response"],
+            "{{edge.password}}\n"
+        );
+    });
+}
+
+#[test]
 fn cisco_serial_number_is_a_scalar_in_detection_and_saved_connections() {
     run_route_test(|context| async move {
         let persona = DevicePersona::builtin("cisco_asa").unwrap().with_canned_reply(
@@ -1910,7 +1957,7 @@ fn empty_cisco_serial_number_falls_back_to_inventory() {
     run_route_test(|context| async move {
         let persona = DevicePersona::builtin("cisco_ios").unwrap().with_canned_reply(
             "show inventory",
-            "NAME: \"Chassis\", DESCR: \"Cisco Catalyst\"\nPID: C9300-24P, VID: V01, SN: FOC00001234",
+            "NAME: \"Power Supply A\", DESCR: \"AC Power Supply\"\nPID: PWR-C1, VID: V01, SN: PSU123\nNAME: \"Chassis\", DESCR: \"Cisco Catalyst\"\nPID: C9300-24P, VID: V01, SN: FOC00001234",
         );
         let device = context
             .spawn_cisco_with("ios-serial", persona, vec![], vec![])
@@ -3437,7 +3484,7 @@ fn parallel_orchestration_compensates_the_original_group_after_membership_change
         let result = execute_loaded_plan_with_events(
             &plan,
             &Default::default(),
-            &defaults(),
+            &crate::orchestrator::PlanContext::new(&defaults()),
             RecordLevel::KeyEventsOnly,
             Some(hook),
         )

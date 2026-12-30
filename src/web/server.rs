@@ -48,12 +48,12 @@ use crate::web::handlers::{
     list_task_runs, list_templates, list_textfsm_mappings, list_textfsm_templates,
     list_tx_block_templates, list_tx_workflow_templates, preview_schedule,
     preview_tx_workflow_template, profiles_overview, remove_config_volatile_pattern,
-    render_template, replay_session, restore_backup, retry_delivery, run_schedule_now, status,
-    test_connection, update_credential, update_interactive_template, update_orchestration_template,
-    update_schedule, update_template, update_textfsm_template, update_tx_block_template,
-    update_tx_workflow_template, upsert_binding, upsert_config_command, upsert_connection,
-    upsert_custom_profile_form, upsert_custom_show_object, upsert_inventory_group,
-    upsert_inventory_label, upsert_textfsm_mapping,
+    render_interactive_template, render_template, replay_session, restore_backup, retry_delivery,
+    run_schedule_now, status, test_connection, update_credential, update_interactive_template,
+    update_orchestration_template, update_schedule, update_template, update_textfsm_template,
+    update_tx_block_template, update_tx_workflow_template, upsert_binding, upsert_config_command,
+    upsert_connection, upsert_custom_profile_form, upsert_custom_show_object,
+    upsert_inventory_group, upsert_inventory_label, upsert_textfsm_mapping,
 };
 use crate::web::handlers::{
     bind_normalizer, get_normalizer, list_normalizers, register_normalizer,
@@ -394,6 +394,7 @@ fn local_api_routes() -> Router<Arc<AppState>> {
         )
         .route("/api/device-profiles/diagnose", post(diagnose_profile))
         .route("/api/render", post(render_template))
+        .route("/api/interactive/render", post(render_interactive_template))
         .route("/api/textfsm/export/xlsx", post(export_textfsm_excel))
         .route("/api/interactive/execute", post(execute_interactive))
         .route("/api/connections", get(list_connections))

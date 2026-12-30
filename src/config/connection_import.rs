@@ -45,6 +45,22 @@ enum ColumnKey {
     DeviceProfile,
 }
 
+#[cfg(feature = "server")]
+pub(crate) fn csv_template(language: &str) -> (&'static str, &'static str) {
+    let language = language.trim();
+    if language.eq_ignore_ascii_case("zh") || language.eq_ignore_ascii_case("zh-cn") {
+        (
+            "rauto-connection-import-template-zh.csv",
+            "\u{feff}连接名,主机地址,设备凭证,端口,连接超时秒,设备型号,序列号,软件版本,SSH安全级别,Linux Shell,设备模板\n",
+        )
+    } else {
+        (
+            "rauto-connection-import-template-en.csv",
+            "name,host,credential,port,connect_timeout_secs,device_model,serial_number,software_version,ssh_security,linux_shell_flavor,output_encoding,device_profile\n",
+        )
+    }
+}
+
 #[cfg(feature = "cli")]
 pub async fn import_connections_from_path(path: &Path) -> Result<ConnectionImportReport> {
     let bytes = tokio::fs::read(path)
@@ -305,6 +321,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "server")]
+    fn downloadable_templates_import_serial_numbers_in_both_languages() {
+        for (language, row) in [
+            (
+                "en",
+                "edge,192.0.2.1,lab,22,30,C9300,001234,17.9.4,balanced,,,cisco_ios",
+            ),
+            (
+                " zh-CN ",
+                "edge,192.0.2.1,lab,22,30,C9300,001234,17.9.4,balanced,,cisco_ios",
+            ),
+        ] {
+            let (filename, header) = super::csv_template(language);
+            let parsed = super::parse_csv(filename, format!("{header}{row}\n").as_bytes()).unwrap();
+            assert!(parsed.failures.is_empty());
+            let connection = &parsed.rows[0].connection;
+            assert_eq!(connection.serial_number.as_deref(), Some("001234"));
+            assert_eq!(connection.software_version.as_deref(), Some("17.9.4"));
+            assert_eq!(connection.device_profile.as_deref(), Some("cisco_ios"));
+        }
+    }
+
+    #[test]
     fn device_fact_headers_and_values_are_parsed() {
         let mapping = build_header_mapping(&[
             "host".to_string(),
@@ -378,7 +417,7 @@ mod tests {
             connect_timeout_secs: Some(30),
             device_model: Some("C9300-48P".to_string()),
             software_version: Some("17.9.5".to_string()),
-            serial_number: None,
+            serial_number: Some("MANUAL123".to_string()),
             ssh_security: Some(SshSecurityProfile::Balanced),
             linux_shell_flavor: None,
             output_encoding: Default::default(),
@@ -412,6 +451,7 @@ mod tests {
         assert_eq!(merged.credential_id.as_deref(), Some("cred-existing"));
         assert_eq!(merged.host.as_deref(), Some("192.0.2.1"));
         assert_eq!(merged.device_model.as_deref(), Some("C9300-48P"));
+        assert_eq!(merged.serial_number.as_deref(), Some("MANUAL123"));
         assert_eq!(merged.software_version.as_deref(), Some("17.9.5"));
     }
 

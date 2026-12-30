@@ -387,6 +387,7 @@ impl IntoResponse for RunError {
             Self::InvalidSequence => (StatusCode::BAD_REQUEST, "invalid_query"),
             Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
             Self::Stale => (StatusCode::CONFLICT, "plan_stale"),
+            Self::Shared(reason) => (reason.http_status(), reason.code()),
             Self::Storage(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "workflow_queue_unavailable",
@@ -415,11 +416,21 @@ pub async fn submit(
             return error(
                 rejection.status(),
                 "invalid_request",
-                "Expected a plan_id only",
+                "Expected a plan_id and optional terminal binding",
             );
         }
     };
-    workflow_runs::submit(&state.defaults, &subject.0, key, &request.plan_id)
+    let options = crate::web::models::SharedExecutionOptions {
+        shared_session_id: request.shared_session_id,
+        shared_session_policy: request.shared_session_policy,
+        pre_exec_policy: request.pre_exec_policy,
+    };
+    let selection =
+        match crate::application::shared_sessions::Selection::new(Some(subject.0), options) {
+            Ok(selection) => selection,
+            Err(reason) => return RunError::Shared(reason).into_response(),
+        };
+    workflow_runs::submit(&state, &subject.0, key, &request.plan_id, selection)
         .await
         .map(|receipt| {
             state.workflow_queue().notify_one();

@@ -6,6 +6,8 @@ pub enum ErrorKind {
     #[cfg(feature = "server")]
     Unauthorized,
     #[cfg(feature = "server")]
+    Shared(super::shared_sessions::SharedError),
+    #[cfg(feature = "server")]
     PreconditionFailed,
     NotFound,
     Conflict,

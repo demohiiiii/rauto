@@ -194,7 +194,7 @@ fn connection_identity(row: &SqliteRow) -> Result<String> {
 }
 
 #[cfg(feature = "server")]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TerminalLogin {
     pub id: String,
     pub revision: i64,
@@ -202,7 +202,7 @@ pub(crate) struct TerminalLogin {
 }
 
 #[cfg(feature = "server")]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BastionTarget {
     pub id: String,
     pub revision: i64,
@@ -211,6 +211,9 @@ pub(crate) struct BastionTarget {
     pub port: u16,
     pub timeout: Option<u64>,
     pub security: Option<crate::domain::connection::SshSecurityProfile>,
+    pub device_profile: Option<String>,
+    pub linux_shell_flavor: Option<crate::domain::device::LinuxShellFlavor>,
+    pub output_encoding: crate::domain::device::DeviceEncoding,
     pub login: Option<TerminalLogin>,
 }
 
@@ -221,7 +224,8 @@ pub(crate) async fn bastion_target(
     include_login: bool,
 ) -> Result<Option<BastionTarget>> {
     let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT c.connection_id, c.revision, c.name, c.host, c.port, c.enabled, c.connect_timeout_secs, c.ssh_security",
+        "SELECT c.connection_id, c.revision, c.name, c.host, c.port, c.enabled, c.connect_timeout_secs, c.ssh_security,
+                c.device_profile, c.linux_shell_flavor, c.output_encoding",
     );
     if include_login {
         query.push(
@@ -259,6 +263,12 @@ pub(crate) async fn bastion_target(
             .try_get::<Option<&str>, _>("ssh_security")?
             .map(super::connection_store::helpers::parse_ssh_security_profile)
             .transpose()?,
+        device_profile: row.try_get("device_profile")?,
+        linux_shell_flavor: row
+            .try_get::<Option<&str>, _>("linux_shell_flavor")?
+            .map(str::parse)
+            .transpose()?,
+        output_encoding: row.try_get::<&str, _>("output_encoding")?.parse()?,
         login: if include_login && let Some(id) = row.try_get("credential_id")? {
             Some(TerminalLogin {
                 id,

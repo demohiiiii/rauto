@@ -10,7 +10,7 @@ pub(crate) fn validated_workflow(value: Value) -> Result<rneter::session::TxWork
     Ok(workflow)
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "agent")]
 pub async fn execute_tx_workflow(
     state: Arc<AppState>,
     req: ExecuteTxWorkflowRequest,
@@ -18,12 +18,36 @@ pub async fn execute_tx_workflow(
     execute_tx_workflow_with_input_mode(state, req, JsonInputMode::Template).await
 }
 
+#[cfg(feature = "server")]
+pub(crate) async fn execute_tx_workflow_bound(
+    state: Arc<AppState>,
+    req: ExecuteTxWorkflowRequest,
+    selection: Option<Selection>,
+) -> Result<ApiResponse<ExecuteTxWorkflowResponse>, ApiError> {
+    Box::pin(execute_tx_workflow_request(
+        state,
+        req,
+        false,
+        JsonInputMode::Template,
+        selection,
+    ))
+    .await
+}
+
 pub(crate) async fn execute_tx_workflow_with_input_mode(
     state: Arc<AppState>,
     req: ExecuteTxWorkflowRequest,
     input_mode: JsonInputMode,
 ) -> Result<ApiResponse<ExecuteTxWorkflowResponse>, ApiError> {
-    Box::pin(execute_tx_workflow_request(state, req, false, input_mode)).await
+    Box::pin(execute_tx_workflow_request(
+        state,
+        req,
+        false,
+        input_mode,
+        #[cfg(feature = "server")]
+        None,
+    ))
+    .await
 }
 
 #[cfg(feature = "server")]
@@ -36,6 +60,7 @@ pub(crate) async fn execute_scheduled_tx_workflow(
         req,
         true,
         JsonInputMode::Template,
+        None,
     ))
     .await
 }
@@ -45,6 +70,7 @@ async fn execute_tx_workflow_request(
     req: ExecuteTxWorkflowRequest,
     force_tracking: bool,
     input_mode: JsonInputMode,
+    #[cfg(feature = "server")] selection: Option<Selection>,
 ) -> Result<ApiResponse<ExecuteTxWorkflowResponse>, ApiError> {
     let (task_ctx, task_guard) = begin_reported_task_with_tracking(
         &state,
@@ -63,24 +89,27 @@ async fn execute_tx_workflow_request(
             }
             let record_level = req.target.record_level;
             let dry_run = req.run.dry_run.unwrap_or(false);
-            let connection_for_context = if dry_run {
-                let connection = state
-                    .resolve_connection(req.target.connection.clone())
-                    .await;
-                if req.preview_commands {
-                    Some(connection?)
-                } else {
-                    connection.ok()
-                }
+            let connection = state
+                .resolve_connection(req.target.connection.clone())
+                .await;
+            let connection = if dry_run && !req.preview_commands {
+                connection.ok()
             } else {
-                Some(
-                    resolve_autodetect_connection(
-                        state
-                            .resolve_connection(req.target.connection.clone())
-                            .await?,
-                    )
-                    .await?,
-                )
+                Some(connection?)
+            };
+            #[cfg(feature = "server")]
+            let mut shared = if let (Some(selection), Some(conn)) =
+                (selection.filter(|_| !dry_run), &connection)
+            {
+                selection
+                    .acquire_transaction(&state.bastion.sessions, conn)
+                    .await?
+            } else {
+                None
+            };
+            let connection_for_context = match connection {
+                Some(conn) if !dry_run => Some(resolve_autodetect_connection(conn).await?),
+                connection => connection,
             };
             let workflow_source = load_json_template_from_input(
                 req.workflow_template_name.as_deref(),
@@ -101,6 +130,9 @@ async fn execute_tx_workflow_request(
             .await?;
             let mut workflow_context =
                 build_json_template_context(values, connection_for_context.as_ref());
+            if !dry_run {
+                redactor.include(&workflow_context["vars"]);
+            }
             let workflow_value = match input_mode {
                 JsonInputMode::Template => {
                     render_json_template_value(
@@ -113,6 +145,9 @@ async fn execute_tx_workflow_request(
                 }
                 JsonInputMode::Literal => workflow_source,
             };
+            if !dry_run {
+                redactor.include(&workflow_value);
+            }
             let mut preview_contexts = req.preview_commands.then(|| vec![workflow_context]);
             let workflow_value = resolve_tx_workflow_blocks_from_templates(
                 workflow_value,
@@ -201,6 +236,13 @@ async fn execute_tx_workflow_request(
                     }))),
             )
             .await;
+            #[cfg(feature = "server")]
+            let lease = match shared.as_mut() {
+                Some(run) => run.acquire_device(&conn).await?,
+                None => conn.engine.acquire(&conn.host, conn.port).await,
+            };
+            #[cfg(not(feature = "server"))]
+            let lease = conn.engine.acquire(&conn.host, conn.port).await;
             let (workflow_result, recording_jsonl) = run_recorded_manager_execution(
                 &state,
                 &task_ctx,
@@ -215,6 +257,15 @@ async fn execute_tx_workflow_request(
                     mode: None,
                 },
                 async |request, context, recorder| {
+                    #[cfg(feature = "server")]
+                    if let Some(mut run) = shared {
+                        if let Some(recorder) = recorder {
+                            run.record_with(recorder);
+                        }
+                        return run
+                            .execute_transaction(&conn, &workflow, &redactor, false)
+                            .await;
+                    }
                     match recorder {
                         Some(recorder) => {
                             conn.engine
@@ -243,6 +294,7 @@ async fn execute_tx_workflow_request(
             )
             .await?;
 
+            drop(lease);
             let succeeded_blocks = workflow_result
                 .block_results
                 .iter()
@@ -250,9 +302,12 @@ async fn execute_tx_workflow_request(
                 .count() as u64;
             let failed_blocks = workflow_result.block_results.len() as u64 - succeeded_blocks;
             let recording_available = recording_jsonl.is_some();
-            let mut result_value =
-                serde_json::to_value(&workflow_result).map_err(ApiError::from)?;
-            redactor.redact_result(&mut result_value);
+            let result_value = crate::config::session_recording::redacted_tx_result(
+                &workflow_result,
+                &redactor,
+                &conn.auth,
+                conn.enable_password.as_deref(),
+            )?;
             let failed_block = result_value.get("failed_block").cloned();
             Ok(ExecuteTxWorkflowResponse {
                 workflow: workflow_response_value,

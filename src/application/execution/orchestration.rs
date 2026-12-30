@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(feature = "server")]
+#[cfg(feature = "agent")]
 pub async fn execute_orchestration(
     state: Arc<AppState>,
     req: ExecuteOrchestrationRequest,
@@ -8,12 +8,36 @@ pub async fn execute_orchestration(
     execute_orchestration_with_input_mode(state, req, JsonInputMode::Template).await
 }
 
+#[cfg(feature = "server")]
+pub(crate) async fn execute_orchestration_bound(
+    state: Arc<AppState>,
+    req: ExecuteOrchestrationRequest,
+    selection: Option<Selection>,
+) -> Result<ApiResponse<ExecuteOrchestrationResponse>, ApiError> {
+    Box::pin(execute_orchestration_request(
+        state,
+        req,
+        false,
+        JsonInputMode::Template,
+        selection,
+    ))
+    .await
+}
+
 pub(crate) async fn execute_orchestration_with_input_mode(
     state: Arc<AppState>,
     req: ExecuteOrchestrationRequest,
     input_mode: JsonInputMode,
 ) -> Result<ApiResponse<ExecuteOrchestrationResponse>, ApiError> {
-    Box::pin(execute_orchestration_request(state, req, false, input_mode)).await
+    Box::pin(execute_orchestration_request(
+        state,
+        req,
+        false,
+        input_mode,
+        #[cfg(feature = "server")]
+        None,
+    ))
+    .await
 }
 
 #[cfg(feature = "server")]
@@ -26,6 +50,7 @@ pub(crate) async fn execute_scheduled_orchestration(
         req,
         true,
         JsonInputMode::Template,
+        None,
     ))
     .await
 }
@@ -35,6 +60,7 @@ async fn execute_orchestration_request(
     req: ExecuteOrchestrationRequest,
     force_tracking: bool,
     input_mode: JsonInputMode,
+    #[cfg(feature = "server")] selection: Option<Selection>,
 ) -> Result<ApiResponse<ExecuteOrchestrationResponse>, ApiError> {
     let (task_ctx, task_guard) = begin_reported_task_with_tracking(
         &state,
@@ -112,6 +138,10 @@ async fn execute_orchestration_request(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             let mut plan_value = serde_json::to_value(&plan).map_err(ApiError::from)?;
+            if !req.run.dry_run.unwrap_or(false) {
+                redactor.include(&plan_context["vars"]);
+                redactor.include(&plan_value);
+            }
             redactor.redact_json(&mut plan_value);
             let mut plan_name = plan.name.clone();
             redactor.redact(&mut plan_name);
@@ -203,10 +233,22 @@ async fn execute_orchestration_request(
                 })
             });
 
+            let context = orchestrator::PlanContext::new(&state.defaults);
+            #[cfg(feature = "server")]
+            let context = if let Some(selection) = selection {
+                let names = plan.target_names();
+                context.bind(
+                    selection
+                        .acquire(&state.bastion.sessions, &names, "orchestrate")
+                        .await?,
+                )
+            } else {
+                context
+            };
             let orchestration_result = orchestrator::execute_loaded_plan_with_events(
                 &plan,
                 &redactor,
-                &state.defaults,
+                &context,
                 req.target
                     .record_level
                     .unwrap_or(RecordLevel::KeyEventsOnly),

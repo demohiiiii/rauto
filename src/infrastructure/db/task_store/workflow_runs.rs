@@ -179,6 +179,22 @@ async fn event(
     Ok(())
 }
 
+pub async fn bind_preview(
+    connection: &mut SqliteConnection,
+    plan_id: &str,
+    snapshot: &str,
+) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE workflow_plans SET snapshot = ? WHERE plan_id = ? AND state = 'preview'",
+    )
+    .bind(snapshot)
+    .bind(plan_id)
+    .execute(connection)
+    .await?;
+    ensure!(updated.rows_affected() == 1, "plan already consumed");
+    Ok(())
+}
+
 pub async fn enqueue(
     connection: &mut SqliteConnection,
     plan_id: &str,

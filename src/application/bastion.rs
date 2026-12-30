@@ -21,6 +21,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub struct BastionOptions {
     /// Open SSH terminals using server credentials and pinned host keys.
     pub enable_terminal_proxy: bool,
+    pub enable_shared_terminal_session: bool,
+    pub shared_session_detach_grace_secs: u32,
     /// Forward raw TCP to enabled inventory endpoints. Clients verify host keys.
     pub enable_connection_tunnel: bool,
     /// Shared session limit, including pending connections. Defaults to 32.
@@ -35,6 +37,8 @@ impl Default for BastionOptions {
     fn default() -> Self {
         Self {
             enable_terminal_proxy: false,
+            enable_shared_terminal_session: false,
+            shared_session_detach_grace_secs: 30,
             enable_connection_tunnel: false,
             max_proxy_sessions: NonZeroU16::new(32).unwrap(),
             proxy_idle_timeout_secs: NonZeroU32::new(1800).unwrap(),
@@ -46,12 +50,14 @@ impl Default for BastionOptions {
 #[derive(Clone)]
 pub(crate) struct Bastion {
     pub options: BastionOptions,
+    pub sessions: Arc<super::shared_sessions::SharedSessionRegistry>,
     slots: Arc<Semaphore>,
 }
 
 impl Bastion {
     pub fn new(options: BastionOptions) -> Self {
         Self {
+            sessions: Arc::default(),
             slots: Arc::new(Semaphore::new(options.max_proxy_sessions.get().into())),
             options,
         }
@@ -77,6 +83,10 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    pub async fn terminal_target(id: &str) -> anyhow::Result<Option<BastionTarget>> {
+        inventory_catalog::bastion_target(&mut *db::pool().acquire().await?, id, true).await
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Terminal { .. } => "terminal_proxy",

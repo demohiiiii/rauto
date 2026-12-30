@@ -77,7 +77,7 @@ rauto tx-workflow unpublish report
 示例文件和旧发布配置默认只读。管理员审核模板及所有分支后，在发布文件顶层添加 `"allow_submit": true` 并用本机 CLI 重新发布。可执行模板的每个字符串参数都必须限定 `enum`。授权适用于共享 Web 管理主体可见且启用的连接，不是按设备单独授权。此流程面向终端的普通服务 HTTP 接口，不增加 Agent、gRPC 或 Web 编辑器入口。
 
 1. 仅在能力包含 `workflow.submit` 且预览返回 `can_submit: true` 时显示确认操作。向用户展示目标、风险和步骤。每次确认生成并保存一个随机 `Idempotency-Key`（建议 UUID，1–128 个 ASCII 字母、数字、`-` 或 `_`）。
-2. 同一登录会话 `POST /workflow-runs`，带一个 `Idempotency-Key` 请求头和 `Content-Type: application/json`。正文仅限 `{"plan_id":"plan_demo"}`，最多 1 KiB。原子入队后返回 `202`：
+2. 同一登录会话 `POST /workflow-runs`，带一个 `Idempotency-Key` 请求头和 `Content-Type: application/json`。正文为 `{"plan_id":"plan_demo"}`，可附加[共享终端绑定](bastion.md)，最多 1 KiB。原子入队后返回 `202`：
 
 ```json
 {"accepted":true,"task_id":"task_demo","operation":"tx_workflow","status":"queued"}
@@ -87,6 +87,8 @@ rauto tx-workflow unpublish report
 4. 同一实例的共享 Web 主体在重新登录后仍可查回执。幂等记录随任务永久保留，不按计划有效期清理。相同键和计划始终返回原回执；同键不同计划返回 `409 idempotency_conflict`。无效键返回 `400 invalid_idempotency_key`。已消费计划换键、过期、版本或执行策略变化返回 `409 plan_stale`，需重新预览并由用户再次确认。
 
 服务端加密暂存可执行计划，领取任务后清除快照。五分钟限制只针对受理。关闭客户端后任务继续执行。普通服务重启后恢复排队任务，在取得设备执行锁后再次复核发布授权、目标、凭证和策略。已开始且结果未知的任务进入 `interrupted`，重试前需人工核实设备状态。
+
+共享提交时请保持终端在线，直到执行器接管。受理时确定的绑定不会因使用相同幂等键和计划重试而改变。若出队时终端已断开、有新的未提交输入或已不存在（包括服务重启），任务失败，不另建连接。接管后 WebSocket 断线不打断事务或回滚。
 
 ## 查询任务与取消
 

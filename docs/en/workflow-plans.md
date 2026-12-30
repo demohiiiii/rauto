@@ -77,7 +77,7 @@ After verification, the database stores an encrypted verification record, not th
 The example and existing publications default to preview only. After reviewing every branch, add `"allow_submit": true` at the top level and republish via the local CLI. Each executable string parameter requires an `enum`. Permission covers enabled connections visible to the shared Web administrator, not a per-device grant. This terminal integration uses regular Web service HTTP only; there is no new Agent, gRPC or Web editor action.
 
 1. Require both `workflow.submit` and `can_submit: true`. Show the target, risks and steps. Generate and persist a fresh random `Idempotency-Key` per user confirmation (prefer UUIDs; 1–128 ASCII letters, digits, `-` or `_`).
-2. In the same login session, `POST /workflow-runs` with one `Idempotency-Key` header and `Content-Type: application/json`. Send only `{"plan_id":"plan_demo"}` (1 KiB maximum). Atomic acceptance returns `202`:
+2. In the same login session, `POST /workflow-runs` with one `Idempotency-Key` header and `Content-Type: application/json`. Send `{"plan_id":"plan_demo"}` with an optional [shared terminal binding](bastion.md) (1 KiB maximum). Atomic acceptance returns `202`:
 
 ```json
 {"accepted":true,"task_id":"task_demo","operation":"tx_workflow","status":"queued"}
@@ -87,6 +87,8 @@ The example and existing publications default to preview only. After reviewing e
 4. Receipts survive login changes for the shared Web principal on this instance. They are retained indefinitely with tasks, independent of plan expiry. The same key and plan return the same receipt. A different plan with that key returns `409 idempotency_conflict`. Invalid keys return `400 invalid_idempotency_key`. Reusing a consumed plan under a new key, expiry, revision or policy changes return `409 plan_stale`; preview again and obtain fresh confirmation.
 
 Executable snapshots are encrypted and cleared on claim. The five-minute deadline applies only to acceptance. Work continues after the client closes. The regular server resumes queued tasks on restart and rechecks publication, target, credentials and policy after acquiring the device lock. Started tasks with uncertain results become `interrupted`. Verify device state manually before retrying.
+
+For a shared submission, keep the terminal attached until the worker takes control. A binding is fixed at acceptance; retrying the same key and plan does not change it. If the terminal is detached, has new unsubmitted input or no longer exists when the worker starts (including after a service restart), the run fails without opening another connection. Once the worker takes control, a WebSocket disconnect does not interrupt the transaction or rollback.
 
 ## Polling and cancellation
 

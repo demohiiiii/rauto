@@ -7,6 +7,20 @@ use std::sync::Arc;
 
 pub(crate) struct ResolvedPlan(pub(super) Arc<OrchestrationPlan>);
 
+#[cfg(feature = "server")]
+impl ResolvedPlan {
+    pub(crate) fn target_names(&self) -> Vec<String> {
+        self.0
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.jobs)
+            .flat_map(|job| job.targets.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
 pub(crate) async fn resolve_plan(mut plan: OrchestrationPlan) -> Result<ResolvedPlan> {
     crate::domain::orchestration::validate_plan(&plan)?;
     for stage in &mut plan.stages {

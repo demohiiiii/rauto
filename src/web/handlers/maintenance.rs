@@ -1,5 +1,5 @@
 use crate::application::task_runs;
-use crate::config::command_blacklist;
+use crate::config::{command_blacklist, connection_import};
 use crate::infrastructure::backup;
 use crate::web::error::ApiError;
 use crate::web::models::{
@@ -205,19 +205,8 @@ pub async fn download_backup(Path(name): Path<String>) -> Result<Response, ApiEr
 pub async fn download_connection_import_template(
     Query(query): Query<ImportTemplateQuery>,
 ) -> Result<Response, ApiError> {
-    let is_zh = query.lang.as_deref().map(str::trim).is_some_and(|value| {
-        value.eq_ignore_ascii_case("zh") || value.eq_ignore_ascii_case("zh-cn")
-    });
-    let filename = if is_zh {
-        "rauto-connection-import-template-zh.csv"
-    } else {
-        "rauto-connection-import-template-en.csv"
-    };
-    let content = if is_zh {
-        "\u{feff}连接名,主机地址,设备凭证,端口,连接超时秒,设备型号,序列号,软件版本,SSH安全级别,Linux Shell,设备模板\n"
-    } else {
-        "name,host,credential,port,connect_timeout_secs,device_model,serial_number,software_version,ssh_security,linux_shell_flavor,output_encoding,device_profile\n"
-    };
+    let (filename, content) =
+        connection_import::csv_template(query.lang.as_deref().unwrap_or_default());
     csv_download_response(filename, content)
 }
 

@@ -349,6 +349,23 @@ pub struct WebArgs {
     #[arg(long, env = "RAUTO_ENABLE_TERMINAL_PROXY", value_parser = clap::builder::BoolishValueParser::new(), help = "Allow Web managers to open SSH terminals on pinned inventory devices")]
     pub enable_terminal_proxy: bool,
 
+    #[arg(
+        long,
+        requires = "enable_terminal_proxy",
+        env = "RAUTO_ENABLE_SHARED_TERMINAL_SESSION",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = "Allow Web managers to share a pinned PTY with automated execution"
+    )]
+    pub enable_shared_terminal_session: bool,
+
+    #[arg(
+        long,
+        env = "RAUTO_SHARED_SESSION_DETACH_GRACE_SECS",
+        default_value = "30",
+        help = "Retain disconnected shared terminals for this many seconds"
+    )]
+    pub shared_session_detach_grace_secs: u32,
+
     #[arg(long, env = "RAUTO_ENABLE_CONNECTION_TUNNEL", value_parser = clap::builder::BoolishValueParser::new(), help = "Allow Web managers to open TCP tunnels to saved SSH endpoints")]
     pub enable_connection_tunnel: bool,
 

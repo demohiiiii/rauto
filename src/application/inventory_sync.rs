@@ -199,6 +199,17 @@ pub async fn capabilities(
                 bastion.enable_terminal_proxy,
                 bastion.enable_connection_tunnel,
             ) {
+                (true, true) if bastion.enable_shared_terminal_session => &[
+                    "inventory.read",
+                    "terminal.proxy",
+                    "terminal.shared_session",
+                    "tunnel.connect",
+                ],
+                (true, false) if bastion.enable_shared_terminal_session => &[
+                    "inventory.read",
+                    "terminal.proxy",
+                    "terminal.shared_session",
+                ],
                 (true, true) => &["inventory.read", "terminal.proxy", "tunnel.connect"],
                 (true, false) => &["inventory.read", "terminal.proxy"],
                 (false, true) => &["inventory.read", "tunnel.connect"],
@@ -229,6 +240,11 @@ pub async fn capabilities(
             max_proxy_sessions: proxy.map(|config| config.max_proxy_sessions.get()),
             proxy_idle_timeout_secs: proxy.map(|config| config.proxy_idle_timeout_secs.get()),
             proxy_max_lifetime_secs: proxy.map(|config| config.proxy_max_lifetime_secs.get()),
+            shared_session_detach_grace_secs: proxy
+                .filter(|config| {
+                    config.enable_terminal_proxy && config.enable_shared_terminal_session
+                })
+                .map(|config| config.shared_session_detach_grace_secs),
         },
     })
 }

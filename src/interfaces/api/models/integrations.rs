@@ -26,6 +26,8 @@ pub struct Limits {
     pub proxy_idle_timeout_secs: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_max_lifetime_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_session_detach_grace_secs: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +170,9 @@ pub(crate) struct PlanTarget {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SubmitRequest {
     pub plan_id: String,
+    pub shared_session_id: Option<String>,
+    pub shared_session_policy: Option<super::SharedSessionPolicy>,
+    pub pre_exec_policy: Option<super::PreExecPolicy>,
 }
 
 #[derive(Deserialize)]

@@ -1,3 +1,4 @@
+use super::PlanContext;
 use super::execution_actions::{
     emit_orchestration_event, execute_action, execute_compensation_action, task_progress,
 };
@@ -9,7 +10,6 @@ use super::{
     TargetStatus, action_kind_name, build_job_result, build_skipped_job, build_skipped_stage,
     build_skipped_target, build_stage_result, job_name, target_label,
 };
-use crate::application::options::ConnectionDefaults;
 use crate::domain::template::redaction::Redactor;
 use anyhow::{Result, anyhow};
 use serde_json::json;
@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 pub(super) async fn execute_plan(
     plan: &Arc<OrchestrationPlan>,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<OrchestrationExecutionResult> {
@@ -204,7 +204,7 @@ async fn compensate_completed_stages(
     plan: &OrchestrationPlan,
     stages: &mut [StageExecutionResult],
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<()> {
@@ -236,7 +236,7 @@ async fn compensate_stage(
     stage_idx: usize,
     stage_result: &mut StageExecutionResult,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<()> {
@@ -296,15 +296,16 @@ async fn compensate_stage(
             .await;
 
             let compensation =
-                match orchestrator_targets::resolve_target_connection(opts, target).await {
-                    Ok(conn) => match crate::resolve_autodetect_connection(conn).await {
+                match orchestrator_targets::resolve_target_connection(&opts.defaults, target).await
+                {
+                    Ok(conn) => match opts.resolve(conn).await {
                         Ok(conn) => match execute_compensation_action(
                             scope,
                             plan,
                             stage.name.as_str(),
                             job_result.name.as_str(),
                             &job.action,
-                            target,
+                            opts,
                             &conn,
                             redactor,
                             record_level,
@@ -412,7 +413,7 @@ async fn execute_stage(
     stage: &OrchestrationStage,
     stage_idx: usize,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<StageExecutionResult> {
@@ -455,7 +456,7 @@ async fn execute_serial_stage_jobs(
     stage: &OrchestrationStage,
     stage_idx: usize,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     stage_fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
@@ -496,7 +497,7 @@ async fn execute_parallel_stage_jobs(
     stage: &OrchestrationStage,
     stage_idx: usize,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     stage_fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
@@ -574,7 +575,7 @@ async fn execute_job(
     stage_idx: usize,
     job_idx: usize,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<JobExecutionResult> {
@@ -684,7 +685,7 @@ async fn execute_serial_job_targets(
     job_idx: usize,
     targets: &[OrchestrationTarget],
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
@@ -724,7 +725,7 @@ async fn execute_parallel_job_targets(
     job_idx: usize,
     targets: &[OrchestrationTarget],
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     fail_fast: bool,
     event_hook: Option<OrchestrationEventHook>,
@@ -797,7 +798,7 @@ async fn execute_target(
     target: &OrchestrationTarget,
     target_idx: usize,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> TargetExecutionResult {
@@ -826,10 +827,11 @@ async fn execute_target(
     )
     .await;
 
-    let resolved = match orchestrator_targets::resolve_target_connection(opts, target).await {
-        Ok(conn) => crate::resolve_autodetect_connection(conn).await,
-        Err(e) => Err(e),
-    };
+    let resolved =
+        match orchestrator_targets::resolve_target_connection(&opts.defaults, target).await {
+            Ok(conn) => opts.resolve(conn).await,
+            Err(e) => Err(e),
+        };
     let conn = match resolved {
         Ok(conn) => conn,
         Err(e) => {
@@ -873,7 +875,7 @@ async fn execute_target(
         stage.name.as_str(),
         job_display_name.as_str(),
         &job.action,
-        target,
+        opts,
         &conn,
         redactor,
         record_level,
@@ -978,23 +980,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_opts() -> ConnectionDefaults {
-        ConnectionDefaults {
-            engine: crate::Engine::default(),
-            credential: None,
-            host: None,
-            port: None,
-            ssh_security: None,
-            linux_shell_flavor: None,
-            device_profile: None,
-            force_autodetect: false,
-            session_retries: 0,
-            retry_initial_backoff_ms: 200,
-            retry_max_backoff_ms: 2000,
-            retry_authentication_errors: false,
-            connection: None,
-            save_connection: None,
-        }
+    fn sample_opts() -> PlanContext {
+        PlanContext::new(&Default::default())
     }
 
     fn none_rollback_action(name: &str) -> super::super::OrchestrationAction {

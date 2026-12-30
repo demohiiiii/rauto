@@ -59,18 +59,7 @@ pub async fn execute_interactive(
         ))
         .map_err(ApiError::from)?;
 
-    command_blacklist::ensure_commands_allowed(
-        interactive
-            .steps
-            .iter()
-            .map(|command| command.command.as_str()),
-        "interactive command",
-    )
-    .await
-    .map_err(ApiError::command_policy)?;
-    if interactive.steps.is_empty() {
-        return Err(ApiError::bad_request("interactive command has no steps"));
-    }
+    let interactive = checked_interactive_flow(interactive, "interactive command").await?;
 
     let interactive_commands = interactive
         .steps
@@ -180,6 +169,8 @@ pub async fn execute_interactive(
 }
 
 struct ResolvedBatchInteractiveTarget {
+    #[cfg(feature = "server")]
+    shared: Option<SharedRun>,
     name: String,
     redactor: Redactor,
     conn: ResolvedConnection,
@@ -204,6 +195,20 @@ struct BatchInteractiveOptions {
 pub async fn execute_interactive_batch(
     state: Arc<AppState>,
     req: InteractiveBatchExecuteRequest,
+) -> Result<ApiResponse<InteractiveBatchExecuteResponse>, ApiError> {
+    execute_interactive_batch_bound(
+        state,
+        req,
+        #[cfg(feature = "server")]
+        SharedBatch::new(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_interactive_batch_bound(
+    state: Arc<AppState>,
+    req: InteractiveBatchExecuteRequest,
+    #[cfg(feature = "server")] mut shared: SharedBatch,
 ) -> Result<ApiResponse<InteractiveBatchExecuteResponse>, ApiError> {
     let (task_ctx, task_guard) = begin_reported_task(
         &state,
@@ -248,6 +253,8 @@ pub async fn execute_interactive_batch(
                     &template,
                     &req.vars,
                     req.retry.as_ref(),
+                    #[cfg(feature = "server")]
+                    shared.remove(name),
                 )
                 .await
                 {
@@ -295,12 +302,13 @@ pub async fn execute_interactive_batch(
                     .collect();
             while !pending.is_empty() || !join_set.is_empty() {
                 while join_set.len() < concurrency && !pending.is_empty() {
-                    let (idx, target) = pending
+                    let (idx, mut target) = pending
                         .pop_front()
                         .expect("pending batch interactive target");
                     let options = options.clone();
                     join_set.spawn(async move {
-                        let response = execute_batch_interactive_target(&target, &options).await;
+                        let response =
+                            execute_batch_interactive_target(&mut target, &options).await;
                         (idx, response)
                     });
                 }
@@ -393,16 +401,19 @@ async fn resolve_batch_interactive_target(
     template: &InteractiveTemplate,
     vars: &Value,
     retry: Option<&SessionRetryOptions>,
+    #[cfg(feature = "server")] shared: Option<SharedRun>,
 ) -> Result<ResolvedBatchInteractiveTarget, ApiError> {
     let connection = ConnectionRequest {
         connection_name: Some(name.to_string()),
         ..Default::default()
     };
-    let conn = resolve_autodetect_connection(apply_session_retry_options(
-        state.resolve_connection(Some(connection)).await?,
-        retry,
-    )?)
-    .await?;
+    let conn =
+        apply_session_retry_options(state.resolve_connection(Some(connection)).await?, retry)?;
+    #[cfg(feature = "server")]
+    if shared.is_some() && template_loader::is_autodetect_profile_name(&conn.device_profile) {
+        return Err(ApiError::conflict("Shared connection profile changed"));
+    }
+    let conn = resolve_autodetect_connection(conn).await?;
     let profile_default_mode =
         template_loader::default_profile_mode_for_connection(&conn.device_profile, &conn.username)?;
     let ResolvedRuntimeVars {
@@ -433,24 +444,15 @@ async fn resolve_batch_interactive_target(
             runtime_vars,
         ))
         .map_err(ApiError::from)?;
-    command_blacklist::ensure_commands_allowed(
-        interactive
-            .steps
-            .iter()
-            .map(|command| command.command.as_str()),
-        "batch interactive command",
-    )
-    .await
-    .map_err(ApiError::command_policy)?;
-    if interactive.steps.is_empty() {
-        return Err(ApiError::bad_request("interactive command has no steps"));
-    }
+    let interactive = checked_interactive_flow(interactive, "batch interactive command").await?;
     let interactive_commands = interactive
         .steps
         .iter()
         .map(|step| step.command.clone())
         .collect::<Vec<_>>();
     Ok(ResolvedBatchInteractiveTarget {
+        #[cfg(feature = "server")]
+        shared,
         name: name.to_string(),
         redactor,
         conn,
@@ -462,7 +464,7 @@ async fn resolve_batch_interactive_target(
 }
 
 async fn execute_batch_interactive_target(
-    target: &ResolvedBatchInteractiveTarget,
+    target: &mut ResolvedBatchInteractiveTarget,
     options: &BatchInteractiveOptions,
 ) -> InteractiveBatchTargetResponse {
     match execute_batch_interactive_target_inner(target, options).await {
@@ -479,32 +481,56 @@ async fn execute_batch_interactive_target(
 }
 
 async fn execute_batch_interactive_target_inner(
-    target: &ResolvedBatchInteractiveTarget,
+    target: &mut ResolvedBatchInteractiveTarget,
     options: &BatchInteractiveOptions,
 ) -> Result<InteractiveBatchTargetResponse, ApiError> {
     let handler = template_loader::load_device_profile_for_connection(
         &target.conn.device_profile,
         target.conn.linux_shell_flavor,
     )?;
-    let client = DeviceClient::connect(
-        &target.conn,
-        handler,
-        target.profile_default_mode.clone(),
-        to_record_level(options.record_level),
-    )
-    .await?
-    .with_redactor(&target.redactor);
+    let pooled = async {
+        let client = DeviceClient::connect(
+            &target.conn,
+            handler,
+            target.profile_default_mode.clone(),
+            to_record_level(options.record_level),
+        )
+        .await?
+        .with_redactor(&target.redactor);
 
-    let result = client.execute_sequence(target.interactive.clone()).await?;
-    persist_history_if_recorded(
-        &target.conn,
-        &client,
-        "interactive",
-        &format!("template: {}", options.template_name),
-        Some(target.effective_interactive_mode.as_str()),
-        options.record_level,
-    )
-    .await;
+        let result = client.execute_sequence(target.interactive.clone()).await?;
+        persist_history_if_recorded(
+            &target.conn,
+            &client,
+            "interactive",
+            &format!("template: {}", options.template_name),
+            Some(target.effective_interactive_mode.as_str()),
+            options.record_level,
+        )
+        .await;
+        Ok::<_, ApiError>(result)
+    };
+    #[cfg(feature = "server")]
+    let result = match target.shared.take() {
+        Some(run) => {
+            execute_shared_flow(
+                run,
+                &target.conn,
+                target.interactive.clone(),
+                options.record_level,
+                RecordedHistory {
+                    kind: "interactive",
+                    name: &format!("template: {}", options.template_name),
+                    mode: Some(&target.effective_interactive_mode),
+                    redactor: &target.redactor,
+                },
+            )
+            .await?
+        }
+        None => pooled.await?,
+    };
+    #[cfg(not(feature = "server"))]
+    let result = pooled.await?;
 
     let mut outputs: Vec<CommandResult> = result
         .outputs

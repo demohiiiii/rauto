@@ -12,7 +12,7 @@ use crate::config::interactive_template::{
 use crate::web::error::ApiError;
 use crate::web::models::{
     CreateInteractiveTemplateRequest, InspectInteractiveTemplateRequest, InteractiveTemplateDetail,
-    InteractiveTemplateMeta, UpdateInteractiveTemplateRequest,
+    InteractiveTemplateMeta, RenderInteractiveRequest, UpdateInteractiveTemplateRequest,
 };
 use crate::web::state::AppState;
 use axum::Json;
@@ -21,6 +21,16 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const BUILTIN_FLOW_TEMPLATE_CISCO_LIKE_COPY: &str = "cisco-like-copy";
+
+pub async fn render_interactive_template(
+    Json(request): Json<RenderInteractiveRequest>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    let flow = crate::application::runtime::render_interactive(request).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(flow),
+    ))
+}
 
 fn builtin_interactive_template_metas() -> Vec<InteractiveTemplateMeta> {
     let Ok(template) = cisco_like_copy_interactive_template() else {

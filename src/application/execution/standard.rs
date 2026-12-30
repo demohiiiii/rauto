@@ -1021,6 +1021,8 @@ async fn execute_batch_show_target_inner(
 }
 
 struct ResolvedBatchExecTarget {
+    #[cfg(feature = "server")]
+    shared: Option<SharedRun>,
     command: String,
     masked_command: String,
     redactor: Redactor,
@@ -1044,6 +1046,20 @@ struct BatchExecOptions {
 pub async fn execute_exec_batch(
     state: Arc<AppState>,
     req: ExecBatchExecuteRequest,
+) -> Result<ApiResponse<ExecBatchExecuteResponse>, ApiError> {
+    execute_exec_batch_bound(
+        state,
+        req,
+        #[cfg(feature = "server")]
+        SharedBatch::new(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_exec_batch_bound(
+    state: Arc<AppState>,
+    req: ExecBatchExecuteRequest,
+    #[cfg(feature = "server")] mut shared: SharedBatch,
 ) -> Result<ApiResponse<ExecBatchExecuteResponse>, ApiError> {
     let (task_ctx, task_guard) = begin_reported_task(
         &state,
@@ -1090,7 +1106,15 @@ pub async fn execute_exec_batch(
             let mut resolved_targets = Vec::with_capacity(target_names.len());
             let mut precheck_errors = Vec::new();
             for name in &target_names {
-                match resolve_batch_exec_target(&state, name, &req).await {
+                match resolve_batch_exec_target(
+                    &state,
+                    name,
+                    &req,
+                    #[cfg(feature = "server")]
+                    shared.remove(name),
+                )
+                .await
+                {
                     Ok(target) => resolved_targets.push(target),
                     Err(err) => precheck_errors.push(format!("{name}: {}", err.message)),
                 }
@@ -1134,10 +1158,10 @@ pub async fn execute_exec_batch(
                 .collect();
             while !pending.is_empty() || !join_set.is_empty() {
                 while join_set.len() < concurrency && !pending.is_empty() {
-                    let (idx, target) = pending.pop_front().expect("pending batch exec target");
+                    let (idx, mut target) = pending.pop_front().expect("pending batch exec target");
                     let options = options.clone();
                     join_set.spawn(async move {
-                        let response = execute_batch_exec_target(&target, &options).await;
+                        let response = execute_batch_exec_target(&mut target, &options).await;
                         (idx, response)
                     });
                 }
@@ -1230,16 +1254,21 @@ async fn resolve_batch_exec_target(
     state: &Arc<AppState>,
     name: &str,
     req: &ExecBatchExecuteRequest,
+    #[cfg(feature = "server")] shared: Option<SharedRun>,
 ) -> Result<ResolvedBatchExecTarget, ApiError> {
     let connection = ConnectionRequest {
         connection_name: Some(name.to_string()),
         ..Default::default()
     };
-    let conn = resolve_autodetect_connection(apply_session_retry_options(
+    let conn = apply_session_retry_options(
         state.resolve_connection(Some(connection)).await?,
         req.retry.as_ref(),
-    )?)
-    .await?;
+    )?;
+    #[cfg(feature = "server")]
+    if shared.is_some() && template_loader::is_autodetect_profile_name(&conn.device_profile) {
+        return Err(ApiError::conflict("Shared connection profile changed"));
+    }
+    let conn = resolve_autodetect_connection(conn).await?;
     let effective_mode =
         resolve_effective_mode(req.mode.as_deref(), &conn.device_profile, &conn.username)?;
     let (rendered, masked_command, redactor) =
@@ -1271,6 +1300,8 @@ async fn resolve_batch_exec_target(
     .await
     .map_err(ApiError::command_policy)?;
     Ok(ResolvedBatchExecTarget {
+        #[cfg(feature = "server")]
+        shared,
         command: rendered,
         masked_command,
         redactor,
@@ -1281,7 +1312,7 @@ async fn resolve_batch_exec_target(
 }
 
 async fn execute_batch_exec_target(
-    target: &ResolvedBatchExecTarget,
+    target: &mut ResolvedBatchExecTarget,
     options: &BatchExecOptions,
 ) -> ExecBatchTargetResponse {
     match execute_batch_exec_target_inner(target, options).await {
@@ -1303,7 +1334,7 @@ async fn execute_batch_exec_target(
 }
 
 async fn execute_batch_exec_target_inner(
-    target: &ResolvedBatchExecTarget,
+    target: &mut ResolvedBatchExecTarget,
     options: &BatchExecOptions,
 ) -> Result<ExecBatchTargetResponse, ApiError> {
     let handler = template_loader::load_device_profile_for_connection(
@@ -1322,20 +1353,53 @@ async fn execute_batch_exec_target_inner(
         .clone()
         .into_flow()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let client = DeviceClient::connect(
-        &target.conn,
-        handler,
-        template_loader::default_profile_mode_for_connection(
-            &target.conn.device_profile,
-            &target.conn.username,
-        )?,
-        to_record_level(options.record_level),
-    )
-    .await?
-    .with_redactor(&target.redactor);
+    let pooled = async {
+        let client = DeviceClient::connect(
+            &target.conn,
+            handler,
+            template_loader::default_profile_mode_for_connection(
+                &target.conn.device_profile,
+                &target.conn.username,
+            )?,
+            to_record_level(options.record_level),
+        )
+        .await?
+        .with_redactor(&target.redactor);
 
-    let concrete_commands = concrete_flow.steps.clone();
-    let interactive_output = client.execute_multiline_command_structured(command).await?;
+        let interactive_output = client.execute_multiline_command_structured(command).await?;
+        persist_history_if_recorded(
+            &target.conn,
+            &client,
+            "exec",
+            &target.masked_command,
+            Some(target.effective_mode.as_str()),
+            options.record_level,
+        )
+        .await;
+        Ok::<_, ApiError>(interactive_output)
+    };
+    #[cfg(feature = "server")]
+    let interactive_output = match target.shared.take() {
+        Some(run) => {
+            execute_shared_flow(
+                run,
+                &target.conn,
+                concrete_flow.clone(),
+                options.record_level,
+                RecordedHistory {
+                    kind: "exec",
+                    name: &target.masked_command,
+                    mode: Some(&target.effective_mode),
+                    redactor: &target.redactor,
+                },
+            )
+            .await?
+        }
+        None => pooled.await?,
+    };
+    #[cfg(not(feature = "server"))]
+    let interactive_output = pooled.await?;
+    let concrete_commands = concrete_flow.steps;
     let outputs: Vec<CommandResult> = concrete_commands
         .into_iter()
         .zip(interactive_output.outputs)
@@ -1381,15 +1445,6 @@ async fn execute_batch_exec_target_inner(
             ..Default::default()
         },
     );
-    persist_history_if_recorded(
-        &target.conn,
-        &client,
-        "exec",
-        &target.masked_command,
-        Some(target.effective_mode.as_str()),
-        options.record_level,
-    )
-    .await;
     Ok(ExecBatchTargetResponse {
         outputs,
         target: target.name.clone(),

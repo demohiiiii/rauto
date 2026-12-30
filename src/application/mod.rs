@@ -14,6 +14,8 @@ pub mod execution;
 pub(crate) mod inventory_sync;
 pub(crate) mod options;
 pub(crate) mod runtime;
+#[cfg(feature = "server")]
+pub(crate) mod shared_sessions;
 pub mod state;
 pub(crate) mod storage;
 pub(crate) mod task_events;

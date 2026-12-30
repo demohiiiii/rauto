@@ -969,6 +969,20 @@ ID=debian
         }
     }
 
+    fn parse_facts(profile: &str, command: &str, output: &str) -> DeviceFacts {
+        let parsed = parse_command_output(
+            output,
+            command,
+            &ParseOptions {
+                enabled: true,
+                device_profile: Some(profile.to_string()),
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{profile} {command} should parse: {error}"));
+        extract_device_facts(&parsed)
+    }
+
     #[test]
     fn parses_serial_numbers_from_ntc_probe_templates() {
         let _db_guard = isolated_parse_database();
@@ -1018,18 +1032,87 @@ ID=debian
         ];
 
         for (profile, command, output, expected) in cases {
-            let parsed = parse_command_output(
-                output,
-                command,
-                &ParseOptions {
-                    enabled: true,
-                    device_profile: Some(profile.to_string()),
-                    ..ParseOptions::default()
-                },
-            )
-            .unwrap_or_else(|error| panic!("{profile} {command} should parse: {error}"));
-            let facts = extract_device_facts(&parsed);
+            let facts = parse_facts(profile, command, output);
             assert_eq!(facts.serial_number.as_deref(), Some(expected), "{profile}");
+        }
+    }
+
+    #[test]
+    fn inventory_facts_select_the_device_instead_of_replaceable_parts() {
+        let _db_guard = isolated_parse_database();
+        for (profile, command, output, model, serial) in [
+            (
+                "cisco_xe",
+                "show inventory",
+                "NAME: \"Switch 1 - Power Supply A\", DESCR: \"Power Supply\"\nPID: PWR-C1, VID: V01, SN: PSU123\nNAME: \"Switch 1\", DESCR: \"Catalyst\"\nPID: C9300-24P, VID: V01, SN: MEMBER1\nNAME: \"Chassis\", DESCR: \"Cisco Catalyst\"\nPID: C9300-48P, VID: V01, SN: FOC123456\n",
+                Some("C9300-48P"),
+                Some("FOC123456"),
+            ),
+            (
+                "cisco_nxos",
+                "show inventory",
+                "NAME: \"Slot 1\", DESCR: \"Line Card\"\nPID: N9K-MODULE, VID: V01, SN: CARD123\nNAME: \"Chassis\", DESCR: \"Nexus\"\nPID: N9K-C93180YC, VID: V01, SN: FOC987654\n",
+                Some("N9K-C93180YC"),
+                Some("FOC987654"),
+            ),
+            (
+                "cisco_asa",
+                "show inventory",
+                "Name: \"Power Supply 1\", DESCR: \"AC Power Supply\"\nPID: ASA-PWR, VID: V01, SN: PSU123\n",
+                None,
+                None,
+            ),
+            (
+                "hp_comware",
+                "display device manuinfo",
+                "Fan 1\nDEVICE_NAME : Fan\nDEVICE_SERIAL_NUMBER : FAN123\nVENDOR_NAME : HP\nChassis self\nDEVICE_NAME : A5800\nDEVICE_SERIAL_NUMBER : CN123456\nVENDOR_NAME : HP\n",
+                Some("A5800"),
+                Some("CN123456"),
+            ),
+            (
+                "arista_eos",
+                "show inventory",
+                "System information\n  DCS-7050 Switch\n  01.02 EOS123 2025-01-01\nSystem has 1 power supply\n  1 PWR-500 PSU123\n",
+                Some("DCS-7050"),
+                Some("EOS123"),
+            ),
+            (
+                "juniper_junos",
+                "show chassis hardware",
+                "Hardware inventory:\nChassis                       JN123456       MX204\nPower Supply 0 REV 01 123-123456 PSU123 AC\n",
+                None,
+                Some("JN123456"),
+            ),
+        ] {
+            let facts = parse_facts(profile, command, output);
+            assert_eq!(facts.serial_number.as_deref(), serial, "{profile}");
+            assert_eq!(facts.device_model.as_deref(), model, "{profile}");
+        }
+    }
+
+    #[test]
+    fn extracts_os_versions_from_vendor_templates() {
+        let _db_guard = isolated_parse_database();
+        for (profile, command, output, expected) in [
+            (
+                "cisco_nxos",
+                "show version",
+                "  NXOS: version 10.3(4)\n  cisco N9K-C93180YC Chassis\n  Processor Board ID FOC123456\n",
+                "10.3(4)",
+            ),
+            (
+                "paloalto_panos",
+                "show system info",
+                "model: PA-440\nserial: 0123456789\nsw-version: 11.1.3\n",
+                "11.1.3",
+            ),
+        ] {
+            let facts = parse_facts(profile, command, output);
+            assert_eq!(
+                facts.software_version.as_deref(),
+                Some(expected),
+                "{profile}"
+            );
         }
     }
 

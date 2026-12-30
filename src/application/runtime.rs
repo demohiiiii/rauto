@@ -20,9 +20,10 @@ pub(crate) use history::{
 #[cfg(feature = "server")]
 pub(crate) use interactive::{
     builtin_interactive_template_by_name, normalize_builtin_interactive_template_name,
-    parse_builtin_interactive_template_token,
+    parse_builtin_interactive_template_token, render_interactive,
 };
 pub(crate) use interactive::{
-    load_interactive_template_from_input, resolve_interactive_connection_vars,
+    checked_interactive_flow, load_interactive_template_from_input,
+    resolve_interactive_connection_vars,
 };
 pub(crate) use tx::resolve_tx_workflow_blocks_from_templates;

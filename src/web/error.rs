@@ -12,6 +12,7 @@ impl IntoResponse for ApiError {
         let (status, code) = match self.kind {
             ErrorKind::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
             ErrorKind::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            ErrorKind::Shared(reason) => (reason.http_status(), reason.code()),
             ErrorKind::PreconditionFailed => {
                 (StatusCode::PRECONDITION_FAILED, "credential_changed")
             }
@@ -21,6 +22,16 @@ impl IntoResponse for ApiError {
             ErrorKind::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         (status, Json(ApiResponse::failure(code, self.message))).into_response()
+    }
+}
+
+impl crate::application::shared_sessions::SharedError {
+    pub(crate) fn http_status(self) -> StatusCode {
+        if matches!(self, Self::Forbidden) {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::CONFLICT
+        }
     }
 }
 

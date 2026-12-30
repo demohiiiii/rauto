@@ -1,5 +1,9 @@
 use super::{RunError, Snapshot, db, inventory_catalog, store};
-use crate::application::{options::ConnectionDefaults, state::AppState};
+use crate::application::{
+    options::ConnectionDefaults,
+    shared_sessions::{SharedRun, needs_private_output},
+    state::AppState,
+};
 use crate::domain::task::workflow::{WorkflowProgress, WorkflowReason};
 use anyhow::Result;
 use db::keyring_store::MasterKeyError;
@@ -107,12 +111,45 @@ pub(crate) async fn process_next(state: &Arc<AppState>) -> Result<bool> {
     }
     transaction.commit().await?;
     let _guard = state.acquire_task_guard(true);
+    let shared = if let Some(binding) = snapshot.shared {
+        match binding
+            .acquire(&state.bastion.sessions, &snapshot.connection_id)
+            .await
+        {
+            Ok(mut run) => {
+                if !snapshot.allow_live_output
+                    || needs_private_output(
+                        &snapshot.workflow,
+                        &Default::default(),
+                        &request.auth,
+                        request.enable_password.as_deref(),
+                    )
+                {
+                    run.suppress_output();
+                }
+                Some(run)
+            }
+            Err(reason) => {
+                tracing::warn!(%task_id, code=reason.code(), "shared workflow terminal unavailable");
+                connection_failed(
+                    &task_id,
+                    &WorkflowProgress::default(),
+                    snapshot.workflow.blocks.len() as u64,
+                )
+                .await?;
+                return Ok(true);
+            }
+        }
+    } else {
+        None
+    };
     execute(
         state,
         &task_id,
         request,
         context,
         snapshot.workflow,
+        shared,
         shutdown,
     )
     .await?;
@@ -144,6 +181,7 @@ async fn execute(
     request: ConnectionRequest,
     context: ExecutionContext,
     workflow: TxWorkflow,
+    mut shared: Option<SharedRun>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let manager = &state.defaults.engine.manager;
@@ -152,42 +190,57 @@ async fn execute(
     let mut progress = WorkflowProgress::default();
     let mut units = execution_units(workflow).into_iter().peekable();
     while let Some(unit) = units.next() {
-        if store::cancellation_requested(task_id).await? {
+        if shared.as_ref().is_some_and(|run| run.cancelled())
+            || store::cancellation_requested(task_id).await?
+        {
+            if let Some(run) = &mut shared {
+                run.mark_cancelled();
+            }
             return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
         }
-        let connecting = manager.get_with_context(request.clone(), context.clone());
-        tokio::pin!(connecting);
-        let connected = loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.wait_for(|stop| *stop) => break None,
-                _ = state.workflow_queue().notified() => (),
-                result = &mut connecting => break Some(result),
+        let result = if let Some(run) = &mut shared {
+            match run.transaction(&unit).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return stop(task_id, &progress, total, WorkflowReason::ExecutionFailed).await;
+                }
             }
+        } else {
+            let connecting = manager.get_with_context(request.clone(), context.clone());
+            tokio::pin!(connecting);
+            let connected = loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => break None,
+                    _ = state.workflow_queue().notified() => (),
+                    result = &mut connecting => break Some(result),
+                }
+                if store::cancellation_requested(task_id).await? {
+                    return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
+                }
+            };
+            let _connection_sender = match connected {
+                Some(Ok(sender)) => sender,
+                Some(Err(_)) => return connection_failed(task_id, &progress, total).await,
+                None => return stop(task_id, &progress, total, WorkflowReason::Interrupted).await,
+            };
             if store::cancellation_requested(task_id).await? {
                 return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
             }
-        };
-        let _connection_sender = match connected {
-            Some(Ok(sender)) => sender,
-            Some(Err(_)) => return connection_failed(task_id, &progress, total).await,
-            None => return stop(task_id, &progress, total, WorkflowReason::Interrupted).await,
-        };
-        if store::cancellation_requested(task_id).await? {
-            return stop(task_id, &progress, total, WorkflowReason::Cancelled).await;
-        }
-        let execution =
-            manager.execute_tx_workflow_with_context(request.clone(), unit, context.clone());
-        let result = tokio::select! {
-            biased;
-            _ = shutdown.wait_for(|stop| *stop) => None,
-            result = Box::pin(execution) => Some(result),
-        };
-        let Some(result) = result else {
-            return stop(task_id, &progress, total, WorkflowReason::Interrupted).await;
-        };
-        let Ok(result) = result else {
-            return stop(task_id, &progress, total, WorkflowReason::ExecutionFailed).await;
+            let execution =
+                manager.execute_tx_workflow_with_context(request.clone(), unit, context.clone());
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => None,
+                result = Box::pin(execution) => Some(result),
+            };
+            let Some(result) = result else {
+                return stop(task_id, &progress, total, WorkflowReason::Interrupted).await;
+            };
+            let Ok(result) = result else {
+                return stop(task_id, &progress, total, WorkflowReason::ExecutionFailed).await;
+            };
+            result
         };
         let blocks = result
             .block_results
@@ -197,11 +250,18 @@ async fn execute(
         let mut transaction = db::pool().begin_with("BEGIN IMMEDIATE").await?;
         let cancelling = store::record_blocks(&mut transaction, task_id, &blocks).await?;
         let complete = units.peek().is_none() || (fail_fast && !result.committed);
-        if complete || cancelling {
+        if complete || cancelling || shared.as_ref().is_some_and(|run| run.cancelled()) {
             let reason = (!complete).then_some(WorkflowReason::Cancelled);
             let summary = progress.summary(total, reason);
             store::finish(&mut transaction, task_id, &summary, true).await?;
             transaction.commit().await?;
+            if let Some(run) = &mut shared {
+                if complete {
+                    run.finish(summary.success);
+                } else {
+                    run.mark_cancelled();
+                }
+            }
             return Ok(());
         }
         transaction.commit().await?;

@@ -121,7 +121,7 @@ rauto web --bind 127.0.0.1 --port 3000
 - **异步任务追踪**：可在 Web UI 中查看排队中、运行中、已完成任务的状态、事件、附件与录制。
 - **[可复用定时器](docs/zh-CN/timers.md)** 让多个定时任务共用一套 Cron 表达式和时区设置。
 - **[连接与凭证同步](docs/zh-CN/inventory-sync.md)** 让 Netterm 等终端工具按稳定 ID 跟踪连接。默认只同步元数据；可显式启用[完整凭证一键同步](docs/zh-CN/inventory-sync.md#完整凭证一键同步)。
-- **[跳板机接入](docs/zh-CN/bastion.md)** 可分别开启托管 SSH 终端和面向已启用连接的 TCP 隧道。两项默认关闭。
+- **[跳板机接入](docs/zh-CN/bastion.md)** 支持托管 SSH 终端和 TCP 隧道，默认关闭。可额外启用共享终端，让命令、交互模板、工作流与编排复用当前 PTY，实时显示设备回显。
 - **[只读 gRPC 预览](docs/zh-CN/integration-grpc.md)** 可在 `serve` 或 `web` 的同一端口显式开启三条清单 RPC，使用独立的限时集成令牌。
 - **[终端工作流](docs/zh-CN/workflow-plans.md)** 支持在服务端预览单个目标。管理员允许执行后，终端可提交计划、重查回执、增量读取进度和请求取消。
 - **Agent 模式**支持通过 `rauto agent` 上报设备清单、接收任务并返回执行结果。
@@ -1097,15 +1097,16 @@ rauto device import ./devices.xlsx
 推荐表头：
 
 ```csv
-name,host,credential,port,connect_timeout_secs,device_model,software_version,ssh_security,linux_shell_flavor,device_profile
-core-sw-01,192.168.1.1,network-admin,22,30,C9300,17.9.4,balanced,,cisco_ios
-linux-jump-01,192.168.1.10,linux-admin,22,30,,,secure,posix,linux
+name,host,credential,port,connect_timeout_secs,device_model,serial_number,software_version,ssh_security,linux_shell_flavor,device_profile
+core-sw-01,192.168.1.1,network-admin,22,30,C9300,FOC00123456,17.9.4,balanced,,cisco_ios
+linux-jump-01,192.168.1.10,linux-admin,22,30,,,,secure,posix,linux
 ```
 
 说明：
 
 - 如果未提供 `name`，`rauto` 会基于 `host` 自动生成连接名。
 - 导入按连接名做 upsert。
+- `serial_number`（序列号）可选。留空或省略该列时保留已有序列号。使用 Excel 时请将该列设为文本，以保留开头的零。
 - `credential` 列填写已经存在的凭证名称。导入不会自动创建凭证，未知名称会产生带行号的错误。
 - 已存在的连接如果省略 `credential`，会保留原有凭证引用；新连接必须提供凭证。
 - 在 Web UI 中，可通过 `设备管理 -> 下载模板` 下载起始 CSV 模板。

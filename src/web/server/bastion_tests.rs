@@ -184,6 +184,8 @@ async fn rejects_overrides_browser_origins_and_stale_or_disabled_connections() -
         format!("tunnels/{id}?host=other"),
         format!("tunnels/{id}?port=23"),
         format!("tunnels/{id}?term=other"),
+        format!("tunnels/{id}?mode=shared"),
+        format!("terminals/{id}?resume_session_id=shs_other"),
         format!("terminals/{id}?cols=0"),
         format!("terminals/{id}?term=bad%0Aterm"),
     ] {
@@ -191,6 +193,13 @@ async fn rejects_overrides_browser_origins_and_stale_or_disabled_connections() -
             .denied(&path, StatusCode::BAD_REQUEST, "invalid_query")
             .await;
     }
+    server
+        .denied(
+            &format!("terminals/{id}?mode=shared"),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )
+        .await;
     for mode in ["tunnels", "terminals"] {
         server
             .denied(
@@ -224,6 +233,786 @@ async fn rejects_overrides_browser_origins_and_stale_or_disabled_connections() -
         Upstream::connect(&target, &Mode::Tunnel, None).await,
         Err(Failure::Changed)
     ));
+    server.stop().await;
+    Ok(())
+}
+
+async fn shared_fixture(root: &std::path::Path) -> anyhow::Result<(Server, FakeSshDevice, String)> {
+    shared_fixture_with_enable(root, None).await
+}
+
+async fn shared_fixture_with_enable(
+    root: &std::path::Path,
+    enable_password: Option<&str>,
+) -> anyhow::Result<(Server, FakeSshDevice, String)> {
+    db::init().await?;
+    let persona = DevicePersona::builtin("cisco_ios")?
+        .with_challenge("check public", "Continue:", "yes")
+        .with_challenge("check private", "Continue:", "fixture-private")
+        .with_faults(
+            rneter::testkit::FaultInjection::new().with_command_delay(Duration::from_millis(100)),
+        );
+    let device = FakeSshDevice::spawn(persona).await?;
+    let credential = db::device_credential_store::create(&DeviceCredentialInput {
+        name: "login".into(),
+        username: DEFAULT_USERNAME.into(),
+        password: Some(DEFAULT_PASSWORD.into()),
+        enable_enabled: enable_password.is_some(),
+        enable_password: enable_password.map(str::to_owned),
+        ..Default::default()
+    })
+    .await?;
+    let (id, _) = save(device.addr(), Some(&credential.meta.id)).await?;
+    sqlx::query("UPDATE connections SET device_profile='cisco_ios' WHERE name='edge'")
+        .execute(db::pool())
+        .await?;
+    let mut fixture = InteractiveConnection::connect(
+        SshEndpoint {
+            user: DEFAULT_USERNAME.into(),
+            host: device.addr().ip().to_string(),
+            port: device.port(),
+        },
+        KnownHosts::new(root.join("bastion_known_hosts")),
+        Default::default(),
+    )
+    .await?;
+    fixture.accept_host_key()?;
+    let server = Server::start(BastionOptions {
+        enable_terminal_proxy: true,
+        enable_shared_terminal_session: true,
+        shared_session_detach_grace_secs: 1,
+        max_proxy_sessions: 1.try_into()?,
+        ..Default::default()
+    })
+    .await?;
+    Ok((server, device, id))
+}
+
+async fn finish_control(
+    socket: &mut Socket,
+    start: &Value,
+    status: &str,
+) -> anyhow::Result<String> {
+    assert_eq!(start["owner"], "automated", "{start}");
+    let mut output = Vec::new();
+    loop {
+        match next(socket).await? {
+            Message::Binary(data) => output.extend_from_slice(&data),
+            Message::Text(text) => {
+                let end: Value = serde_json::from_str(&text)?;
+                assert_eq!(end["owner"], "interactive", "{end}");
+                assert_eq!(end["status"], status);
+                assert_eq!(end["run_id"], start["run_id"]);
+                break;
+            }
+            _ => anyhow::bail!("unexpected terminal frame"),
+        }
+    }
+    Ok(String::from_utf8(output)?)
+}
+
+#[tokio::test]
+async fn shared_terminal_orders_both_batch_routes_and_preserves_dirty_line_across_resume()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let caps = server
+        .client
+        .get(&format!("{BASE}/capabilities?include=bastion"))
+        .await;
+    assert!(
+        caps["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("terminal.shared_session"))
+    );
+    assert_eq!(caps["limits"]["shared_session_detach_grace_secs"], 1);
+    let path = format!("terminals/{id}?mode=shared");
+    let mut socket = server.open(&path).await?;
+    let ready = control(&mut socket).await?;
+    assert_eq!(ready["mode"], "shared", "{ready}");
+    let shared = ready["shared_session_id"].as_str().unwrap();
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let exec = "/api/exec/batch-execute";
+    let request = json!({"command":"show clock","mode":"Login","targets":["edge"],"shared_session_id":shared,"shared_session_policy":"require_shared"});
+    let other = Client::login_to(web_routes(server.state.clone(), server.auth.clone())).await;
+    other
+        .call("POST", exec, request.clone(), StatusCode::FORBIDDEN)
+        .await;
+    let missing = server.client.call("POST",exec,json!({"command":"show clock","targets":["edge"],"shared_session_policy":"require_shared"}),StatusCode::CONFLICT).await;
+    assert_eq!(missing["error"]["code"], "shared_session_unavailable");
+    for (route, body, expected) in [
+        (exec, request.clone(), "show clock"),
+        (
+            "/api/interactive/batch-execute",
+            json!({"targets":["edge"],"shared_session_policy":"attach_if_active","content":"name = 'demo'\nmode = 'Login'\ncommand = 'show inventory'"}),
+            "show inventory",
+        ),
+    ] {
+        let response = server
+            .client
+            .call("POST", route, body, StatusCode::OK)
+            .await;
+        assert_eq!(response["success"], true, "{response}");
+        let start = control(&mut socket).await?;
+        let output = finish_control(&mut socket, &start, "success").await?;
+        assert!(output.contains(expected), "{output}");
+    }
+    let private = server.client.call("POST",exec,json!({"template_content":"show {{ secret }}", "vars":{"secret":"fixture-masked"},"mode":"Login","targets":["edge"],"shared_session_id":shared}), StatusCode::OK).await;
+    assert_eq!(private["success"], true, "{private}");
+    assert!(!private.to_string().contains("fixture-masked"));
+    let start = control(&mut socket).await?;
+    assert!(
+        finish_control(&mut socket, &start, "success")
+            .await?
+            .is_empty()
+    );
+    socket.send(Message::Binary("show ip".into())).await?;
+    socket
+        .send(Message::Text(r#"{"type":"ping","ts":42}"#.into()))
+        .await?;
+    assert_eq!(control(&mut socket).await?["ts"], 42);
+    socket.close(None).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Close(_)));
+    let resume = format!("{path}&resume_session_id={shared}");
+    let mut socket = server.open(&resume).await?;
+    assert_eq!(control(&mut socket).await?["shared_session_id"], shared);
+    let rejected = server
+        .client
+        .call("POST", exec, request, StatusCode::CONFLICT)
+        .await;
+    assert_eq!(rejected["error"]["code"], "terminal_input_dirty");
+    assert_eq!(
+        device.received_commands(),
+        ["show clock", "show inventory", "show fixture-masked"]
+    );
+    assert_eq!(device.shell_count(), 1);
+    socket.close(None).await?;
+    server.state.bastion.drain().await;
+    assert!(server.state.bastion.reserve().is_some());
+    assert!(server.open(&resume).await.is_err());
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_keeps_public_confirmations_but_mutes_sensitive_template_answers()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    for (command, key, answer) in [
+        ("check public", "answer", "yes"),
+        ("check private", "secret", "fixture-private"),
+    ] {
+        let content = format!(
+            r#"name = "check"
+mode = "Login"
+command = "{command}"
+timeout_secs = 3
+[[prompts]]
+patterns = ["Continue:$"]
+response = "{{{{{key}}}}}"
+append_newline = true
+record_input = true"#
+        );
+        let body = json!({
+            "targets": ["edge"], "shared_session_id": ready["shared_session_id"],
+            "content": content, "vars": {(key):answer},
+        });
+        let response = server
+            .client
+            .call(
+                "POST",
+                "/api/interactive/batch-execute",
+                body,
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(response["success"], true, "{response}");
+        assert!(!response.to_string().contains("fixture-private"));
+        let start = control(&mut socket).await?;
+        let output = finish_control(&mut socket, &start, "success").await?;
+        if key == "secret" {
+            assert!(output.is_empty());
+        } else {
+            assert!(
+                output.contains("Continue:") && output.ends_with("Router>"),
+                "{output:?}"
+            );
+        }
+    }
+    assert_eq!(device.shell_count(), 1);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_checks_all_interactive_lines_before_writing() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    db::command_blacklist::add_pattern("show inventory").await?;
+    let content = r#"name = "check"
+mode = "Login"
+command = "show clock\nshow {{item}}""#;
+    let batch = "/api/interactive/batch-execute";
+    for (route, mut body) in [
+        ("/api/interactive/render", json!({})),
+        (
+            "/api/interactive/execute",
+            json!({"connection":{"connection_name":"edge"}}),
+        ),
+        (batch, json!({"targets":["edge"]})),
+        (
+            batch,
+            json!({"targets":["edge"],"shared_session_id":ready["shared_session_id"]}),
+        ),
+    ] {
+        body["content"] = json!(content);
+        body["vars"] = json!({"item":"inventory"});
+        let response = server
+            .client
+            .call("POST", route, body, StatusCode::BAD_REQUEST)
+            .await;
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("blocked by blacklist")
+        );
+    }
+    assert!(device.received_commands().is_empty());
+    let response = server
+        .client
+        .call(
+            "POST",
+            batch,
+            json!({
+                "targets":["edge"], "shared_session_id":ready["shared_session_id"],
+                "content":content, "vars":{"item":"version"}
+            }),
+            StatusCode::OK,
+        )
+        .await;
+    let outputs = &response["data"]["results"][0]["outputs"];
+    assert_eq!(outputs[0]["command"], "show clock");
+    assert_eq!(outputs[1]["command"], "show version");
+    assert_eq!(device.received_commands(), ["show clock", "show version"]);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_masks_workflow_variables_without_changing_transaction_states()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture_with_enable(root.path(), Some("succeeded")).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let block = json!({"name":"check","fail_fast":true,"rollback_policy":"none","steps":[{
+        "run":{"kind":"command","mode":"Login","command":"show {{ vars.secret }}","timeout":5}
+    }]});
+    let workflow = json!({"name":"report","fail_fast":true,"blocks":[block,{
+        "tx_block_template_content":block.to_string(),"tx_block_template_vars":{"secret":"nested-marker"}
+    }]});
+    let plan = json!({"name":"plan","stages":[{"name":"stage","strategy":"serial","jobs":[{
+        "strategy":"serial","targets":["edge"],"action":{"kind":"tx_workflow","workflow":workflow}
+    }]}]});
+    for (route, mut body) in [
+        (
+            "/api/tx/workflow",
+            json!({"connection":{"connection_name":"edge"},"workflow":workflow,"workflow_vars":{"secret":"workflow-marker"}}),
+        ),
+        (
+            "/api/orchestrate",
+            json!({"plan":plan,"plan_vars":{"secret":"plan-marker"}}),
+        ),
+    ] {
+        body["shared_session_id"] = ready["shared_session_id"].clone();
+        let response = server
+            .client
+            .call("POST", route, body, StatusCode::OK)
+            .await;
+        assert_eq!(response["success"], true);
+        let start = control(&mut socket).await?;
+        assert!(
+            finish_control(&mut socket, &start, "success")
+                .await?
+                .is_empty()
+        );
+        assert!(!response.to_string().contains("-marker"));
+        if route == "/api/tx/workflow" {
+            let result = &response["data"]["tx_workflow_result"];
+            assert_eq!(result["committed"], true);
+            let step = &result["block_results"][0]["step_results"][0];
+            assert_eq!(step["execution_state"], "succeeded");
+            assert_eq!(step["rollback_state"], "not_needed");
+        }
+    }
+    assert_eq!(
+        device.received_commands(),
+        [
+            "show workflow-marker",
+            "show nested-marker",
+            "show plan-marker",
+            "show nested-marker"
+        ]
+    );
+    let recordings: Vec<String> = sqlx::query_scalar("SELECT record_jsonl FROM history_entries")
+        .fetch_all(db::pool())
+        .await?;
+    assert_eq!(recordings.len(), 2);
+    for recording in recordings {
+        assert!(recording.contains("show ******"));
+        assert!(!recording.contains("-marker"));
+    }
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_rejects_keys_and_cancels_at_step_boundary() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let request = json!({"command":"show clock\nshow inventory","multiline_mode":"split_lines","mode":"Login","targets":["edge"],"shared_session_id":ready["shared_session_id"]});
+    let pending = server
+        .client
+        .call("POST", "/api/exec/batch-execute", request, StatusCode::OK);
+    let cancel = async {
+        let start = control(&mut socket).await?;
+        socket.send(Message::Binary("unexpected\r".into())).await?;
+        socket
+            .send(Message::Text(
+                json!({"type":"cancel_exec","run_id":start["run_id"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        let rejected = control(&mut socket).await?;
+        assert_eq!(rejected["type"], "input_rejected");
+        assert_eq!(rejected["run_id"], start["run_id"]);
+        let notice = control(&mut socket).await?;
+        assert_eq!(notice["type"], "exec_notice");
+        assert_eq!(notice["run_id"], start["run_id"]);
+        assert_eq!(notice["message"], "cancellation_requested");
+        finish_control(&mut socket, &start, "cancelled").await
+    };
+    let (result, output) = tokio::join!(pending, cancel);
+    output?;
+    assert_eq!(result["success"], false);
+    assert!(
+        !device
+            .received_commands()
+            .iter()
+            .any(|cmd| cmd == "unexpected" || cmd == "show inventory")
+    );
+    server
+        .client
+        .call("POST", "/api/auth/logout", Value::Null, StatusCode::OK)
+        .await;
+    assert_eq!(control(&mut socket).await?["reason"], "session_expired");
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_cancels_while_waiting_for_device_without_sending_commands()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let blocker = server
+        .state
+        .defaults
+        .engine
+        .acquire(&device.addr().ip().to_string(), device.port())
+        .await;
+    let workflow = json!({"name":"waiting","fail_fast":true,"blocks":[{
+        "name":"first","fail_fast":true,"rollback_policy":"none",
+        "steps":[{"run":{"kind":"command","mode":"Login","command":"show clock"}}]
+    }]});
+    let plan = json!({"name":"plan","stages":[{"name":"stage","strategy":"serial","jobs":[{
+        "strategy":"serial","targets":["edge"],"action":{"kind":"tx_workflow","workflow":workflow}
+    }]}]});
+    for (route, mut request, expected) in [
+        (
+            "/api/exec/batch-execute",
+            json!({"command":"show clock","mode":"Login","targets":["edge"]}),
+            StatusCode::OK,
+        ),
+        (
+            "/api/interactive/batch-execute",
+            json!({"targets":["edge"],"content":"name = 'check'\nmode = 'Login'\ncommand = 'show clock'"}),
+            StatusCode::OK,
+        ),
+        (
+            "/api/tx/workflow",
+            json!({"connection":{"connection_name":"edge"},"workflow":workflow}),
+            StatusCode::CONFLICT,
+        ),
+        ("/api/orchestrate", json!({"plan":plan}), StatusCode::OK),
+    ] {
+        request["shared_session_id"] = ready["shared_session_id"].clone();
+        let pending = server.client.call("POST", route, request, expected);
+        let cancel = async {
+            let start = control(&mut socket).await?;
+            assert_eq!(start["owner"], "automated");
+            for (run_id, message) in [
+                (json!("stale_run"), "run_not_active"),
+                (start["run_id"].clone(), "cancellation_requested"),
+            ] {
+                socket
+                    .send(Message::Text(
+                        json!({"type":"cancel_exec","run_id":run_id})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await?;
+                let notice = control(&mut socket).await?;
+                assert_eq!(notice["message"], message);
+                assert_eq!(notice["run_id"], run_id);
+            }
+            finish_control(&mut socket, &start, "cancelled").await
+        };
+        let (result, output) = timeout(WAIT, async { tokio::join!(pending, cancel) }).await?;
+        assert!(output?.is_empty());
+        assert_eq!(result["success"], false, "{route}: {result}");
+    }
+    assert!(device.received_commands().is_empty());
+    drop(blocker);
+    socket.send(Message::Binary("show clock\r".into())).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    assert_eq!(device.received_commands(), ["show clock"]);
+    assert_eq!(device.shell_count(), 1);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_reports_shutdown_and_releases_slot() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    assert_eq!(control(&mut socket).await?["type"], "ready");
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    assert!(server.state.bastion.reserve().is_none());
+    server.state.begin_shutdown();
+    assert_eq!(
+        control(&mut socket).await?,
+        json!({"type":"closed","reason":"server_shutdown"})
+    );
+    assert!(matches!(next(&mut socket).await?, Message::Close(_)));
+    server.state.bastion.drain().await;
+    assert!(server.state.bastion.reserve().is_some());
+    assert!(device.received_commands().is_empty());
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_resume_retains_handoff_during_upgrade() -> anyhow::Result<()> {
+    use crate::application::bastion::Mode;
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let shared_id = ready["shared_session_id"].as_str().unwrap();
+    let owner = Sha256::digest(server.client.session_value().as_bytes()).into();
+    let registry = &server.state.bastion.sessions;
+    let target = Mode::terminal_target(&id).await?.unwrap();
+    let session = registry
+        .lookup(&owner, Some(shared_id), "edge")
+        .unwrap()
+        .unwrap();
+    let mut run = session.acquire("exec", false).await.unwrap();
+    let start = control(&mut socket).await?;
+    socket.close(None).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Close(_)));
+    let mut resumed = registry.resume(&owner, shared_id, &target, WAIT).unwrap();
+    assert!(registry.resume(&owner, shared_id, &target, WAIT).is_err());
+    run.finish(true);
+    drop(run);
+    assert_eq!(
+        resumed.stream.running.as_ref().unwrap().run_id,
+        start["run_id"]
+    );
+    let end = resumed.stream.changes.try_recv()?;
+    assert_eq!(end.run_id, start["run_id"]);
+    assert_eq!(end.status, Some("success"));
+    assert_eq!(end.position, resumed.stream.position);
+    assert!(resumed.stream.output.try_recv().is_err());
+    assert_eq!(device.shell_count(), 1);
+    drop(resumed);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_rejects_stale_settings_at_submission_and_dequeue() -> anyhow::Result<()> {
+    use crate::domain::device::{DeviceEncoding, LinuxShellFlavor};
+    use db::connection_store::{require_connection, store_connection};
+
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
+    let ready = control(&mut socket).await?;
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let workflow = json!({"name":"report","fail_fast":true,"blocks":[{
+        "name":"check","fail_fast":true,"rollback_policy":"none",
+        "steps":[{"run":{"kind":"command","mode":"Login","command":"show clock","timeout":5}}]
+    }]});
+    db::content_store::Content::TxWorkflow
+        .create("report", &workflow.to_string())
+        .await?;
+    let publication = serde_json::from_value(
+        json!({"description":"Test","risk":"read_only","allow_submit":true,"parameters":{}}),
+    )?;
+    let (workflow_id, revision) =
+        db::workflow_catalog::set_publication("report", Some(&publication)).await?;
+    let original = require_connection("edge").await?;
+    let mut changed_encoding = original.clone();
+    changed_encoding.output_encoding = DeviceEncoding::Gbk;
+    let mut changed_shell = original.clone();
+    changed_shell.linux_shell_flavor = Some(LinuxShellFlavor::Fish);
+    for (key, settings) in [
+        ("encoding", changed_encoding),
+        ("shell", changed_shell),
+        ("queued", original),
+    ] {
+        store_connection("edge", settings).await?;
+        let inventory = server.client.get(&format!("{BASE}/connections")).await;
+        let request = json!({"workflow_id":workflow_id,"workflow_revision":revision,
+            "targets":[{"connection_id":id,"revision":inventory["items"][0]["revision"]}]});
+        let plan = server
+            .client
+            .call(
+                "POST",
+                &format!("{BASE}/workflow-plans"),
+                request,
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(plan["can_submit"], true);
+        let body = json!({"plan_id":plan["plan_id"],"shared_session_id":ready["shared_session_id"],"shared_session_policy":"require_shared"});
+        if key != "queued" {
+            let error = server.client.submit(key, body, StatusCode::CONFLICT).await;
+            assert_eq!(error["code"], "shared_session_unavailable");
+            continue;
+        }
+        let receipt = server.client.submit(key, body, StatusCode::ACCEPTED).await;
+        let mut changed = require_connection("edge").await?;
+        changed.output_encoding = DeviceEncoding::Gbk;
+        store_connection("edge", changed).await?;
+        assert!(crate::application::workflow_runs::process_next(&server.state).await?);
+        let task = server
+            .client
+            .get(&format!(
+                "{BASE}/tasks/{}",
+                receipt["task_id"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(task["status"], "failed");
+    }
+    assert!(device.received_commands().is_empty());
+    assert_eq!(device.shell_count(), 1);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_terminal_workflows_and_orchestration_reuse_pty_through_rollback()
+-> anyhow::Result<()> {
+    use crate::application::workflow_runs;
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id) = shared_fixture(root.path()).await?;
+    let path = format!("terminals/{id}?mode=shared");
+    let mut socket = server.open(&path).await?;
+    let ready = control(&mut socket).await?;
+    let shared = ready["shared_session_id"].as_str().unwrap();
+    assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
+    let command = |text: &str| json!({"kind":"command","mode":"Login","command":text,"timeout":5});
+    let mut workflow = json!({"name":"report","fail_fast":true,"blocks":[{
+        "name":"first","fail_fast":true,"rollback_policy":"per_step",
+        "steps":[{"run":command("show clock"),"rollback":command("show version")}]
+    }]});
+    let plan = json!({"name":"plan","stages":[{"name":"stage","strategy":"serial","jobs":[{
+        "strategy":"serial","targets":["edge"],"action":{"kind":"tx_workflow","workflow":workflow}
+    }]}]});
+    for (field, value) in [
+        ("ssh_security", "secure"),
+        ("output_encoding", "gbk"),
+        ("linux_shell_flavor", "fish"),
+    ] {
+        let body = json!({
+            "connection":{"connection_name":"edge", (field):value},
+            "workflow":workflow,
+            "shared_session_id":shared,
+        });
+        let result = server
+            .client
+            .call("POST", "/api/tx/workflow", body, StatusCode::CONFLICT)
+            .await;
+        assert_eq!(result["error"]["code"], "shared_session_unavailable");
+    }
+    assert!(device.received_commands().is_empty());
+    for (route, mut body) in [
+        (
+            "/api/tx/workflow",
+            json!({"connection":{"connection_name":"edge"},"workflow":workflow}),
+        ),
+        ("/api/orchestrate", json!({"plan":plan})),
+    ] {
+        body["shared_session_id"] = json!(shared);
+        body["shared_session_policy"] = json!("require_shared");
+        let result = server
+            .client
+            .call("POST", route, body, StatusCode::OK)
+            .await;
+        assert_eq!(result["success"], true, "{result}");
+        let start = control(&mut socket).await?;
+        if route == "/api/tx/workflow" {
+            let recording = result["data"]["recording_jsonl"].as_str().unwrap();
+            let entry: Value = serde_json::from_str(recording.lines().next().unwrap())?;
+            assert_eq!(entry["source"], "automated");
+            assert_eq!(entry["run_id"], start["run_id"]);
+        }
+        assert!(
+            finish_control(&mut socket, &start, "success")
+                .await?
+                .contains("show clock")
+        );
+    }
+    workflow["blocks"].as_array_mut().unwrap().push(json!({"name":"fail","fail_fast":true,"rollback_policy":"none","steps":[{"run":command("make-error")}]}));
+    db::content_store::Content::TxWorkflow
+        .create("report", &workflow.to_string())
+        .await?;
+    let publication = serde_json::from_value(
+        json!({"description":"Test","risk":"read_only","allow_submit":true,"parameters":{}}),
+    )?;
+    let (workflow_id, revision) =
+        db::workflow_catalog::set_publication("report", Some(&publication)).await?;
+    let inventory = server.client.get(&format!("{BASE}/connections")).await;
+    let request = json!({"workflow_id":workflow_id,"workflow_revision":revision,"targets":[{"connection_id":id,"revision":inventory["items"][0]["revision"]}]});
+    let plan = server
+        .client
+        .call(
+            "POST",
+            &format!("{BASE}/workflow-plans"),
+            request.clone(),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(plan["can_submit"], true, "{plan}");
+    let body = json!({"plan_id":plan["plan_id"],"shared_session_id":shared,"shared_session_policy":"require_shared"});
+    let receipt = server
+        .client
+        .submit("shared", body.clone(), StatusCode::ACCEPTED)
+        .await;
+    assert_eq!(
+        receipt,
+        server
+            .client
+            .submit("shared", body, StatusCode::ACCEPTED)
+            .await
+    );
+    let process = workflow_runs::process_next(&server.state);
+    let reconnect = async {
+        let start = control(&mut socket).await?;
+        assert_eq!(start["operation"], "workflow");
+        socket.close(None).await?;
+        assert!(matches!(next(&mut socket).await?, Message::Close(_)));
+        let mut resumed = server
+            .open(&format!("{path}&resume_session_id={shared}"))
+            .await?;
+        let ready = control(&mut resumed).await?;
+        assert_eq!(ready["owner"], "automated");
+        let resumed_start = control(&mut resumed).await?;
+        assert_eq!(resumed_start["run_id"], start["run_id"]);
+        let bytes = finish_control(&mut resumed, &start, "failed").await?;
+        assert!(
+            bytes.contains("make-error") && bytes.contains("show version"),
+            "{bytes}"
+        );
+        Ok::<_, anyhow::Error>(resumed)
+    };
+    let (processed, resumed) = tokio::join!(process, reconnect);
+    assert!(processed?);
+    let mut socket = resumed?;
+    let task = server
+        .client
+        .get(&format!(
+            "{BASE}/tasks/{}",
+            receipt["task_id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(task["status"], "failed");
+    assert_eq!(
+        task["events"][2]["progress"]["steps"][0]["rollback"],
+        "succeeded"
+    );
+    let plan = server
+        .client
+        .call(
+            "POST",
+            &format!("{BASE}/workflow-plans"),
+            request,
+            StatusCode::OK,
+        )
+        .await;
+    let receipt = server
+        .client
+        .submit(
+            "stale",
+            json!({"plan_id":plan["plan_id"],"shared_session_id":shared}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+    socket.close(None).await?;
+    server.state.bastion.drain().await;
+    assert!(workflow_runs::process_next(&server.state).await?);
+    let task = server
+        .client
+        .get(&format!(
+            "{BASE}/tasks/{}",
+            receipt["task_id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(task["status"], "failed");
+    assert_eq!(device.shell_count(), 1);
+    assert_eq!(
+        device.received_commands(),
+        [
+            "show clock",
+            "show clock",
+            "show clock",
+            "make-error",
+            "show version"
+        ]
+    );
     server.stop().await;
     Ok(())
 }

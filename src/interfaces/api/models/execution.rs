@@ -4,6 +4,40 @@ use rneter::session::MultilineMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedSessionPolicy {
+    Isolated,
+    AttachIfActive,
+    RequireShared,
+}
+
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreExecPolicy {
+    RejectDirtyLine,
+    ClearLine,
+}
+
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+pub struct SharedExecutionOptions {
+    pub shared_session_id: Option<String>,
+    pub shared_session_policy: Option<SharedSessionPolicy>,
+    pub pre_exec_policy: Option<PreExecPolicy>,
+}
+
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+pub struct SharedExecutionRequest<T> {
+    #[serde(flatten)]
+    pub options: SharedExecutionOptions,
+    #[serde(flatten)]
+    pub request: T,
+}
+
 #[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct UpsertConnectionRequest {
     #[serde(default)]
@@ -357,6 +391,18 @@ pub struct ExecuteTemplateResponse {
     pub executed: Vec<CommandResult>,
     pub recording_jsonl: Option<String>,
     pub result_summary: TaskResultSummary,
+}
+
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderInteractiveRequest {
+    pub template_name: Option<String>,
+    pub builtin_template_name: Option<String>,
+    pub content: Option<String>,
+    pub default_mode: Option<String>,
+    #[serde(default)]
+    pub vars: Value,
 }
 
 #[derive(Debug, Deserialize, Clone, Serialize)]

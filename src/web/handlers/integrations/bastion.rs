@@ -23,6 +23,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+mod shared;
+
 #[derive(Clone, Copy)]
 enum Endpoint {
     Terminal,
@@ -44,10 +46,19 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
+    mode: Option<TerminalMode>,
+    resume_session_id: Option<String>,
     expected_revision: Option<i64>,
     cols: Option<u16>,
     rows: Option<u16>,
     term: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum TerminalMode {
+    Isolated,
+    Shared,
 }
 
 fn dimensions(cols: u16, rows: u16) -> Option<PtySize> {
@@ -65,8 +76,11 @@ fn dimensions(cols: u16, rows: u16) -> Option<PtySize> {
 impl Options {
     fn mode(self, endpoint: Endpoint) -> Option<Mode> {
         if matches!(endpoint, Endpoint::Tunnel) {
-            return (self.cols.is_none() && self.rows.is_none() && self.term.is_none())
-                .then_some(Mode::Tunnel);
+            return (self.mode.is_none()
+                && self.cols.is_none()
+                && self.rows.is_none()
+                && self.term.is_none())
+            .then_some(Mode::Tunnel);
         }
         let size = dimensions(self.cols.unwrap_or(120), self.rows.unwrap_or(36))?;
         let term = self.term.unwrap_or_else(|| "xterm-256color".into());
@@ -86,6 +100,7 @@ impl Options {
 enum Control {
     Ping { ts: u64 },
     Resize { cols: u16, rows: u16 },
+    CancelExec { run_id: String },
 }
 
 #[derive(Serialize)]
@@ -147,14 +162,30 @@ async fn open(
             "Invalid proxy options",
         )
     };
-    let Ok(Query(options)) = Query::<Options>::try_from_uri(&parts.uri) else {
+    let Ok(Query(mut options)) = Query::<Options>::try_from_uri(&parts.uri) else {
         return invalid();
     };
     let expected = options.expected_revision;
+    let shared = matches!(options.mode, Some(TerminalMode::Shared));
+    let resume = options.resume_session_id.take();
+    if resume.is_some() && !shared {
+        return invalid();
+    }
     let Some(mode) = options.mode(endpoint) else {
         return invalid();
     };
-    let Some(permit) = state.bastion.reserve() else {
+    if shared && !config.enable_shared_terminal_session {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Shared terminal disabled",
+        );
+    }
+    let permit = if resume.is_some() {
+        None
+    } else if let Some(slot) = state.bastion.reserve() {
+        Some(slot)
+    } else {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_sessions",
@@ -206,13 +237,17 @@ async fn open(
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0),
     };
-    upgrade
-        .max_message_size(65536)
-        .max_frame_size(65536)
-        .on_upgrade(move |socket| async move {
-            let _slot = permit;
-            session.run(socket, state, lifetime).await;
-        })
+    let upgrade = upgrade.max_message_size(65536).max_frame_size(65536);
+    if shared {
+        let Some(owner) = parts.extensions.get::<super::WebSubject>() else {
+            return error(StatusCode::FORBIDDEN, "forbidden", "Web session required");
+        };
+        return shared::open(state, session, lifetime, owner.0, resume, permit, upgrade);
+    }
+    upgrade.on_upgrade(move |socket| async move {
+        let _slot = permit;
+        session.run(socket, state, lifetime).await;
+    })
 }
 
 impl Session {
@@ -393,7 +428,7 @@ async fn terminal_io(
                         return "upstream_error";
                     }
                 }
-                Err(_) => return "protocol_error",
+                Ok(Control::CancelExec { .. }) | Err(_) => return "protocol_error",
             },
             Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => (),
             _ => return "client_closed",

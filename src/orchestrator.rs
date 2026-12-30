@@ -59,14 +59,69 @@ pub type OrchestrationEventHook = Arc<
     dyn Fn(OrchestrationRuntimeEvent) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync,
 >;
 
-pub async fn execute_loaded_plan_with_events(
+#[derive(Clone)]
+pub(crate) struct PlanContext {
+    defaults: ConnectionDefaults,
+    #[cfg(feature = "server")]
+    shared: Arc<
+        std::collections::HashMap<
+            String,
+            tokio::sync::Mutex<crate::application::shared_sessions::SharedRun>,
+        >,
+    >,
+}
+
+impl PlanContext {
+    pub(crate) fn new(defaults: &ConnectionDefaults) -> Self {
+        Self {
+            defaults: defaults.clone(),
+            #[cfg(feature = "server")]
+            shared: Arc::default(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn bind(mut self, batch: crate::application::shared_sessions::SharedBatch) -> Self {
+        self.shared = Arc::new(
+            batch
+                .into_iter()
+                .map(|(name, run)| (name, tokio::sync::Mutex::new(run)))
+                .collect(),
+        );
+        self
+    }
+
+    async fn resolve(
+        &self,
+        conn: crate::EffectiveConnection,
+    ) -> Result<crate::EffectiveConnection> {
+        #[cfg(feature = "server")]
+        if conn
+            .connection_name
+            .as_ref()
+            .is_some_and(|name| self.shared.contains_key(name))
+        {
+            return Ok(conn);
+        }
+        crate::resolve_autodetect_connection(conn).await
+    }
+}
+
+pub(crate) async fn execute_loaded_plan_with_events(
     plan: &ResolvedPlan,
     redactor: &Redactor,
-    opts: &ConnectionDefaults,
+    opts: &PlanContext,
     record_level: RecordLevel,
     event_hook: Option<OrchestrationEventHook>,
 ) -> Result<OrchestrationExecutionResult> {
-    execution::execute_plan(&plan.0, redactor, opts, record_level, event_hook).await
+    let result = execution::execute_plan(&plan.0, redactor, opts, record_level, event_hook).await;
+    #[cfg(feature = "server")]
+    for run in opts.shared.values() {
+        run.lock()
+            .await
+            .finish(result.as_ref().is_ok_and(|plan| plan.success));
+    }
+    result
 }
 
 fn build_skipped_stage(

@@ -82,7 +82,7 @@ impl Redactor {
 
     pub(crate) fn redact_result(&self, value: &mut Value) {
         if !self.is_empty() {
-            visit_strings(value, &|text| self.redact(text), Scope::ExecutionResult);
+            redact_result_strings(value, &|text| self.redact(text));
         }
     }
 
@@ -107,6 +107,10 @@ pub fn redact_preview_json(value: &mut Value, context: &Value) {
 
 pub(crate) fn redact_preview_strings(value: &mut Value, redact: &impl Fn(&mut String)) {
     visit_strings(value, redact, Scope::Preview);
+}
+
+pub(crate) fn redact_result_strings(value: &mut Value, redact: &impl Fn(&mut String)) {
+    visit_strings(value, redact, Scope::ExecutionResult);
 }
 
 #[derive(Clone, Copy)]

@@ -1,21 +1,25 @@
 use super::{
     ActionExecutionOutcome, CompensationExecutionResult, OrchestrationAction,
-    OrchestrationEventHook, OrchestrationPlan, OrchestrationRuntimeEvent, OrchestrationTarget,
-    RecordLevel, TxWorkflowAction, template_resolver,
+    OrchestrationEventHook, OrchestrationPlan, OrchestrationRuntimeEvent, PlanContext, RecordLevel,
+    TxWorkflowAction, template_resolver,
 };
 use crate::application::runtime::{
     normalize_recording_jsonl_for_web_level, persist_auto_recording_history_jsonl,
     session_record_level,
 };
 use crate::config::command_blacklist;
-use crate::config::session_recording::{redacting_recorder, with_template_redaction};
+use crate::config::session_recording::{
+    redacted_tx_result, redacting_recorder, with_template_redaction,
+};
 use crate::config::template_loader;
 use crate::domain::template::redaction::Redactor;
 use crate::{
     EffectiveConnection, manager_connection_request, manager_execution_context_with_security,
 };
 use anyhow::Result;
-use rneter::session::{RollbackPolicy, TxBlock, TxStep, TxWorkflow};
+use rneter::session::{
+    RollbackPolicy, SessionRecorder, TxBlock, TxStep, TxWorkflow, TxWorkflowResult,
+};
 use std::time::Instant;
 
 pub(super) async fn emit_orchestration_event(
@@ -41,7 +45,7 @@ pub(super) async fn execute_action(
     stage_name: &str,
     job_name: &str,
     action: &OrchestrationAction,
-    _target: &OrchestrationTarget,
+    context: &PlanContext,
     conn: &EffectiveConnection,
     redactor: &Redactor,
     record_level: RecordLevel,
@@ -50,6 +54,7 @@ pub(super) async fn execute_action(
         OrchestrationAction::TxWorkflow(action) => {
             let mut redactor = redactor.clone();
             execute_tx_workflow_action(
+                context,
                 plan,
                 stage_name,
                 job_name,
@@ -71,7 +76,7 @@ pub(super) async fn execute_compensation_action(
     stage_name: &str,
     job_name: &str,
     action: &OrchestrationAction,
-    _target: &OrchestrationTarget,
+    context: &PlanContext,
     conn: &EffectiveConnection,
     redactor: &Redactor,
     record_level: RecordLevel,
@@ -102,43 +107,21 @@ pub(super) async fn execute_compensation_action(
     )
     .await?;
 
-    let handler = template_loader::load_device_profile_for_connection(
-        &conn.device_profile,
-        conn.linux_shell_flavor,
-    )?;
-    let request = manager_connection_request(
-        conn.username.clone(),
-        conn.host.clone(),
-        conn.port,
-        conn.auth.clone(),
-        conn.enable_password.clone(),
-        handler,
-        conn.output_encoding,
-    );
-    let level = session_record_level(record_level);
-    let recorder = redacting_recorder(level, &conn.auth, conn.enable_password.as_deref());
-    let recorder = with_template_redaction(recorder, &redactor);
     let rollback_name = redactor.masked(rollback_block.name.clone());
-    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
-    let workflow_result = conn
-        .engine
-        .manager
-        .execute_tx_workflow_with_recorder_and_context(
-            request,
-            TxWorkflow {
-                name: rollback_block.name.clone(),
-                blocks: vec![rollback_block],
-                fail_fast: true,
-            },
-            manager_execution_context_with_security(
-                None,
-                conn.ssh_security,
-                conn.connect_timeout_secs,
-            ),
-            recorder.clone(),
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!(redactor.masked(error.to_string())))?;
+    let (workflow_result, recorder) = execute_recorded(
+        context,
+        conn,
+        TxWorkflow {
+            name: rollback_block.name.clone(),
+            blocks: vec![rollback_block],
+            fail_fast: true,
+        },
+        record_level,
+        &redactor,
+        true,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(redactor.masked(error.to_string())))?;
     let tx_result = workflow_result.block_results.first().ok_or_else(|| {
         anyhow::anyhow!("single-block compensation workflow returned no block result")
     })?;
@@ -153,8 +136,12 @@ pub(super) async fn execute_compensation_action(
     )
     .await;
     let success = tx_result.committed;
-    let mut tx_result = serde_json::to_value(tx_result)?;
-    redactor.redact_result(&mut tx_result);
+    let tx_result = redacted_tx_result(
+        tx_result,
+        &redactor,
+        &conn.auth,
+        conn.enable_password.as_deref(),
+    )?;
     Ok(CompensationExecutionResult {
         scope: scope.to_string(),
         attempted: true,
@@ -205,7 +192,9 @@ async fn build_compensation_block(
     Ok((tx_block, source_operation))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_tx_workflow_action(
+    context: &PlanContext,
     plan: &OrchestrationPlan,
     stage_name: &str,
     job_name: &str,
@@ -225,37 +214,8 @@ async fn execute_tx_workflow_action(
         &format!("orchestration tx workflow '{}'", workflow_name),
     )
     .await?;
-    let handler = template_loader::load_device_profile_for_connection(
-        &conn.device_profile,
-        conn.linux_shell_flavor,
-    )?;
-    let request = manager_connection_request(
-        conn.username.clone(),
-        conn.host.clone(),
-        conn.port,
-        conn.auth.clone(),
-        conn.enable_password.clone(),
-        handler,
-        conn.output_encoding,
-    );
-    let level = session_record_level(record_level);
-    let recorder = redacting_recorder(level, &conn.auth, conn.enable_password.as_deref());
-    let recorder = with_template_redaction(recorder, redactor);
-    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
-    let workflow_result = conn
-        .engine
-        .manager
-        .execute_tx_workflow_with_recorder_and_context(
-            request,
-            workflow,
-            manager_execution_context_with_security(
-                None,
-                conn.ssh_security,
-                conn.connect_timeout_secs,
-            ),
-            recorder.clone(),
-        )
-        .await?;
+    let (workflow_result, recorder) =
+        execute_recorded(context, conn, workflow, record_level, redactor, false).await?;
     let jsonl = normalize_recording_jsonl_for_web_level(Some(record_level), &recorder.to_jsonl()?);
     persist_auto_recording_history_jsonl(
         &jsonl,
@@ -267,8 +227,12 @@ async fn execute_tx_workflow_action(
     )
     .await;
     let recording_jsonl = Some(jsonl);
-    let mut result_value = serde_json::to_value(&workflow_result)?;
-    redactor.redact_result(&mut result_value);
+    let result_value = redacted_tx_result(
+        &workflow_result,
+        redactor,
+        &conn.auth,
+        conn.enable_password.as_deref(),
+    )?;
 
     Ok(ActionExecutionOutcome {
         operation: format!("tx_workflow: {}", workflow_name),
@@ -285,6 +249,71 @@ async fn execute_tx_workflow_action(
         workflow_result: Some(result_value),
         recording_jsonl,
     })
+}
+
+async fn execute_recorded(
+    context: &PlanContext,
+    conn: &EffectiveConnection,
+    workflow: TxWorkflow,
+    record_level: RecordLevel,
+    redactor: &Redactor,
+    compensation: bool,
+) -> Result<(TxWorkflowResult, SessionRecorder)> {
+    let level = session_record_level(record_level);
+    let recorder = redacting_recorder(level, &conn.auth, conn.enable_password.as_deref());
+    let recorder = with_template_redaction(recorder, redactor);
+    #[cfg(not(feature = "server"))]
+    let _ = (context, compensation);
+    #[cfg(feature = "server")]
+    if let Some(run) = conn
+        .connection_name
+        .as_ref()
+        .and_then(|name| context.shared.get(name))
+    {
+        let mut run = run.lock().await;
+        let _lease = if compensation {
+            conn.engine.acquire(&conn.host, conn.port).await
+        } else {
+            run.acquire_device(conn)
+                .await
+                .map_err(|err| anyhow::anyhow!(err.message))?
+        };
+        run.record_with(recorder.clone());
+        let result = run
+            .execute_transaction(conn, &workflow, redactor, compensation)
+            .await
+            .map_err(|err| anyhow::anyhow!(err.message))?;
+        return Ok((result, recorder));
+    }
+    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
+    let handler = template_loader::load_device_profile_for_connection(
+        &conn.device_profile,
+        conn.linux_shell_flavor,
+    )?;
+    let request = manager_connection_request(
+        conn.username.clone(),
+        conn.host.clone(),
+        conn.port,
+        conn.auth.clone(),
+        conn.enable_password.clone(),
+        handler,
+        conn.output_encoding,
+    );
+    let workflow_result = conn
+        .engine
+        .manager
+        .execute_tx_workflow_with_recorder_and_context(
+            request,
+            workflow,
+            manager_execution_context_with_security(
+                None,
+                conn.ssh_security,
+                conn.connect_timeout_secs,
+            ),
+            recorder.clone(),
+        )
+        .await?;
+    Ok((workflow_result, recorder))
 }
 
 #[cfg(test)]
@@ -328,14 +357,6 @@ mod tests {
         }
     }
 
-    fn sample_target() -> OrchestrationTarget {
-        OrchestrationTarget {
-            connection: Some("edge-01".to_string()),
-            host: Some("192.0.2.10".to_string()),
-            ..OrchestrationTarget::default()
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn compensation_noop_for_none_rollback_policy() {
         let action = OrchestrationAction::TxWorkflow(TxWorkflowAction {
@@ -366,7 +387,7 @@ mod tests {
             "stage-a",
             "job-a",
             &action,
-            &sample_target(),
+            &PlanContext::new(&Default::default()),
             &sample_conn(),
             &Redactor::default(),
             RecordLevel::KeyEventsOnly,

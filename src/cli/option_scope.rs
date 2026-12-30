@@ -108,6 +108,8 @@ fn option_order(path: &[&str], id: &str) -> (OptionSection, usize) {
                 "port",
                 "allow_credential_secret_export",
                 "enable_terminal_proxy",
+                "enable_shared_terminal_session",
+                "shared_session_detach_grace_secs",
                 "enable_connection_tunnel",
                 "max_proxy_sessions",
                 "proxy_idle_timeout_secs",

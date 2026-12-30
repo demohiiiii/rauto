@@ -95,7 +95,7 @@ pub use execute::{
 pub use interactive_templates::{
     create_interactive_template, delete_interactive_template, get_builtin_interactive_template,
     get_interactive_template, inspect_interactive_template, list_builtin_interactive_templates,
-    list_interactive_templates, update_interactive_template,
+    list_interactive_templates, render_interactive_template, update_interactive_template,
 };
 pub use json_templates::{
     create_orchestration_template, create_tx_block_template, create_tx_workflow_template,

@@ -88,13 +88,19 @@ pub(crate) use standard::execute_template_with_error_policy;
 pub(crate) use tx_workflow::execute_tx_workflow_with_input_mode;
 
 use crate::application::netfact::collect::CollectionPlan;
+#[cfg(feature = "server")]
+use crate::application::shared_sessions::{Selection, SharedBatch, SharedRun};
 pub(crate) use config_fetch::execute_config_fetch_request;
 #[cfg(feature = "server")]
 pub(crate) use config_fetch::execute_scheduled_config_batch;
 pub use config_fetch::{fetch_config, fetch_config_batch};
-pub use interactive_upload::{execute_interactive, execute_interactive_batch, execute_upload};
 #[cfg(feature = "server")]
+pub(crate) use interactive_upload::execute_interactive_batch_bound;
+pub use interactive_upload::{execute_interactive, execute_interactive_batch, execute_upload};
+#[cfg(feature = "agent")]
 pub use orchestration::execute_orchestration;
+#[cfg(feature = "server")]
+pub(crate) use orchestration::execute_orchestration_bound;
 #[cfg(feature = "server")]
 pub(crate) use orchestration::execute_scheduled_orchestration;
 pub(crate) use standard::execute_show_with_plan;
@@ -102,9 +108,13 @@ pub(crate) use standard::execute_show_with_plan;
 pub use standard::{ShowObjectsQuery, execute_template, list_show_objects, render_template};
 pub use standard::{exec_command, execute_exec_batch, execute_show, execute_show_batch};
 #[cfg(feature = "server")]
-pub(crate) use tx_workflow::execute_scheduled_tx_workflow;
+pub(crate) use standard::{execute_exec_batch_bound, resolve_batch_target_names};
 #[cfg(feature = "server")]
+pub(crate) use tx_workflow::execute_scheduled_tx_workflow;
+#[cfg(feature = "agent")]
 pub use tx_workflow::execute_tx_workflow;
+#[cfg(feature = "server")]
+pub(crate) use tx_workflow::execute_tx_workflow_bound;
 #[cfg(feature = "server")]
 pub(crate) use tx_workflow::validated_workflow;
 
@@ -120,6 +130,38 @@ struct RecordedHistory<'a> {
     name: &'a str,
     mode: Option<&'a str>,
     redactor: &'a Redactor,
+}
+
+#[cfg(feature = "server")]
+async fn execute_shared_flow(
+    mut run: SharedRun,
+    conn: &ResolvedConnection,
+    flow: rneter::session::CommandFlow,
+    level: Option<RecordLevel>,
+    history: RecordedHistory<'_>,
+) -> Result<rneter::session::CommandFlowOutput, ApiError> {
+    let recorder = crate::config::session_recording::redacting_recorder(
+        session_record_level(level.unwrap_or(RecordLevel::KeyEventsOnly)),
+        &conn.auth,
+        conn.enable_password.as_deref(),
+    );
+    let recorder =
+        crate::config::session_recording::with_template_redaction(recorder, history.redactor);
+    run.record_with(recorder.clone());
+    let sensitive = crate::application::shared_sessions::needs_private_output(
+        &flow,
+        history.redactor,
+        &conn.auth,
+        conn.enable_password.as_deref(),
+    );
+    let output = run.execute(conn, flow, sensitive).await;
+    if let Ok(jsonl) = recorder.to_jsonl() {
+        let mut name = history.name.to_owned();
+        rneter::session::AuthenticationRedactor::new(&conn.auth, conn.enable_password.as_deref())
+            .redact(&mut name);
+        persist_history_jsonl(conn, history.kind, &name, history.mode, level, &jsonl).await;
+    }
+    output
 }
 
 fn redact_command_result(result: &mut CommandResult, redactor: &Redactor) {
@@ -272,7 +314,6 @@ where
         Option<SessionRecorder>,
     ) -> Result<R, ApiError>,
 {
-    let _lease = conn.engine.acquire(&conn.host, conn.port).await;
     let requested_record_level = to_record_level(record_level);
     let live_record_level = if task_ctx.is_some() {
         requested_record_level.or(Some(SessionRecordLevel::KeyEventsOnly))

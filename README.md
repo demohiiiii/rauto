@@ -122,7 +122,7 @@ rauto web --bind 127.0.0.1 --port 3000
 - **Async Task Tracking**: Inspect queued/running/completed async jobs, events, artifacts, and recordings in Web UI.
 - **[Reusable timers](docs/en/timers.md)** let scheduled tasks share a cron expression and time zone.
 - **[Inventory and credential sync](docs/en/inventory-sync.md)** lets native clients such as Netterm track connections by stable ID. Sync is metadata-only by default, with opt-in [one-click credential sync](docs/en/inventory-sync.md#one-click-credential-sync).
-- **[Bastion access](docs/en/bastion.md)** offers a managed SSH terminal and a TCP tunnel to enabled inventory connections. Both are independently opt-in.
+- **[Bastion access](docs/en/bastion.md)** offers opt-in managed SSH terminals and TCP tunnels. Shared terminals can also run commands, interactive templates, workflows and orchestration on the same PTY with live device output.
 - **[Read-only gRPC preview](docs/en/integration-grpc.md)** optionally exposes three inventory RPCs on the same port as `serve` or `web`, using independent expiring tokens.
 - **[Terminal workflows](docs/en/workflow-plans.md)** support server-side previews for one saved target. For workflows enabled by an administrator, clients can submit plans, recover receipts, poll progress and request cancellation.
 - **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
@@ -1109,15 +1109,16 @@ Supported file types:
 Recommended headers:
 
 ```csv
-name,host,credential,port,connect_timeout_secs,device_model,software_version,ssh_security,linux_shell_flavor,device_profile
-core-sw-01,192.168.1.1,network-admin,22,30,C9300,17.9.4,balanced,,cisco_ios
-linux-jump-01,192.168.1.10,linux-admin,22,30,,,secure,posix,linux
+name,host,credential,port,connect_timeout_secs,device_model,serial_number,software_version,ssh_security,linux_shell_flavor,device_profile
+core-sw-01,192.168.1.1,network-admin,22,30,C9300,FOC00123456,17.9.4,balanced,,cisco_ios
+linux-jump-01,192.168.1.10,linux-admin,22,30,,,,secure,posix,linux
 ```
 
 Notes:
 
 - If `name` is omitted, `rauto` derives a saved-connection name from `host`.
 - Import uses upsert semantics by connection name.
+- `serial_number` is optional. Leaving it blank or omitting the column preserves an existing serial number. Use text cells in spreadsheets to keep leading zeros.
 - The `credential` column contains an existing unique credential name. Import does not create credentials, and an unknown name produces a row-level error.
 - If an existing connection row omits `credential`, its current credential reference is preserved. A new connection must provide a credential.
 - In the Web UI, use `Device Management -> Download Template` to get a starter CSV file.

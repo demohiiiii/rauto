@@ -1,5 +1,32 @@
 use super::*;
 use crate::application::execution::ShowObjectsQuery;
+use crate::application::shared_sessions::{Selection, SharedBatch};
+use crate::web::auth::WebSubject;
+use crate::web::models::{SharedExecutionOptions, SharedExecutionRequest};
+use axum::Extension;
+
+async fn shared_batch(
+    state: &AppState,
+    owner: Option<Extension<WebSubject>>,
+    options: SharedExecutionOptions,
+    operation: &'static str,
+    targets: &mut Vec<String>,
+    groups: &mut Vec<String>,
+    labels: &mut Vec<String>,
+) -> Result<SharedBatch, ApiError> {
+    let Some(selection) = Selection::new(owner.map(|Extension(owner)| owner.0), options)? else {
+        return Ok(SharedBatch::new());
+    };
+    let names =
+        crate::application::execution::resolve_batch_target_names(targets, groups, labels).await?;
+    let batch = selection
+        .acquire(&state.bastion.sessions, &names, operation)
+        .await?;
+    *targets = names;
+    groups.clear();
+    labels.clear();
+    Ok(batch)
+}
 
 #[cfg(feature = "agent")]
 pub async fn execute_orchestration_async(
@@ -12,9 +39,11 @@ pub async fn execute_orchestration_async(
 
 pub async fn execute_orchestration(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ExecuteOrchestrationRequest>,
+    owner: Option<Extension<WebSubject>>,
+    Json(input): Json<SharedExecutionRequest<ExecuteOrchestrationRequest>>,
 ) -> Result<Json<ApiResponse<ExecuteOrchestrationResponse>>, ApiError> {
-    crate::application::execution::execute_orchestration(state, req)
+    let selection = Selection::new(owner.map(|Extension(owner)| owner.0), input.options)?;
+    crate::application::execution::execute_orchestration_bound(state, input.request, selection)
         .await
         .map(Json)
 }
@@ -75,9 +104,21 @@ pub async fn execute_show_batch(
 
 pub async fn execute_exec_batch(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ExecBatchExecuteRequest>,
+    owner: Option<Extension<WebSubject>>,
+    Json(input): Json<SharedExecutionRequest<ExecBatchExecuteRequest>>,
 ) -> Result<Json<ApiResponse<ExecBatchExecuteResponse>>, ApiError> {
-    crate::application::execution::execute_exec_batch(state, req)
+    let mut req = input.request;
+    let batch = shared_batch(
+        &state,
+        owner,
+        input.options,
+        "exec",
+        &mut req.targets,
+        &mut req.groups,
+        &mut req.labels,
+    )
+    .await?;
+    crate::application::execution::execute_exec_batch_bound(state, req, batch)
         .await
         .map(Json)
 }
@@ -102,9 +143,11 @@ pub async fn execute_tx_workflow_async(
 
 pub async fn execute_tx_workflow(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ExecuteTxWorkflowRequest>,
+    owner: Option<Extension<WebSubject>>,
+    Json(input): Json<SharedExecutionRequest<ExecuteTxWorkflowRequest>>,
 ) -> Result<Json<ApiResponse<ExecuteTxWorkflowResponse>>, ApiError> {
-    crate::application::execution::execute_tx_workflow(state, req)
+    let selection = Selection::new(owner.map(|Extension(owner)| owner.0), input.options)?;
+    crate::application::execution::execute_tx_workflow_bound(state, input.request, selection)
         .await
         .map(Json)
 }
@@ -120,9 +163,21 @@ pub async fn execute_interactive(
 
 pub async fn execute_interactive_batch(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<InteractiveBatchExecuteRequest>,
+    owner: Option<Extension<WebSubject>>,
+    Json(input): Json<SharedExecutionRequest<InteractiveBatchExecuteRequest>>,
 ) -> Result<Json<ApiResponse<InteractiveBatchExecuteResponse>>, ApiError> {
-    crate::application::execution::execute_interactive_batch(state, req)
+    let mut req = input.request;
+    let batch = shared_batch(
+        &state,
+        owner,
+        input.options,
+        "interactive",
+        &mut req.targets,
+        &mut req.groups,
+        &mut req.labels,
+    )
+    .await?;
+    crate::application::execution::execute_interactive_batch_bound(state, req, batch)
         .await
         .map(Json)
 }

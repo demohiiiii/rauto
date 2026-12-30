@@ -195,7 +195,11 @@ pub(crate) async fn preview(
                 expires_at = Some(expiry);
                 blocks = steps(&rendered);
                 if executable {
+                    let mut redactor = crate::domain::template::redaction::Redactor::default();
+                    redactor.include(&json!(parameters));
                     let snapshot = Snapshot {
+                        shared: None,
+                        allow_live_output: redactor.is_empty(),
                         plan_id: id.clone(),
                         workflow_id: workflow.workflow_id.clone(),
                         connection_id: requested.connection_id.clone(),

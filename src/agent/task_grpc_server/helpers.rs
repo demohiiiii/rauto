@@ -8,6 +8,7 @@ pub(super) fn api_error_to_status(err: ApiError) -> Status {
         ErrorKind::PreconditionFailed => Status::failed_precondition(err.message),
         ErrorKind::NotFound => Status::not_found(err.message),
         ErrorKind::Conflict => Status::already_exists(err.message),
+        ErrorKind::Shared(_) => Status::failed_precondition(err.message),
         ErrorKind::Unavailable => Status::unavailable(err.message),
         ErrorKind::Internal => Status::internal(err.message),
     }

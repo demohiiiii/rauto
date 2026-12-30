@@ -100,3 +100,56 @@ pub(crate) async fn resolve_interactive_connection_vars(
         .await
         .map_err(ApiError::from)
 }
+
+pub(crate) async fn checked_interactive_flow(
+    flow: rneter::session::CommandFlow,
+    context: &str,
+) -> Result<rneter::session::CommandFlow, ApiError> {
+    let concrete = flow
+        .expand_multiline()
+        .map_err(|_| ApiError::bad_request("Invalid interactive command sequence"))?;
+    if concrete.steps.is_empty() {
+        return Err(ApiError::bad_request("interactive command has no steps"));
+    }
+    command_blacklist::ensure_commands_allowed(
+        concrete.steps.iter().map(|step| step.command.as_str()),
+        context,
+    )
+    .await
+    .map_err(ApiError::command_policy)?;
+    Ok(concrete)
+}
+
+#[cfg(feature = "server")]
+pub(crate) async fn render_interactive(
+    request: crate::interfaces::api::models::RenderInteractiveRequest,
+) -> Result<rneter::session::CommandFlow, ApiError> {
+    let template = load_interactive_template_from_input(
+        request.template_name.as_deref(),
+        request.builtin_template_name.as_deref(),
+        request.content.as_deref(),
+        "inline_interactive",
+    )
+    .await
+    .map_err(|error| match error.kind {
+        crate::application::error::ErrorKind::InvalidRequest => {
+            ApiError::bad_request("Invalid interactive template or template selection")
+        }
+        _ => ApiError::internal("Cannot load interactive template"),
+    })?;
+    let mode = resolve_interactive_runtime_default_mode(
+        None,
+        template.operation.mode.as_deref(),
+        request.default_mode.as_deref().unwrap_or_default().trim(),
+    );
+    let flow = template
+        .to_execution_sequence(&build_interactive_runtime(mode, request.vars))
+        .map_err(|_| ApiError::bad_request("Invalid or missing interactive template variables"))?;
+    if flow.steps.iter().any(|step| step.mode.trim().is_empty()) {
+        return Err(ApiError::bad_request(
+            "A template mode or default_mode is required",
+        ));
+    }
+    checked_interactive_flow(flow.clone(), "interactive command").await?;
+    Ok(flow)
+}

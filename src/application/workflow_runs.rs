@@ -1,3 +1,4 @@
+use super::shared_sessions::{Binding, Selection, SharedError};
 use super::{inventory_sync::SCOPE, options::ConnectionDefaults};
 use crate::domain::task::workflow::{WorkflowProgress, WorkflowReason, WorkflowStatus};
 use crate::domain::task::{AsyncTaskAcceptedResponse, TaskOperation, TaskStatus};
@@ -22,6 +23,8 @@ pub(crate) use worker::{recover, run};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RunError {
+    #[error("Cannot acquire shared terminal")]
+    Shared(SharedError),
     #[error("Invalid Idempotency-Key")]
     Key,
     #[error("Request was not found")]
@@ -88,6 +91,10 @@ pub(super) fn binding(
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Binding>,
+    #[serde(default)]
+    pub allow_live_output: bool,
     pub plan_id: String,
     pub workflow_id: String,
     pub connection_id: String,
@@ -104,14 +111,18 @@ impl Snapshot {
         session: &[u8],
         expires_at: i64,
     ) -> Result<(), SnapshotSaveError> {
-        let serialized =
-            serde_json::to_string(self).map_err(|_| SnapshotSaveError::Serialization)?;
-        let encrypted = keyring_store::store_secret(Some(&serialized))
-            .await?
-            .ok_or(SnapshotSaveError::Encryption)?;
+        let encrypted = self.encrypt().await?;
         store::save_preview(&self.plan_id, principal, session, expires_at, &encrypted)
             .await
             .map_err(SnapshotSaveError::Database)
+    }
+
+    async fn encrypt(&self) -> Result<String, SnapshotSaveError> {
+        let serialized =
+            serde_json::to_string(self).map_err(|_| SnapshotSaveError::Serialization)?;
+        keyring_store::store_secret(Some(&serialized))
+            .await?
+            .ok_or(SnapshotSaveError::Encryption)
     }
 
     async fn open(plan_id: &str, encrypted: &str) -> anyhow::Result<Self> {
@@ -183,10 +194,11 @@ pub(crate) async fn lookup(key: &str) -> Result<AsyncTaskAcceptedResponse, RunEr
 }
 
 pub(crate) async fn submit(
-    defaults: &ConnectionDefaults,
+    state: &super::state::AppState,
     session: &[u8],
     key: &str,
     plan_id: &str,
+    selection: Option<Selection>,
 ) -> Result<AsyncTaskAcceptedResponse, RunError> {
     validate_key(key)?;
     let mut transaction = db::pool().begin().await.map_err(anyhow::Error::from)?;
@@ -199,7 +211,27 @@ pub(crate) async fn submit(
         .await?
         .ok_or(RunError::Stale)?;
     transaction.commit().await.map_err(anyhow::Error::from)?;
-    let snapshot = Snapshot::open(plan_id, &encrypted).await?;
+    let mut snapshot = Snapshot::open(plan_id, &encrypted).await?;
+    if let Some(selection) = selection {
+        let mut check = db::pool().begin().await.map_err(anyhow::Error::from)?;
+        let target = snapshot
+            .recheck(&mut check, &catalog, &state.defaults)
+            .await?;
+        check.commit().await.map_err(anyhow::Error::from)?;
+        snapshot.shared = selection
+            .bind(
+                &state.bastion.sessions,
+                &target.name,
+                &snapshot.connection_id,
+            )
+            .await
+            .map_err(RunError::Shared)?;
+    }
+    let sealed = if snapshot.shared.is_some() {
+        Some(snapshot.encrypt().await.map_err(anyhow::Error::from)?)
+    } else {
+        None
+    };
     let mut transaction = db::pool()
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -219,8 +251,11 @@ pub(crate) async fn submit(
         return Err(RunError::Stale);
     }
     let target = snapshot
-        .recheck(&mut transaction, &catalog, defaults)
+        .recheck(&mut transaction, &catalog, &state.defaults)
         .await?;
+    if let Some(sealed) = sealed {
+        store::bind_preview(&mut transaction, plan_id, &sealed).await?;
+    }
     let task_id = format!("task_{}", crate::infrastructure::runtime::new_id());
     store::enqueue(
         &mut transaction,

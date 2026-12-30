@@ -489,19 +489,7 @@ impl AgentTaskService for AgentTaskGrpcService {
     ) -> Result<Response<BytesResponse>, Status> {
         self.validate_auth(request.metadata())?;
         let req = request.into_inner();
-        let is_zh = req.lang.trim().eq_ignore_ascii_case("zh")
-            || req.lang.trim().eq_ignore_ascii_case("zh-cn");
-        let (filename, content) = if is_zh {
-            (
-                "rauto-connection-import-template-zh.csv",
-                "\u{feff}连接名,主机地址,设备凭证,端口,连接超时秒,设备型号,软件版本,SSH安全级别,Linux Shell,设备模板\n",
-            )
-        } else {
-            (
-                "rauto-connection-import-template-en.csv",
-                "name,host,credential,port,connect_timeout_secs,device_model,software_version,ssh_security,linux_shell_flavor,output_encoding,device_profile\n",
-            )
-        };
+        let (filename, content) = connection_import::csv_template(&req.lang);
         Ok(Response::new(BytesResponse {
             data: content.as_bytes().to_vec(),
             filename: filename.to_string(),

@@ -67,6 +67,21 @@ pub(crate) fn redact_authentication_json(
     });
 }
 
+pub(crate) fn redacted_tx_result(
+    result: &impl serde::Serialize,
+    redactor: &Redactor,
+    auth: &SshAuthMethod,
+    enable_password: Option<&str>,
+) -> serde_json::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(result)?;
+    let authentication = AuthenticationRedactor::new(auth, enable_password);
+    crate::domain::template::redaction::redact_result_strings(&mut value, &|text| {
+        redactor.redact(text);
+        authentication.redact(text);
+    });
+    Ok(value)
+}
+
 pub fn command_output_only_jsonl(jsonl: &str) -> Result<String> {
     Ok(
         SessionRecorder::from_jsonl(jsonl)?.export_jsonl(0, |event| {
