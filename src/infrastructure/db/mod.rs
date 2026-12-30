@@ -36,7 +36,6 @@ mod profile;
 pub mod schedule_store;
 pub mod task_store;
 pub mod timer_store;
-pub mod workflow_catalog;
 
 #[cfg(test)]
 mod initial_schema;
@@ -112,6 +111,7 @@ const _: &str =
 const _: &str =
     include_str!("../../../migrations/202612180001_runtime_and_workflow_integrations.sql");
 const _: &str = include_str!("../../../migrations/202612250001_add_serial_number.sql");
+const _: &str = include_str!("../../../migrations/202612300001_remove_workflow_publication.sql");
 #[cfg(test)]
 const V0_5_3_SCHEMA: i64 = 202609231900;
 #[cfg(not(test))]
@@ -482,35 +482,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_upgrade_preserves_private_templates_and_assigns_stable_ids() -> Result<()> {
+    async fn workflow_upgrade_preserves_templates_and_closes_only_retired_tasks() -> Result<()> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
-        MIGRATOR.run_to(V0_5_3_SCHEMA, &pool).await?;
-        sqlx::query("INSERT INTO tx_workflow_templates VALUES ('demo', 'original', 1, 2)")
+        MIGRATOR.run_to(202612250001, &pool).await?;
+        sqlx::raw_sql("INSERT INTO tx_workflow_templates(name,content,created_at_ms,updated_at_ms,publication_json)
+            VALUES ('demo','original',1,2,'{}'), ('private','private',3,4,NULL);
+            INSERT INTO task_runs(task_id,operation,status,summary,success,source,started_at,created_at,updated_at)
+            VALUES ('first','tx_workflow','queued','waiting',0,'integration_workflow','1','1','1'),
+                   ('second','tx_workflow','running','started',0,'integration_workflow','1','1','1'),
+                   ('other','tx_workflow','queued','waiting',0,'cron','1','1','1');
+            INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot,task_id,request_id,connection_id,total_blocks,state)
+            VALUES ('p1','test',1,'fixture','first','one','device',1,'queued'),
+                   ('p2','test',1,NULL,'second','two','device',1,'running');")
+            .execute(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='workflow_plans'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(after, 0);
+        let templates: Vec<(String,String,i64,i64)> = sqlx::query_as(
+            "SELECT name,content,created_at_ms,updated_at_ms FROM tx_workflow_templates ORDER BY name",
+        ).fetch_all(&pool).await?;
+        assert_eq!(
+            templates,
+            [
+                ("demo".into(), "original".into(), 1, 2),
+                ("private".into(), "private".into(), 3, 4)
+            ]
+        );
+        sqlx::query("UPDATE tx_workflow_templates SET content='edited' WHERE name='demo'")
             .execute(&pool)
             .await?;
-        MIGRATOR.run(&pool).await?;
-        let select = "SELECT workflow_id, workflow_revision, publication_json, content FROM tx_workflow_templates";
-        let before: (String, i64, Option<String>, String) =
-            sqlx::query_as(select).fetch_one(&pool).await?;
-        assert!(before.0.starts_with("wf_"));
-        assert_eq!(before, (before.0.clone(), 1, None, "original".into()));
-        MIGRATOR.run(&pool).await?;
-        assert_eq!(before, sqlx::query_as(select).fetch_one(&pool).await?);
-        assert!(
-            sqlx::query("UPDATE tx_workflow_templates SET workflow_id = 'other'")
-                .execute(&pool)
-                .await
-                .is_err()
+        let closed: Vec<String> = sqlx::query_scalar("SELECT task_id FROM task_runs JOIN task_events USING(task_id)
+            WHERE status='failed' AND completed_at IS NOT NULL AND event_type='failed' ORDER BY task_id")
+            .fetch_all(&pool).await?;
+        assert_eq!(closed, ["first", "second"]);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM task_runs WHERE task_id='other'")
+                .fetch_one(&pool)
+                .await?,
+            "queued"
         );
-        sqlx::raw_sql("DELETE FROM tx_workflow_templates; INSERT INTO tx_workflow_templates(name,content,created_at_ms,updated_at_ms) VALUES ('demo','original',1,2);")
-            .execute(&pool).await?;
-        let next: String = sqlx::query_scalar("SELECT workflow_id FROM tx_workflow_templates")
-            .fetch_one(&pool)
-            .await?;
-        assert_ne!(next, before.0);
         Ok(())
     }
 

@@ -226,13 +226,6 @@ pub async fn capabilities(
                     &["inventory.read", "credentials.metadata.read"]
                 }
             }
-            (InventoryAccess::WebManager, Some(CapabilityInclude::Workflows)) => &[
-                "inventory.read",
-                "workflow.plan",
-                "workflow.submit",
-                "tasks.read",
-                "tasks.cancel",
-            ],
             _ => &["inventory.read"],
         },
         limits: Limits {

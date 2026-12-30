@@ -383,6 +383,23 @@ async fn shared_terminal_orders_both_batch_routes_and_preserves_dirty_line_acros
         .call("POST", exec, request, StatusCode::CONFLICT)
         .await;
     assert_eq!(rejected["error"]["code"], "terminal_input_dirty");
+    let rejected = server
+        .client
+        .call(
+            "POST",
+            "/api/tx/workflow",
+            json!({
+                "connection":{"connection_name":"edge"},"shared_session_id":shared,
+                "shared_session_policy":"require_shared","pre_exec_policy":"reject_dirty_line",
+                "workflow":{"name":"report","fail_fast":true,"blocks":[{
+                    "name":"read","fail_fast":true,"rollback_policy":"none",
+                    "steps":[{"run":{"kind":"command","mode":"Login","command":"show version"}}]
+                }]}
+            }),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert_eq!(rejected["error"]["code"], "terminal_input_dirty");
     assert_eq!(
         device.received_commands(),
         ["show clock", "show inventory", "show fixture-masked"]
@@ -770,7 +787,7 @@ async fn shared_terminal_resume_retains_handoff_during_upgrade() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn shared_terminal_rejects_stale_settings_at_submission_and_dequeue() -> anyhow::Result<()> {
+async fn shared_terminal_rejects_stale_settings_for_saved_workflows() -> anyhow::Result<()> {
     use crate::domain::device::{DeviceEncoding, LinuxShellFlavor};
     use db::connection_store::{require_connection, store_connection};
 
@@ -787,54 +804,20 @@ async fn shared_terminal_rejects_stale_settings_at_submission_and_dequeue() -> a
     db::content_store::Content::TxWorkflow
         .create("report", &workflow.to_string())
         .await?;
-    let publication = serde_json::from_value(
-        json!({"description":"Test","risk":"read_only","allow_submit":true,"parameters":{}}),
-    )?;
-    let (workflow_id, revision) =
-        db::workflow_catalog::set_publication("report", Some(&publication)).await?;
     let original = require_connection("edge").await?;
     let mut changed_encoding = original.clone();
     changed_encoding.output_encoding = DeviceEncoding::Gbk;
     let mut changed_shell = original.clone();
     changed_shell.linux_shell_flavor = Some(LinuxShellFlavor::Fish);
-    for (key, settings) in [
-        ("encoding", changed_encoding),
-        ("shell", changed_shell),
-        ("queued", original),
-    ] {
+    for settings in [changed_encoding, changed_shell] {
         store_connection("edge", settings).await?;
-        let inventory = server.client.get(&format!("{BASE}/connections")).await;
-        let request = json!({"workflow_id":workflow_id,"workflow_revision":revision,
-            "targets":[{"connection_id":id,"revision":inventory["items"][0]["revision"]}]});
-        let plan = server
+        let request = json!({"connection":{"connection_name":"edge"},"workflow_template_name":"report",
+            "shared_session_id":ready["shared_session_id"],"shared_session_policy":"require_shared"});
+        let error = server
             .client
-            .call(
-                "POST",
-                &format!("{BASE}/workflow-plans"),
-                request,
-                StatusCode::OK,
-            )
+            .call("POST", "/api/tx/workflow", request, StatusCode::CONFLICT)
             .await;
-        assert_eq!(plan["can_submit"], true);
-        let body = json!({"plan_id":plan["plan_id"],"shared_session_id":ready["shared_session_id"],"shared_session_policy":"require_shared"});
-        if key != "queued" {
-            let error = server.client.submit(key, body, StatusCode::CONFLICT).await;
-            assert_eq!(error["code"], "shared_session_unavailable");
-            continue;
-        }
-        let receipt = server.client.submit(key, body, StatusCode::ACCEPTED).await;
-        let mut changed = require_connection("edge").await?;
-        changed.output_encoding = DeviceEncoding::Gbk;
-        store_connection("edge", changed).await?;
-        assert!(crate::application::workflow_runs::process_next(&server.state).await?);
-        let task = server
-            .client
-            .get(&format!(
-                "{BASE}/tasks/{}",
-                receipt["task_id"].as_str().unwrap()
-            ))
-            .await;
-        assert_eq!(task["status"], "failed");
+        assert_eq!(error["error"]["code"], "shared_session_unavailable");
     }
     assert!(device.received_commands().is_empty());
     assert_eq!(device.shell_count(), 1);
@@ -845,7 +828,6 @@ async fn shared_terminal_rejects_stale_settings_at_submission_and_dequeue() -> a
 #[tokio::test]
 async fn shared_terminal_workflows_and_orchestration_reuse_pty_through_rollback()
 -> anyhow::Result<()> {
-    use crate::application::workflow_runs;
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
     let (server, device, id) = shared_fixture(root.path()).await?;
@@ -910,39 +892,14 @@ async fn shared_terminal_workflows_and_orchestration_reuse_pty_through_rollback(
     db::content_store::Content::TxWorkflow
         .create("report", &workflow.to_string())
         .await?;
-    let publication = serde_json::from_value(
-        json!({"description":"Test","risk":"read_only","allow_submit":true,"parameters":{}}),
-    )?;
-    let (workflow_id, revision) =
-        db::workflow_catalog::set_publication("report", Some(&publication)).await?;
-    let inventory = server.client.get(&format!("{BASE}/connections")).await;
-    let request = json!({"workflow_id":workflow_id,"workflow_revision":revision,"targets":[{"connection_id":id,"revision":inventory["items"][0]["revision"]}]});
-    let plan = server
+    let body = json!({"connection":{"connection_name":"edge"},"workflow_template_name":"report",
+        "shared_session_id":shared,"shared_session_policy":"require_shared","pre_exec_policy":"reject_dirty_line"});
+    let process = server
         .client
-        .call(
-            "POST",
-            &format!("{BASE}/workflow-plans"),
-            request.clone(),
-            StatusCode::OK,
-        )
-        .await;
-    assert_eq!(plan["can_submit"], true, "{plan}");
-    let body = json!({"plan_id":plan["plan_id"],"shared_session_id":shared,"shared_session_policy":"require_shared"});
-    let receipt = server
-        .client
-        .submit("shared", body.clone(), StatusCode::ACCEPTED)
-        .await;
-    assert_eq!(
-        receipt,
-        server
-            .client
-            .submit("shared", body, StatusCode::ACCEPTED)
-            .await
-    );
-    let process = workflow_runs::process_next(&server.state);
+        .call("POST", "/api/tx/workflow", body.clone(), StatusCode::OK);
     let reconnect = async {
         let start = control(&mut socket).await?;
-        assert_eq!(start["operation"], "workflow");
+        assert_eq!(start["operation"], "tx_workflow");
         socket.close(None).await?;
         assert!(matches!(next(&mut socket).await?, Message::Close(_)));
         let mut resumed = server
@@ -959,49 +916,22 @@ async fn shared_terminal_workflows_and_orchestration_reuse_pty_through_rollback(
         );
         Ok::<_, anyhow::Error>(resumed)
     };
-    let (processed, resumed) = tokio::join!(process, reconnect);
-    assert!(processed?);
-    let mut socket = resumed?;
-    let task = server
-        .client
-        .get(&format!(
-            "{BASE}/tasks/{}",
-            receipt["task_id"].as_str().unwrap()
-        ))
-        .await;
-    assert_eq!(task["status"], "failed");
+    let (response, resumed) = tokio::join!(process, reconnect);
+    assert_eq!(response["success"], false);
+    let result = &response["data"]["tx_workflow_result"];
+    assert_eq!(result["committed"], false);
     assert_eq!(
-        task["events"][2]["progress"]["steps"][0]["rollback"],
+        result["block_results"][0]["step_results"][0]["rollback_state"],
         "succeeded"
     );
-    let plan = server
-        .client
-        .call(
-            "POST",
-            &format!("{BASE}/workflow-plans"),
-            request,
-            StatusCode::OK,
-        )
-        .await;
-    let receipt = server
-        .client
-        .submit(
-            "stale",
-            json!({"plan_id":plan["plan_id"],"shared_session_id":shared}),
-            StatusCode::ACCEPTED,
-        )
-        .await;
+    let mut socket = resumed?;
     socket.close(None).await?;
     server.state.bastion.drain().await;
-    assert!(workflow_runs::process_next(&server.state).await?);
-    let task = server
+    let error = server
         .client
-        .get(&format!(
-            "{BASE}/tasks/{}",
-            receipt["task_id"].as_str().unwrap()
-        ))
+        .call("POST", "/api/tx/workflow", body, StatusCode::CONFLICT)
         .await;
-    assert_eq!(task["status"], "failed");
+    assert_eq!(error["error"]["code"], "shared_session_unavailable");
     assert_eq!(device.shell_count(), 1);
     assert_eq!(
         device.received_commands(),

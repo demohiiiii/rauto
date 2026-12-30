@@ -67,36 +67,11 @@ impl Client {
         body: Value,
         expected: StatusCode,
     ) -> Value {
-        self.request(method, path, body, expected, None).await
-    }
-
-    pub(super) async fn submit(&self, key: &str, body: Value, expected: StatusCode) -> Value {
-        self.request(
-            "POST",
-            "/api/integrations/v1/workflow-runs",
-            body,
-            expected,
-            Some(key),
-        )
-        .await
-    }
-
-    async fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Value,
-        expected: StatusCode,
-        key: Option<&str>,
-    ) -> Value {
-        let mut request = Request::builder()
+        let request = Request::builder()
             .method(method)
             .uri(path)
             .header(header::COOKIE, &self.cookie)
             .header(header::CONTENT_TYPE, "application/json");
-        if let Some(key) = key {
-            request = request.header("idempotency-key", key);
-        }
         let response = self
             .app
             .clone()
@@ -773,18 +748,6 @@ async fn inventory_credential_paired_pages_match_contract_and_preserve_legacy_sh
         client.get(CAPABILITIES).await["capabilities"],
         json!(["inventory.read"])
     );
-    assert_eq!(
-        client
-            .get(&format!("{CAPABILITIES}?include=workflows"))
-            .await["capabilities"],
-        json!([
-            "inventory.read",
-            "workflow.plan",
-            "workflow.submit",
-            "tasks.read",
-            "tasks.cancel"
-        ])
-    );
     sqlx::raw_sql(r#"
         INSERT INTO device_credentials(id,name,username,password_ref,revision,created_at_ms,updated_at_ms)
         VALUES ('cred-demo-1','east-ops','ops','unreadable',4,1,1),('unused','unused','private','unused',1,1,1);
@@ -842,6 +805,39 @@ async fn first_page(client: &Client, resource: &str) -> (Value, String) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_workflow_endpoints_are_absent_for_web_managers() -> anyhow::Result<()> {
+    let _guard = db::isolated_test_db();
+    db::init().await?;
+    let client = Client::login().await;
+    client
+        .get_error(
+            &format!("{CAPABILITIES}?include=workflows"),
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+        )
+        .await;
+    for (method, resource) in [
+        ("GET", "workflows"),
+        ("GET", "workflows/id"),
+        ("POST", "workflow-plans"),
+        ("POST", "workflow-runs"),
+        ("GET", "workflow-runs/by-request/id"),
+        ("GET", "tasks/id"),
+        ("POST", "tasks/id/cancel"),
+    ] {
+        client
+            .call(
+                method,
+                &format!("/api/integrations/v1/{resource}"),
+                Value::Null,
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inventory_credential_access_is_checked_again_on_every_page() -> anyhow::Result<()> {
     let _guard = db::isolated_test_db();
     db::init().await?;
@@ -880,26 +876,6 @@ async fn inventory_credential_access_is_checked_again_on_every_page() -> anyhow:
         client
             .get_error(path, StatusCode::FORBIDDEN, "forbidden")
             .await;
-    }
-    for (method, resource) in [
-        ("GET", "workflows"),
-        ("GET", "workflows/id"),
-        ("POST", "workflow-plans"),
-        ("POST", "workflow-runs"),
-        ("GET", "workflow-runs/by-request/id"),
-        ("GET", "tasks/id"),
-        ("POST", "tasks/id/cancel"),
-    ] {
-        let error = client
-            .call(
-                method,
-                &format!("/api/integrations/v1/{resource}"),
-                Value::Null,
-                StatusCode::FORBIDDEN,
-            )
-            .await;
-        assert_eq!(error["code"], "forbidden");
-        assert!(error["trace_id"].as_str().unwrap().starts_with("trace_"));
     }
     for (method, path) in [
         ("GET", "/api/credentials"),

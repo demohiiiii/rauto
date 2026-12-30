@@ -6,10 +6,6 @@ use serde_json::{Value, json};
 const MAX_DEPTH: usize = 16;
 const MAX_EXPANSIONS: usize = 1_000;
 
-#[cfg(any(feature = "cli", all(test, feature = "server")))]
-#[path = "workflow_validation.rs"]
-pub(crate) mod validation;
-
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WorkflowControl {
@@ -192,24 +188,6 @@ enum TemplateFailure {
     Missing(String),
     #[error("{0}")]
     Invalid(String),
-}
-
-#[cfg(feature = "server")]
-pub(crate) enum WorkflowFailureKind {
-    MissingVariable,
-    Template,
-    Control,
-}
-
-#[cfg(feature = "server")]
-impl WorkflowError {
-    pub(crate) fn kind(&self) -> WorkflowFailureKind {
-        match self.0.downcast_ref::<TemplateFailure>() {
-            Some(TemplateFailure::Missing(_)) => WorkflowFailureKind::MissingVariable,
-            Some(TemplateFailure::Invalid(_)) => WorkflowFailureKind::Template,
-            None => WorkflowFailureKind::Control,
-        }
-    }
 }
 
 /// Render nested JSON with workflow control expansion.

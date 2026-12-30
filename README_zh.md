@@ -123,7 +123,6 @@ rauto web --bind 127.0.0.1 --port 3000
 - **[连接与凭证同步](docs/zh-CN/inventory-sync.md)** 让 Netterm 等终端工具按稳定 ID 跟踪连接。默认只同步元数据；可显式启用[完整凭证一键同步](docs/zh-CN/inventory-sync.md#完整凭证一键同步)。
 - **[跳板机接入](docs/zh-CN/bastion.md)** 支持托管 SSH 终端和 TCP 隧道，默认关闭。可额外启用共享终端，让命令、交互模板、工作流与编排复用当前 PTY，实时显示设备回显。
 - **[只读 gRPC 预览](docs/zh-CN/integration-grpc.md)** 可在 `serve` 或 `web` 的同一端口显式开启三条清单 RPC，使用独立的限时集成令牌。
-- **[终端工作流](docs/zh-CN/workflow-plans.md)** 支持在服务端预览单个目标。管理员允许执行后，终端可提交计划、重查回执、增量读取进度和请求取消。
 - **Agent 模式**支持通过 `rauto agent` 上报设备清单、接收任务并返回执行结果。
 - **多设备编排执行（Web + CLI）**：支持基于计划文件对多台设备分阶段串行/并发执行，并复用现有 `tx` / `tx-workflow` 能力。
 - **命令黑名单**：支持在命令真正下发前做全局拦截，并支持 `*` 通配符。
@@ -980,7 +979,7 @@ rauto exec template delete show_version.j2
 - 必填的 SSH 用户名，以及一种认证方式：密码、加密保存的内联私钥、私钥文件路径或 SSH agent。
 - 可选的 Enable/Secret 密码，或在 Enable 提示出现时直接提交空 Enter。
 
-密码、内联私钥和私钥口令会加密后保存到 `~/.rauto/rauto.db`。主密钥通常保存在操作系统钥匙串中。全新部署首次写入加密数据时，如果 Linux 缺少会话总线，或 macOS 没有默认用户钥匙串（`-25307`），rauto 可在 `RAUTO_HOME`（默认 `~/.rauto`）下创建仅当前用户可读写的 `keys/master.key`。已有文件密钥的部署会继续使用验证通过的原文件。钥匙串锁定或访问失败不会触发密钥替换。数据库会保留加密校验记录，即使已清空凭证和计划，也请保留对应的主密钥。`RAUTO_HOME` 只隔离文件和数据库，不隔离系统用户的钥匙串。详见[主密钥恢复](docs/zh-CN/workflow-plans.md#主密钥恢复)。
+密码、内联私钥和私钥口令会加密后保存到 `~/.rauto/rauto.db`。主密钥通常保存在操作系统钥匙串中。全新部署首次写入加密数据时，如果 Linux 缺少会话总线，或 macOS 没有默认用户钥匙串（`-25307`），rauto 可在 `RAUTO_HOME`（默认 `~/.rauto`）下创建仅当前用户可读写的 `keys/master.key`。已有文件密钥的部署会继续使用验证通过的原文件。钥匙串锁定或访问失败不会触发密钥替换。数据库会保留加密校验记录，轮换凭证时请保留匹配的主密钥。`RAUTO_HOME` 只隔离文件和数据库，不隔离系统用户的钥匙串。
 
 私钥文件认证只保存路径并在连接时读取文件，SSH agent 认证使用 rauto 进程可访问的 agent。常规 Web、Agent 和 CLI 查询只返回凭证元数据及密钥是否存在的状态。只有显式启用 `--allow-credential-secret-export` 后，Web 管理会话才可通过专用同步接口下载明文认证材料。完整会话录制会在事件存储和广播前脱敏认证密钥及 Enable 密钥。被一个或多个连接引用的凭证，在解除所有引用前不能删除。
 
@@ -1514,6 +1513,8 @@ stage 中其它已经成功的目标执行补偿回滚。`rollback_completed_sta
   - `workflow_template_name`
   - `workflow_template_content`
   - `workflow_vars`
+
+使用 `workflow_template_name` 或 `workflow_template_content` 时，可以省略内联 `workflow`。rauto 会在执行前加载并渲染模板。
 - `POST /api/orchestrate`：
   - `plan_template_name`
   - `plan_template_content`

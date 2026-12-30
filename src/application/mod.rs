@@ -21,9 +21,5 @@ pub(crate) mod storage;
 pub(crate) mod task_events;
 #[cfg(feature = "server")]
 pub(crate) mod task_runs;
-#[cfg(feature = "server")]
-pub(crate) mod workflow_plans;
-#[cfg(feature = "server")]
-pub(crate) mod workflow_runs;
 
 pub(crate) mod netfact;

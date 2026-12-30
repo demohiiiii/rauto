@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) fn validated_workflow(value: Value) -> Result<rneter::session::TxWorkflow, ApiError> {
+fn validated_workflow(value: Value) -> Result<rneter::session::TxWorkflow, ApiError> {
     let workflow: rneter::session::TxWorkflow = serde_json::from_value(value).map_err(|error| {
         ApiError::bad_request(format!("rendered transaction workflow is invalid: {error}"))
     })?;

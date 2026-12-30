@@ -64,10 +64,10 @@ jobs:
       - name: Build headless service with native keychain support
         run: cargo build --locked --no-default-features --features cli,server --bin rauto
 
-      - name: Test key storage, workflow plans and gRPC with isolated fixtures
+      - name: Test key storage, saved workflows and gRPC with isolated fixtures
         run: |
           export RAUTO_HOME="$(mktemp -d)"
-          cargo test --locked --no-default-features --features cli,server --lib -- keyring_store:: workflow_plan_tests:: inventory_tests:: integration_grpc_tests::
+          cargo test --locked --no-default-features --features cli,server --lib -- keyring_store:: saved_workflow workflow_upgrade_ inventory_tests:: integration_grpc_tests::
           cargo test --locked --no-default-features --features cli,server --test embedded
 
       - name: Exercise native no-keychain recovery on the disposable runner
@@ -76,7 +76,7 @@ jobs:
           host="$(rustc -vV | awk '/^host:/ {print $2}')"
           cargo test --locked --no-default-features --features cli,server --test embedded \
             --config "target.$host.runner = ['/usr/bin/env', '-i', 'HOME=$test_home', 'RAUTO_HOME=$test_home']" \
-            -- --ignored --exact workflow_key::headless_workflow_key_recovery
+            -- --ignored --exact credential_key::headless_credential_key_recovery
 
   rust:
     name: Rust Checks

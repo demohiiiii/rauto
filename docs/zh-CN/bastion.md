@@ -63,14 +63,14 @@ edge.example.net:22 ssh-ed25519 SHA256:<已核实的指纹>
 
 启动时加 `--enable-terminal-proxy --enable-shared-terminal-session`。确认 `?include=bastion` 声明 `terminal.shared_session` 后，用 `GET /api/integrations/v1/terminals/{connection_id}?mode=shared&expected_revision=7` 升级。连接必须显式配置设备 profile，不会为自动探测另开 SSH。省略 `mode` 或使用 `mode=isolated` 仍是原有独立终端。隧道不支持共享参数。
 
-`ready` 增加 `mode`、`shared_session_id`、`owner`、`device_profile` 和 `device_mode`（尚未识别时为 `null`）。等待设备提示符后，使用同一登录 Cookie，在 `POST /api/exec/batch-execute`、`/api/interactive/batch-execute`、`/api/tx/workflow`、`/api/orchestrate` 或[工作流提交](workflow-plans.md)正文中添加绑定。例如：
+`ready` 增加 `mode`、`shared_session_id`、`owner`、`device_profile` 和 `device_mode`（尚未识别时为 `null`）。等待设备提示符后，使用同一登录 Cookie，在 `POST /api/exec/batch-execute`、`/api/interactive/batch-execute`、`/api/tx/workflow` 或 `/api/orchestrate` 正文中添加绑定。例如：
 
 ```json
 {"targets":["edge"],"command":"show clock","shared_session_id":"shs_01","shared_session_policy":"require_shared","pre_exec_policy":"reject_dirty_line"}
 ```
 
-- 不传绑定字段或指定 `isolated` 时使用原连接池。`require_shared` 要求明确的 ID，指定 ID 时只能命中一个匹配目标；跨登录返回 403，会话失效或设备 profile、SSH 安全策略、Shell 类型、输出编码不匹配时返回 `409 shared_session_unavailable`。`attach_if_active` 不传 ID 时逐目标匹配当前登录的共享终端，无匹配才使用连接池。已绑定的排队任务在执行前再次检查目标和会话，失效则失败，不另建连接。
-- 默认不发送回车探测。未提交输入返回 `409 terminal_input_dirty`，无法确认提示符时返回 `409 terminal_prompt_unavailable`。只有用户确认丢弃当前行后才能指定 `clear_line` 并传入 ID：若有脏输入，发送 Ctrl+C，最多等待两秒确认新提示符。队列不会在稍后执行时清除新输入。
+- 不传绑定字段或指定 `isolated` 时使用原连接池。`require_shared` 要求明确的 ID，指定 ID 时只能命中一个匹配目标；跨登录返回 403，会话失效或设备 profile、SSH 安全策略、Shell 类型、输出编码不匹配时返回 `409 shared_session_unavailable`。`attach_if_active` 不传 ID 时逐目标匹配当前登录的共享终端，无匹配才使用连接池。
+- 默认不发送回车探测。未提交输入返回 `409 terminal_input_dirty`，无法确认提示符时返回 `409 terminal_prompt_unavailable`。只有用户确认丢弃当前行后才能指定 `clear_line` 并传入 ID：若有脏输入，发送 Ctrl+C，最多等待两秒确认新提示符。
 - 终端收到 `control_changed`、`owner: automated` 时禁用键盘，保存 `run_id`。误发输入返回 `input_rejected`；窗口变化延至归还控制权。收到 `control_changed`、`owner: interactive` 后恢复输入，并读取 `status` 和 `device_mode`。归还时若无法确认最新提示符，`device_mode` 为 `unknown`，不要沿用旧模式。
 - 发送 `{"type":"cancel_exec","run_id":"run_01"}` 申请取消。对应的 `exec_notice` 仅报告 `cancellation_requested` 或 `run_not_active`，不代表最终结果。如果自动化已接管终端但仍在等待设备锁，取消后无需等设备空闲，也不会下发待执行的命令。已开始的步骤或事务在安全边界处理取消，不中断回滚。
 - 同一登录和目标只允许一个交互端。断线后在 `limits.shared_session_detach_grace_secs` 内追加 `&resume_session_id=shs_01` 重连；保留原配额和总时长，不重放离线数据。慢客户端可能收到 `closed`、`reason: resync_required`。断开不取消正在执行的任务；宽限期结束且任务完成后释放连接。

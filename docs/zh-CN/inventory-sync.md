@@ -34,7 +34,7 @@ Netterm 可通过普通 `rauto serve`、`rauto web` 或嵌入式 HTTP 服务按�
 
 ## 可选：同步凭证元数据与绑定
 
-以下均为 `GET`，前缀为 `/api/integrations/v1`。当前共享 Web 登录拥有设备凭证管理权限，因此也可读取凭证元数据；这不是独立的只读账号。`include` 只选择响应内容，不授予权限。每页均重新校验会话和权限，响应禁止缓存。普通 `capabilities` 仍只返回 `inventory.read`，兼容依赖该列表的旧模板预览。工作流另用 [`capabilities?include=workflows`](workflow-plans.md) 协商。
+以下均为 `GET`，前缀为 `/api/integrations/v1`。当前共享 Web 登录拥有设备凭证管理权限，因此也可读取凭证元数据；这不是独立的只读账号。`include` 只选择响应内容，不授予权限。每页均重新校验会话和权限，响应禁止缓存。`capabilities` 只声明资产和已启用的集成能力。
 
 1. 请求 `capabilities?include=credentials`。核对实例、代次和 `inventory.read`、`credentials.metadata.read` 两项能力。旧服务可能忽略参数，或调用方只有资产权限；缺少新能力时只能读取普通清单，不能把缺少绑定字段解释为解绑。
 2. 拉取 `connections?include=credentials&limit=100` 全部页面，后续页保留 `include=credentials`。每条必有 `credential_id`，字符串表示绑定，显式 `null` 表示未绑定。停用连接也在清单内。

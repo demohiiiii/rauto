@@ -37,8 +37,8 @@ export interface TxWorkflowExecutionRequest {
   dry_run?: boolean;
   record_level?: RecordLevel;
   workflow: OrchestrationJsonObject;
-  workflow_template_content: null;
-  workflow_template_name: null;
+  workflow_template_content?: string | null;
+  workflow_template_name?: string | null;
   workflow_vars: OrchestrationJsonObject;
 }
 

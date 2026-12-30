@@ -520,6 +520,7 @@ pub struct ExecuteTxWorkflowRequest {
     pub workflow_template_content: Option<String>,
     #[serde(default)]
     pub workflow_vars: Value,
+    #[serde(default)]
     pub workflow: Value,
     #[serde(flatten)]
     pub run: DryRunOptions,

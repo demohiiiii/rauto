@@ -106,16 +106,14 @@ pub(crate) async fn run_web_server(
         options.bastion,
         options.allow_credential_secret_export,
     );
-    crate::application::workflow_runs::recover().await?;
     let app = build_web_app(Arc::clone(&state), &password, options.integration_grpc);
-    let worker = crate::application::workflow_runs::run(Arc::clone(&state));
     lifecycle::serve(
         listener,
         app,
         state,
         runtime_lock,
         netfact_sink,
-        worker,
+        None,
         shutdown,
     )
     .await
@@ -162,7 +160,7 @@ pub(crate) async fn run_agent_server(
         state,
         runtime_lock,
         Some(agent_config.netfact),
-        worker,
+        Some(Box::pin(worker)),
         shutdown,
     )
     .await
@@ -206,7 +204,6 @@ fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
             post(integrations::export_credentials)
                 .layer(axum::extract::DefaultBodyLimit::max(65536)),
         )
-        .merge(workflow_routes())
         .merge(integrations::bastion::routes())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -218,40 +215,6 @@ fn web_routes(state: Arc<AppState>, auth: Arc<WebAuth>) -> Router {
         .fallback(any(not_found))
         .layer(middleware::from_fn(disable_cache))
         .with_state(state)
-}
-
-fn workflow_routes() -> Router<Arc<AppState>> {
-    use crate::web::handlers::integrations;
-    Router::new()
-        .route(
-            "/api/integrations/v1/workflows",
-            get(integrations::workflows),
-        )
-        .route(
-            "/api/integrations/v1/workflows/{id}",
-            get(integrations::workflow),
-        )
-        .route(
-            "/api/integrations/v1/workflow-plans",
-            post(integrations::plan).layer(axum::extract::DefaultBodyLimit::max(65536)),
-        )
-        .route(
-            "/api/integrations/v1/workflow-runs",
-            post(integrations::submit).layer(axum::extract::DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/integrations/v1/workflow-runs/by-request/{request_id}",
-            get(integrations::receipt),
-        )
-        .route(
-            "/api/integrations/v1/tasks/{task_id}",
-            get(integrations::task),
-        )
-        .route(
-            "/api/integrations/v1/tasks/{task_id}/cancel",
-            post(integrations::cancel),
-        )
-        .route_layer(middleware::from_fn(integrations::require_workflow_access))
 }
 
 #[cfg(test)]
@@ -720,9 +683,6 @@ mod bastion_tests;
 mod integration_grpc_tests;
 #[cfg(test)]
 mod inventory_tests;
-
-#[cfg(test)]
-mod workflow_plan_tests;
 
 #[cfg(test)]
 mod rneter_integration_tests;

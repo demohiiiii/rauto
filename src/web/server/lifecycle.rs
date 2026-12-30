@@ -8,7 +8,7 @@ pub(super) async fn serve(
     state: Arc<AppState>,
     runtime_lock: &RuntimeLock,
     sink: Option<Sink>,
-    worker: impl Future<Output = ()> + Send + 'static,
+    registration: Option<futures_util::future::BoxFuture<'static, ()>>,
     stop: impl Future + Send + 'static,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
@@ -24,18 +24,18 @@ pub(super) async fn serve(
         }
     };
     let scheduler = crate::scheduler::spawn_scheduler(Arc::clone(&state));
-    let worker = tokio::spawn(worker);
-    let mode = if state.is_managed() {
-        "agent registration"
-    } else {
-        "workflow worker"
-    };
+    let registration = registration.map(tokio::spawn);
     tracing::info!("HTTP service started at http://{}", addr);
-    let (http, control, scheduler, worker, delivery) = tokio::join!(
+    let (http, control, scheduler, registration, delivery) = tokio::join!(
         serve_http(listener, app, &state, stop),
         supervise(&state, "local control server", control),
         supervise(&state, "scheduler", scheduler),
-        supervise(&state, mode, worker),
+        async {
+            match registration {
+                Some(task) => supervise(&state, "agent registration", task).await,
+                None => Ok(()),
+            }
+        },
         async {
             match delivery {
                 Some(task) => supervise(&state, "netfact delivery", task).await,
@@ -54,7 +54,7 @@ pub(super) async fn serve(
     http?;
     control?;
     scheduler?;
-    worker?;
+    registration?;
     delivery?;
     closed?;
     Ok(())

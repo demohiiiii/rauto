@@ -175,32 +175,6 @@ impl Selection {
         Ok(batch)
     }
 
-    pub async fn bind(
-        &self,
-        registry: &SharedSessionRegistry,
-        name: &str,
-        connection_id: &str,
-    ) -> Result<Option<Binding>, SharedError> {
-        let Some(session) = registry.lookup(&self.owner, self.id.as_deref(), name)? else {
-            return Ok(None);
-        };
-        if session.target.id != connection_id || !session.is_current().await {
-            return Err(SharedError::Unavailable);
-        }
-        session.ensure_attached()?;
-        if session.live.has_dirty_input() {
-            if !self.clear {
-                return Err(SharedError::Dirty);
-            }
-            let mut run = session.acquire("clear_line", true).await?;
-            run.finish(true);
-        }
-        Ok(Some(Binding {
-            owner: self.owner,
-            id: session.id.clone(),
-        }))
-    }
-
     pub async fn acquire_transaction(
         &self,
         registry: &SharedSessionRegistry,
@@ -215,33 +189,6 @@ impl Selection {
         };
         session.validate(conn).await?;
         session.acquire("tx_workflow", self.clear).await.map(Some)
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct Binding {
-    owner: [u8; 32],
-    id: String,
-}
-
-impl Binding {
-    pub async fn acquire(
-        &self,
-        registry: &SharedSessionRegistry,
-        connection_id: &str,
-    ) -> Result<SharedRun, SharedError> {
-        let session = registry
-            .entries()
-            .get(&self.id)
-            .cloned()
-            .ok_or(SharedError::Unavailable)?;
-        if session.owner != self.owner
-            || session.target.id != connection_id
-            || !session.is_current().await
-        {
-            return Err(SharedError::Unavailable);
-        }
-        session.acquire("workflow", false).await
     }
 }
 

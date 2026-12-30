@@ -145,8 +145,7 @@ async fn evidence(
     }
     let mut records = sqlx::query_scalar::<_, Vec<u8>>(
         "SELECT CAST(password_ref AS BLOB) FROM device_credentials WHERE password_ref <> ''
-         UNION ALL SELECT CAST(enable_password_ref AS BLOB) FROM device_credentials WHERE enable_password_ref <> ''
-         UNION ALL SELECT CAST(snapshot AS BLOB) FROM workflow_plans WHERE snapshot IS NOT NULL",
+         UNION ALL SELECT CAST(enable_password_ref AS BLOB) FROM device_credentials WHERE enable_password_ref <> ''",
     ).fetch(connection);
     let mut valid = false;
     let mut invalid = false;

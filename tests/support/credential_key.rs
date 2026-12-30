@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-fn command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rauto"));
+fn command(home: &Path, binary: &Path) -> Command {
+    let mut command = Command::new(binary);
     command.env_clear();
     #[cfg(target_os = "linux")]
     command.env("HOME", home).env("XDG_RUNTIME_DIR", home);
@@ -34,9 +34,10 @@ struct Service {
 }
 
 impl Service {
-    async fn start(home: &Path, password: &str) -> Result<Self> {
-        let mut process = command(home)
+    async fn start(home: &Path, password: &str, binary: &Path) -> Result<Self> {
+        let mut process = command(home, binary)
             .args(["serve", "--bind", "127.0.0.1", "--port", "0"])
+            .arg("--allow-credential-secret-export")
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .spawn()?;
@@ -98,7 +99,7 @@ impl Service {
                 Method::POST,
                 "/credentials",
                 json!({
-                    "name":"fixture", "username":"demo", "auth_type":"agent"
+                    "name":"fixture", "username":"demo", "password":"test-secret"
                 }),
             )
             .await?;
@@ -113,7 +114,7 @@ impl Service {
         .await?;
         let workflow = json!({"name":"report", "fail_fast":true, "blocks":[{
             "name":"preview", "fail_fast":true, "rollback_policy":"none",
-            "steps":[{"run":{"kind":"command", "mode":"User", "command":"show version"}}]
+            "steps":[{"run":{"kind":"command", "mode":"User", "command":"show {{ vars.object }}"}}]
         }]});
         self.request(
             Method::POST,
@@ -126,55 +127,26 @@ impl Service {
         Ok(())
     }
 
-    async fn preview(&self, status: StatusCode) -> Result<Value> {
-        let workflows = self
-            .request(Method::GET, "/integrations/v1/workflows", Value::Null)
-            .await?;
-        let inventory = self
-            .request(Method::GET, "/integrations/v1/connections", Value::Null)
-            .await?;
-        let target = &inventory["items"][0];
-        let request = json!({
-            "workflow_id":workflows[0]["workflow_id"],
-            "workflow_revision":workflows[0]["workflow_revision"],
-            "targets":[{"connection_id":target["connection_id"], "revision":target["revision"]}],
-            "parameters":{}
-        });
+    async fn verify_credential(&self, status: StatusCode) -> Result<()> {
         let response = self
             .http
-            .post(format!("{}/integrations/v1/workflow-plans", self.base))
-            .json(&request)
+            .post(format!("{}/integrations/v1/credentials/export", self.base))
+            .json(&json!({"credential_ids":[]}))
             .send()
             .await?;
-        let actual = response.status();
+        assert_eq!(response.status(), status);
         let body = response.json::<Value>().await?;
-        assert_eq!(actual, status, "trace_id={}", body["trace_id"]);
         if status.is_success() {
-            assert_eq!(body["blockers"], json!([]));
-            assert!(body["plan_id"].is_string());
+            ensure!(
+                body["items"][0]["password"] == "test-secret",
+                "credential mismatch"
+            );
+        } else {
+            assert_eq!(body["code"], "credential_secret_read_failed");
+            assert!(body.get("items").is_none());
         }
-        Ok(body)
+        Ok(())
     }
-}
-
-async fn publish(home: &Path, executable: bool) -> Result<()> {
-    let file = home.join("publication.json");
-    let publication = json!({
-        "description":"Test preview", "risk":"read_only", "parameters":{}, "allow_submit":executable
-    });
-    std::fs::write(&file, publication.to_string())?;
-    let mut publish = command(home);
-    publish
-        .args(["tx-workflow", "publish", "report", "--file"])
-        .arg(file)
-        .stdout(Stdio::null());
-    ensure!(
-        timeout(Duration::from_secs(15), publish.status())
-            .await??
-            .success(),
-        "publication failed"
-    );
-    Ok(())
 }
 
 #[cfg_attr(
@@ -182,7 +154,7 @@ async fn publish(home: &Path, executable: bool) -> Result<()> {
     ignore = "requires an isolated macOS account without a default user keychain"
 )]
 #[tokio::test]
-async fn headless_workflow_key_recovery() -> Result<()> {
+async fn headless_credential_key_recovery() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
@@ -201,14 +173,11 @@ async fn headless_workflow_key_recovery() -> Result<()> {
         home.join("config.toml"),
         format!("[web]\npassword = '{password}'\n"),
     )?;
-    let mut service = Service::start(home, &password).await?;
+    let current = Path::new(env!("CARGO_BIN_EXE_rauto"));
+    let previous = std::env::var_os("RAUTO_TEST_UPGRADE_FROM").map(std::path::PathBuf::from);
+    let mut service =
+        Service::start(home, &password, previous.as_deref().unwrap_or(current)).await?;
     service.setup().await?;
-    publish(home, false).await?;
-    assert_eq!(service.preview(StatusCode::OK).await?["can_submit"], false);
-    assert!(!key.try_exists()?);
-    publish(home, true).await?;
-    let plan = service.preview(StatusCode::OK).await?;
-    assert_eq!(plan["can_submit"], true);
     assert_eq!(
         home.join("keys").metadata()?.permissions().mode() & 0o777,
         0o700
@@ -218,63 +187,70 @@ async fn headless_workflow_key_recovery() -> Result<()> {
 
     let options = SqliteConnectOptions::new().filename(home.join("rauto.db"));
     let mut database = SqliteConnection::connect_with(&options).await?;
-    let snapshots =
-        || sqlx::query_scalar::<_, String>("SELECT snapshot FROM workflow_plans ORDER BY rowid");
-    let before = snapshots().fetch_all(&mut database).await?;
-    assert_eq!(before.len(), 1);
-    assert!(before[0].starts_with("enc:v1:"));
-    let verification =
-        || sqlx::query_scalar::<_, String>("SELECT ciphertext FROM master_key_verification");
-    let original = verification().fetch_one(&mut database).await?;
+    let evidence = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT password_ref,ciphertext FROM device_credentials CROSS JOIN master_key_verification",
+        )
+    };
+    let original = evidence().fetch_one(&mut database).await?;
+    assert!(original.0.starts_with("enc:v1:") && original.1.starts_with("enc:v1:"));
     std::fs::rename(&key, &backup)?;
-    let mut restarted = Service::start(home, &password).await?;
-    let failure = restarted.preview(StatusCode::INTERNAL_SERVER_ERROR).await?;
-    assert_eq!(failure["code"], "workflow_read_failed");
-    assert!(
-        failure["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("(missing)"))
-    );
-    assert!(failure.get("plan_id").is_none());
+    let mut restarted = Service::start(home, &password, current).await?;
+    restarted
+        .verify_credential(StatusCode::INTERNAL_SERVER_ERROR)
+        .await?;
     assert!(!key.try_exists()?);
-    assert!(snapshots().fetch_all(&mut database).await? == before);
-    assert!(verification().fetch_one(&mut database).await? == original);
-    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task_runs")
-        .fetch_one(&mut database)
-        .await?;
-    assert_eq!(tasks, 0);
+    assert!(evidence().fetch_one(&mut database).await? == original);
     std::fs::rename(&backup, &key)?;
-    assert_eq!(restarted.preview(StatusCode::OK).await?["can_submit"], true);
+    restarted.verify_credential(StatusCode::OK).await?;
+    let templates = restarted
+        .request(Method::GET, "/tx-workflow-templates", Value::Null)
+        .await?;
+    assert_eq!(templates[0]["name"], "report");
+    let detail = restarted
+        .request(Method::GET, "/tx-workflow-templates/report", Value::Null)
+        .await?;
+    assert!(
+        detail["content"]
+            .as_str()
+            .unwrap()
+            .contains("{{ vars.object }}")
+    );
+    let preview = restarted
+        .request(
+            Method::POST,
+            "/tx-workflow-templates/report/preview",
+            json!({"workflow_vars":{"object":"version"}}),
+        )
+        .await?;
+    assert_eq!(
+        preview["workflow"]["blocks"][0]["steps"][0]["run"]["command"],
+        "show version"
+    );
+    let result = restarted
+        .request(
+            Method::POST,
+            "/tx/workflow",
+            json!({
+                "workflow_template_name":"report", "workflow_vars":{"object":"version"},
+                "connection":{"connection_name":"edge"}, "dry_run":true, "preview_commands":true
+            }),
+        )
+        .await?;
+    assert_eq!(result["success"], true);
+    assert_eq!(
+        result["data"]["workflow"]["blocks"][0]["steps"][0]["run"]["command"],
+        "show version"
+    );
     restarted.process.kill().await?;
-    assert!(verification().fetch_one(&mut database).await? == original);
-    let after = snapshots().fetch_all(&mut database).await?;
-    assert_eq!(after.len(), 2);
-    assert!(after[0] == before[0]);
-
-    verify_legacy_snapshots(home, &password, &mut database, &after).await
-}
-
-async fn verify_legacy_snapshots(
-    home: &Path,
-    password: &str,
-    database: &mut SqliteConnection,
-    original: &[String],
-) -> Result<()> {
+    assert!(evidence().fetch_one(&mut database).await? == original);
     sqlx::query("DELETE FROM master_key_verification")
-        .execute(&mut *database)
+        .execute(&mut database)
         .await?;
-    let mut legacy = Service::start(home, password).await?;
-    assert_eq!(legacy.preview(StatusCode::OK).await?["can_submit"], true);
+    let mut legacy = Service::start(home, &password, current).await?;
+    legacy.verify_credential(StatusCode::OK).await?;
     legacy.process.kill().await?;
-    let marker: String = sqlx::query_scalar("SELECT ciphertext FROM master_key_verification")
-        .fetch_one(&mut *database)
-        .await?;
-    assert!(marker.starts_with("enc:v1:"));
-    let snapshots: Vec<String> =
-        sqlx::query_scalar("SELECT snapshot FROM workflow_plans ORDER BY rowid")
-            .fetch_all(database)
-            .await?;
-    assert_eq!(snapshots.len(), original.len() + 1);
-    assert!(snapshots.starts_with(original));
+    let restored = evidence().fetch_one(&mut database).await?;
+    assert!(restored.0 == original.0 && restored.1.starts_with("enc:v1:"));
     Ok(())
 }

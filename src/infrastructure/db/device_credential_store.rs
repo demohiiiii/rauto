@@ -31,29 +31,6 @@ struct AuthMetadata {
     has_passphrase: bool,
 }
 
-#[cfg(feature = "server")]
-pub(super) fn configured_for_plan(row: &sqlx::sqlite::SqliteRow) -> Result<bool> {
-    if row.try_get::<Option<bool>, _>("has_user")? != Some(true) {
-        return Ok(false);
-    }
-    let auth = row
-        .try_get::<Option<&str>, _>("auth_type")?
-        .and_then(|kind| kind.parse().ok());
-    let has_secret = row.try_get::<bool, _>("has_secret")?;
-    Ok(match auth {
-        Some(DeviceAuthType::Agent) => !cfg!(windows),
-        Some(DeviceAuthType::Password | DeviceAuthType::PrivateKey) => has_secret,
-        Some(DeviceAuthType::PrivateKeyFile) => {
-            let metadata = parse_auth_metadata(row.try_get("auth_metadata_json")?)?;
-            metadata
-                .private_key_path
-                .is_some_and(|path| !path.trim().is_empty())
-                && (!metadata.has_passphrase || has_secret)
-        }
-        None => false,
-    })
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StoredAuthSecret {

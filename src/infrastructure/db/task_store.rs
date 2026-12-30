@@ -11,8 +11,6 @@ use sqlx::Row;
 
 mod artifacts;
 mod helpers;
-#[cfg(feature = "server")]
-pub(crate) mod workflow_runs;
 use self::artifacts::replace_task_artifacts;
 use self::helpers::infer_target_label_from_details;
 #[cfg(feature = "server")]

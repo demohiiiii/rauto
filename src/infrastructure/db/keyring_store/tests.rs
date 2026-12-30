@@ -10,6 +10,12 @@ fn fixture_key() -> Key {
     std::array::from_fn(|index| u8::try_from(index).unwrap())
 }
 
+async fn insert_credential(id: &str, secret: &str) -> Result<()> {
+    sqlx::query("INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms) VALUES (?,?,'test',?,1,1)")
+        .bind(id).bind(id).bind(secret).execute(db::pool()).await?;
+    Ok(())
+}
+
 fn failed_keychain_probe(status: i32) -> Result<Option<Arc<Entry>>, MasterKeyError> {
     backend::open_user_keychain(Err(backend::mock_probe_error(status)), || {
         panic!("failed probe must not open the keychain")
@@ -96,7 +102,7 @@ async fn keychain_read_failure_after_successful_probe_never_initializes_storage(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_default_keychain_preserves_legacy_snapshot_and_verification_record() -> Result<()> {
+async fn no_default_keychain_preserves_legacy_credential_and_verification_record() -> Result<()> {
     let _guard = db::isolated_test_db();
     db::init().await?;
     let path = db::db_path().with_file_name("keys").join("master.key");
@@ -109,8 +115,7 @@ async fn no_default_keychain_preserves_legacy_snapshot_and_verification_record()
         sqlx::query_scalar::<_, String>("SELECT ciphertext FROM master_key_verification")
             .fetch_optional(db::pool())
     };
-    sqlx::query("INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot) VALUES ('test','test',1,?)")
-        .bind(LEGACY_SECRET).execute(db::pool()).await?;
+    insert_credential("test", LEGACY_SECRET).await?;
     assert_eq!(attempt().await.unwrap_err().issue, KeyIssue::Missing);
     assert!(!path.exists());
     assert!(marker().await?.is_none());
@@ -119,21 +124,21 @@ async fn no_default_keychain_preserves_legacy_snapshot_and_verification_record()
     assert_eq!(attempt().await.unwrap_err().issue, KeyIssue::Mismatch);
     assert!(backend::read_file(&path)? == Some(wrong));
     assert!(marker().await?.is_none());
-    let snapshot: String = sqlx::query_scalar("SELECT snapshot FROM workflow_plans")
+    let stored: String = sqlx::query_scalar("SELECT password_ref FROM device_credentials")
         .fetch_one(db::pool())
         .await?;
-    assert!(snapshot == LEGACY_SECRET);
+    assert!(stored == LEGACY_SECRET);
 
     std::fs::remove_file(&path)?;
     let entry = mock_entry();
     entry.set_password(&BASE64_STANDARD.encode(fixture_key()))?;
     let key = with_test_keyring(entry, master_key(Access::Read)).await?;
     assert_eq!(
-        decrypt_secret_with_key(&snapshot, &key)?,
+        decrypt_secret_with_key(&stored, &key)?,
         "legacy-test-secret"
     );
     let original = marker().await?.unwrap();
-    sqlx::query("DELETE FROM workflow_plans")
+    sqlx::query("DELETE FROM device_credentials")
         .execute(db::pool())
         .await?;
     assert_eq!(attempt().await.unwrap_err().issue, KeyIssue::Missing);
@@ -202,8 +207,7 @@ async fn missing_invalid_and_unreadable_keys_never_replace_history() -> Result<(
             .execute(db::pool())
             .await?;
     }
-    sqlx::query("INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot) VALUES ('test','test',1,?)")
-        .bind(LEGACY_SECRET).execute(db::pool()).await?;
+    insert_credential("test", LEGACY_SECRET).await?;
     assert_eq!(attempt().await.unwrap_err().issue, KeyIssue::Missing);
     for raw in [
         "invalid".to_owned(),
@@ -224,7 +228,7 @@ async fn missing_invalid_and_unreadable_keys_never_replace_history() -> Result<(
     assert_eq!(error.issue, KeyIssue::Unavailable);
     assert!(!format!("{error:?}").contains("private-system-error"));
     assert_eq!(attempt().await?, fixture_key());
-    let stored: String = sqlx::query_scalar("SELECT snapshot FROM workflow_plans")
+    let stored: String = sqlx::query_scalar("SELECT password_ref FROM device_credentials")
         .fetch_one(db::pool())
         .await?;
     assert_eq!(stored, LEGACY_SECRET);
@@ -272,39 +276,34 @@ async fn concurrent_retries_share_one_successful_initialization() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_store_uses_verified_backend_despite_one_bad_snapshot() -> Result<()> {
+async fn legacy_store_uses_verified_backend_despite_one_bad_credential() -> Result<()> {
     let _guard = db::isolated_test_db();
     db::MIGRATOR.run_to(db::V0_5_3_SCHEMA, db::pool()).await?;
-    sqlx::query("INSERT INTO device_credentials(id,name,username,password_ref,created_at_ms,updated_at_ms) VALUES ('test','test','test',?,1,1)")
-        .bind(LEGACY_SECRET).execute(db::pool()).await?;
+    insert_credential("test", LEGACY_SECRET).await?;
     db::init().await?;
-    sqlx::query("INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot) VALUES ('expired','test',1,'enc:v1:invalid')")
-        .execute(db::pool()).await?;
     let path = db::db_path().with_file_name("keys").join("master.key");
     let stale = [7; KEY_LEN];
     backend::create_file(&path, &stale)?;
     let entry = mock_entry();
     entry.set_password(&BASE64_STANDARD.encode(fixture_key()))?;
     let attempt = || with_test_keyring(entry.clone(), master_key(Access::Write));
-    sqlx::query("UPDATE workflow_plans SET snapshot = ?")
-        .bind(encrypt_with_key("other", &stale)?)
-        .execute(db::pool())
-        .await?;
+    insert_credential("other", &encrypt_with_key("other", &stale)?).await?;
     assert_eq!(attempt().await.unwrap_err().issue, KeyIssue::Conflict);
-    sqlx::query("UPDATE workflow_plans SET snapshot = 'enc:v1:invalid'")
+    sqlx::query("UPDATE device_credentials SET password_ref = 'enc:v1:invalid' WHERE id='other'")
         .execute(db::pool())
         .await?;
     assert_eq!(attempt().await?, fixture_key());
     assert_eq!(backend::read_file(&path)?, Some(stale));
-    let snapshot: String = sqlx::query_scalar("SELECT snapshot FROM workflow_plans")
-        .fetch_one(db::pool())
-        .await?;
-    assert_eq!(snapshot, "enc:v1:invalid");
-    sqlx::query("DELETE FROM device_credentials")
+    let stored: String =
+        sqlx::query_scalar("SELECT password_ref FROM device_credentials WHERE id='other'")
+            .fetch_one(db::pool())
+            .await?;
+    assert_eq!(stored, "enc:v1:invalid");
+    sqlx::query("DELETE FROM device_credentials WHERE id='test'")
         .execute(db::pool())
         .await?;
     assert_eq!(attempt().await?, fixture_key());
-    sqlx::query("DELETE FROM workflow_plans")
+    sqlx::query("DELETE FROM device_credentials")
         .execute(db::pool())
         .await?;
     entry.delete_credential()?;
@@ -320,8 +319,7 @@ async fn first_write_across_processes_uses_one_key() -> Result<()> {
     if let Some(root) = std::env::var_os(CHILD) {
         let _guard = db::override_test_db_path(std::path::PathBuf::from(root).join("rauto.db"));
         let ciphertext = store_secret(Some("child fixture")).await?.unwrap();
-        sqlx::query("INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot) VALUES (?,'test',1,?)")
-            .bind(std::process::id().to_string()).bind(ciphertext).execute(db::pool()).await?;
+        insert_credential(&std::process::id().to_string(), &ciphertext).await?;
         return Ok(());
     }
     let _guard = db::isolated_test_db();
@@ -340,13 +338,13 @@ async fn first_write_across_processes_uses_one_key() -> Result<()> {
     for mut child in children {
         assert!(child.wait()?.success());
     }
-    let snapshots: Vec<String> = sqlx::query_scalar("SELECT snapshot FROM workflow_plans")
+    let secrets: Vec<String> = sqlx::query_scalar("SELECT password_ref FROM device_credentials")
         .fetch_all(db::pool())
         .await?;
-    assert_eq!(snapshots.len(), 4);
-    for snapshot in snapshots {
+    assert_eq!(secrets.len(), 4);
+    for secret in secrets {
         assert_eq!(
-            load_secret(Some(&snapshot)).await?.as_deref(),
+            load_secret(Some(&secret)).await?.as_deref(),
             Some("child fixture")
         );
     }
@@ -376,15 +374,17 @@ async fn no_default_keychain_initializes_file_only_on_write_and_survives_restart
             0o600
         );
     }
-    let encrypted = store_secret(Some("snapshot")).await?.unwrap();
-    sqlx::query("INSERT INTO workflow_plans(plan_id,principal,expires_at,snapshot) VALUES ('test','test',1,?)")
-        .bind(&encrypted).execute(db::pool()).await?;
+    let encrypted = store_secret(Some("test-secret")).await?.unwrap();
+    insert_credential("test", &encrypted).await?;
     assert!(backend::create_file(&path, &fixture_key()).is_err());
     let recovered = master_key::initialize(database.clone(), Access::Read, || {
         panic!("a verified file key must not require keychain access")
     })
     .await?;
-    assert_eq!(decrypt_secret_with_key(&encrypted, &recovered)?, "snapshot");
+    assert_eq!(
+        decrypt_secret_with_key(&encrypted, &recovered)?,
+        "test-secret"
+    );
     std::fs::write(&path, [0; 31])?;
     assert_eq!(
         restart(Access::Write).await.unwrap_err().issue,

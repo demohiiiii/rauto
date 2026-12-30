@@ -11,8 +11,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 #[cfg(all(feature = "cli", any(target_os = "linux", target_os = "macos")))]
-#[path = "support/workflow_key.rs"]
-mod workflow_key;
+#[path = "support/credential_key.rs"]
+mod credential_key;
 
 const INTEGRATION_TOKEN: &str = "embedded-test-only";
 

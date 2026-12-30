@@ -124,7 +124,6 @@ rauto web --bind 127.0.0.1 --port 3000
 - **[Inventory and credential sync](docs/en/inventory-sync.md)** lets native clients such as Netterm track connections by stable ID. Sync is metadata-only by default, with opt-in [one-click credential sync](docs/en/inventory-sync.md#one-click-credential-sync).
 - **[Bastion access](docs/en/bastion.md)** offers opt-in managed SSH terminals and TCP tunnels. Shared terminals can also run commands, interactive templates, workflows and orchestration on the same PTY with live device output.
 - **[Read-only gRPC preview](docs/en/integration-grpc.md)** optionally exposes three inventory RPCs on the same port as `serve` or `web`, using independent expiring tokens.
-- **[Terminal workflows](docs/en/workflow-plans.md)** support server-side previews for one saved target. For workflows enabled by an administrator, clients can submit plans, recover receipts, poll progress and request cancellation.
 - **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
 - **Multi-device Orchestration (Web + CLI)**: Run staged serial/parallel plans across multiple devices, reusing saved connections and current `tx` / `tx-workflow` capabilities.
 - **Command Blacklist**: Block dangerous commands globally before they are sent, with `*` wildcard support.
@@ -992,7 +991,7 @@ Each credential contains:
 - A required SSH username and one authentication method: password, encrypted inline private key, private-key file path, or SSH agent.
 - An optional Enable stage with a password; when enabled without a password, rauto submits Enter at the prompt.
 
-Passwords, inline private keys, and private-key passphrases are encrypted before being stored in `~/.rauto/rauto.db`. The master key normally resides in the OS keyring. On the first encrypted write, a new deployment without a Linux session bus or a macOS default user keychain (`-25307`) can initialize a private `keys/master.key` under `RAUTO_HOME` (default `~/.rauto`). Existing file deployments keep using their verified key. A locked or inaccessible keyring never triggers a replacement key. The database retains an encrypted verification record, so keep the matching key even after deleting credentials and plans. `RAUTO_HOME` isolates files and SQLite, not the OS user's keyring. See [master key recovery](docs/en/workflow-plans.md#master-key-recovery).
+Passwords, inline private keys, and private-key passphrases are encrypted before being stored in `~/.rauto/rauto.db`. The master key normally resides in the OS keyring. On the first encrypted write, a new deployment without a Linux session bus or a macOS default user keychain (`-25307`) can initialize a private `keys/master.key` under `RAUTO_HOME` (default `~/.rauto`). Existing file deployments keep using their verified key. A locked or inaccessible keyring never triggers a replacement key. The database retains an encrypted verification record, so keep the matching key when rotating credentials. `RAUTO_HOME` isolates files and SQLite, not the OS user's keyring.
 
 Private-key file credentials store the path and load the key when connecting, while SSH-agent credentials use the agent available to the rauto process. Ordinary Web, Agent, and CLI queries return only metadata and secret-presence flags. Only `--allow-credential-secret-export` lets Web managers retrieve plaintext authentication material through a dedicated sync endpoint. Full session recordings redact configured authentication and Enable secrets before storing or broadcasting events. A credential referenced by one or more connections cannot be deleted until those references are removed.
 
@@ -1535,6 +1534,8 @@ Execution APIs support template-based inputs (inline JSON / saved template name 
   - `workflow_template_name`
   - `workflow_template_content`
   - `workflow_vars`
+
+`workflow_template_name` or `workflow_template_content` can be used without an inline `workflow` body. The template is loaded and rendered by rauto before execution.
 - `POST /api/orchestrate`:
   - `plan_template_name`
   - `plan_template_content`

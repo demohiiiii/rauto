@@ -220,12 +220,6 @@ async fn run(cli: Cli, _runtime_lock: Option<infrastructure::runtime::RuntimeLoc
             cli::config_fetch::run_config_command(cmd, &cli.global_opts).await?;
         }
         Commands::TxWorkflow(cmd) => match cmd.command {
-            Some(TxWorkflowSubcommand::Publish { name, file }) => {
-                cli::tx_workflow::set_publication(&name, Some(file)).await?;
-            }
-            Some(TxWorkflowSubcommand::Unpublish { name }) => {
-                cli::tx_workflow::set_publication(&name, None).await?;
-            }
             Some(TxWorkflowSubcommand::Template { command }) => {
                 cli::tx_workflow::run_tx_workflow_template_command(command).await?;
             }

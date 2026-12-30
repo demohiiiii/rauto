@@ -34,7 +34,7 @@ Remove explicit references to either name from schedules, device bindings and st
 
 ## Optional credential metadata and bindings
 
-Use `GET` under `/api/integrations/v1`. The shared Web login can manage device credentials and therefore read their metadata. It is not a separate read-only account. `include` selects a representation, not permissions. Every page checks the session and permission again and disallows caching. Plain `capabilities` still advertises only `inventory.read` for older template previews. Negotiate [workflows](workflow-plans.md) separately with `capabilities?include=workflows`.
+Use `GET` under `/api/integrations/v1`. The shared Web login can manage device credentials and therefore read their metadata. It is not a separate read-only account. `include` selects a representation, not permissions. Every page checks the session and permission again and disallows caching. Plain `capabilities` advertises only the inventory and enabled integration capabilities.
 
 1. Request `capabilities?include=credentials`. Check the instance, epoch and both `inventory.read` and `credentials.metadata.read`. Older servers may ignore the parameter. Without the latter capability, use only the ordinary inventory and never interpret missing fields as removal of a binding.
 2. Fetch all pages of `connections?include=credentials&limit=100`, retaining `include=credentials` on subsequent pages. Every item has `credential_id`: a string for a binding or explicit `null` for an unbound connection. Disabled connections are included.

@@ -82,6 +82,3 @@ at once across control channel reconnects.
 - On restart, the Agent marks unfinished managed executions as `failed` without
   replaying them. An interrupted operation may already have changed the device.
   Verify its state before deciding whether to run again with a new ID.
-
-This does not change the `request_id` confirmation and lookup flow for
-[workflow plans](workflow-plans.md).
