@@ -121,7 +121,7 @@ rauto web --bind 127.0.0.1 --port 3000
 - **异步任务追踪**：可在 Web UI 中查看排队中、运行中、已完成任务的状态、事件、附件与录制。
 - **[可复用定时器](docs/zh-CN/timers.md)** 让多个定时任务共用一套 Cron 表达式和时区设置。
 - **[连接与凭证同步](docs/zh-CN/inventory-sync.md)** 让 Netterm 等终端工具按稳定 ID 跟踪连接。默认只同步元数据；可显式启用[完整凭证一键同步](docs/zh-CN/inventory-sync.md#完整凭证一键同步)。
-- **[跳板机接入](docs/zh-CN/bastion.md)** 支持托管 SSH 终端和 TCP 隧道，默认关闭。可额外启用共享终端，让命令、交互模板、工作流与编排复用当前 PTY，实时显示设备回显。
+- **[跳板机接入](docs/zh-CN/bastion.md)** 支持托管 SSH 终端和 TCP 隧道，默认关闭。托管终端默认在首次连接时保存主机密钥指纹，可用 `--bastion-strict-host-key` 要求预先配置信任记录。可额外启用共享终端，让命令、交互模板、工作流与编排复用当前 PTY，实时显示设备回显。
 - **[只读 gRPC 预览](docs/zh-CN/integration-grpc.md)** 可在 `serve` 或 `web` 的同一端口显式开启三条清单 RPC，使用独立的限时集成令牌。
 - **Agent 模式**支持通过 `rauto agent` 上报设备清单、接收任务并返回执行结果。
 - **多设备编排执行（Web + CLI）**：支持基于计划文件对多台设备分阶段串行/并发执行，并复用现有 `tx` / `tx-workflow` 能力。

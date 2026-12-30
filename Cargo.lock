@@ -4231,7 +4231,7 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 [[package]]
 name = "rneter"
 version = "0.5.3"
-source = "git+https://github.com/demohiiiii/rneter.git?rev=bd6ea4e0d7558f009b08da8a63a6f5ec1905e3e6#bd6ea4e0d7558f009b08da8a63a6f5ec1905e3e6"
+source = "git+https://github.com/demohiiiii/rneter.git?rev=6371d60a093fe25339520ea54c04f6c8d47215e0#6371d60a093fe25339520ea54c04f6c8d47215e0"
 dependencies = [
  "async-ssh2-tokio",
  "bytes",

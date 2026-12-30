@@ -371,6 +371,11 @@ async fn start_service(
         allow_credential_secret_export: args.allow_credential_secret_export,
         bastion: crate::BastionOptions {
             enable_terminal_proxy: args.enable_terminal_proxy,
+            host_key_policy: if args.bastion_strict_host_key {
+                crate::HostKeyPolicy::Strict
+            } else {
+                crate::HostKeyPolicy::TrustOnFirstUse
+            },
             enable_shared_terminal_session: args.enable_shared_terminal_session,
             shared_session_detach_grace_secs: args.shared_session_detach_grace_secs,
             enable_connection_tunnel: args.enable_connection_tunnel,

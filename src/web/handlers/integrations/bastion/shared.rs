@@ -141,10 +141,15 @@ impl Session {
                 .dyn_param
                 .insert("EnablePassword".into(), format!("{password}\n"));
         }
-        let Upstream::Terminal(shell) =
-            Upstream::connect(&self.target, &self.mode, Some(conn.ssh_security))
-                .await
-                .map_err(|failure| failure.code())?
+        let Upstream::Terminal(shell) = Upstream::connect(
+            &self.target,
+            &self.mode,
+            Some(conn.ssh_security),
+            state.bastion.options.host_key_policy,
+            &self.trace_id,
+        )
+        .await
+        .map_err(|failure| failure.code())?
         else {
             return Err("invalid_query");
         };

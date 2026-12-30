@@ -17,6 +17,7 @@ target/debug/rauto serve --bind 127.0.0.1 --port 3000 \
 | 参数 | 环境变量 | 默认值 |
 | --- | --- | --- |
 | `--enable-terminal-proxy` | `RAUTO_ENABLE_TERMINAL_PROXY=1` | 关闭 |
+| `--bastion-strict-host-key` | `RAUTO_BASTION_STRICT_HOST_KEY=true` | 关闭，默认首次自动信任 |
 | `--enable-shared-terminal-session` | `RAUTO_ENABLE_SHARED_TERMINAL_SESSION=1` | 关闭，需同时开启托管终端 |
 | `--shared-session-detach-grace-secs` | `RAUTO_SHARED_SESSION_DETACH_GRACE_SECS` | 30 秒，0 表示不保留重连窗口 |
 | `--enable-connection-tunnel` | `RAUTO_ENABLE_CONNECTION_TUNNEL=1` | 关闭 |
@@ -30,14 +31,18 @@ target/debug/rauto serve --bind 127.0.0.1 --port 3000 \
 
 ### 托管终端的主机信任
 
-先从设备控制台或可信配置管理系统核对主机公钥的算法和 SHA-256 指纹。将每个端点的唯一记录写入 `$RAUTO_HOME/bastion_known_hosts`（未设置时为 `~/.rauto/bastion_known_hosts`）。这是 rneter 指纹格式，不是 OpenSSH 的公钥文件，示意如下：
+**默认行为变更**：隔离与共享托管终端对清单中已启用的设备采用首次自动信任（TOFU）。首次与某个主机和端口完成 SSH 握手时，rauto 会在**发送登录凭证之前**将主机密钥指纹写入 `$RAUTO_HOME/bastion_known_hosts`（默认 `~/.rauto/bastion_known_hosts`）。审计事件 `host_key_tofu_pinned` 记录连接 ID、主机、端口、算法和 SHA-256 指纹。即使随后登录失败，该记录也会保留。再次连接时必须匹配原指纹。
+
+并发首连时只有实际写入指纹的请求会记录首次信任事件。等待文件锁期间取消不会保存指纹。可通过 `trace_id` 区分严格模式未预置（`host_key_missing`）、指纹冲突（`host_key_changed`）和存储错误（`host_key_store_failed`）。
+
+TOFU 无法识别首次连接时的冒充者。在不可信网络中或需要沿用旧策略时，启动 `serve` 或 `web` 时加上 `--bastion-strict-host-key`，或设置 `RAUTO_BASTION_STRICT_HOST_KEY=true`；嵌入式服务设置 `options.bastion.host_key_policy = rauto::HostKeyPolicy::Strict`。严格模式拒绝未知端点且不会自动写入记录。请先通过设备控制台或可信配置管理系统核验指纹，再为每个端点预置一条记录。使用 rneter 指纹格式，而非 OpenSSH 公钥格式：
 
 ```text
 edge.example.net:22 ssh-ed25519 SHA256:<已核实的指纹>
 [2001:db8::1]:2222 ssh-ed25519 SHA256:<已核实的指纹>
 ```
 
-主机名必须与清单一致。仅允许服务账户读写和锁定该文件（Unix 建议 `0600`）；备份和恢复不包含此文件。缺失、冲突或变更时不会发送登录凭证。轮换前独立核验新指纹，再替换原记录。
+主机名必须与清单一致。仅允许服务账户读写和锁定该文件（Unix 建议 `0600`）。备份和恢复不包含此文件，迁移服务时需单独保留。两种策略下，指纹变更、记录冲突或文件读写失败都会阻止认证并返回 `host_key_untrusted`。轮换时请独立核验新指纹，再替换对应记录。不要删除整个文件来解决指纹不匹配，否则所有端点都将失去原有的信任记录。
 
 当前清单仅标识 SSH，不按端口猜测 Telnet。托管终端使用绑定的登录凭证，只有共享模式会为自动化模式切换加载 Enable 口令。支持密码、服务端私钥文件、非 Windows 的服务端 SSH Agent，以及 Linux 上通过 `memfd` 和 `/proc/self/fd` 使用的内联私钥。直接使用的密钥请选 Ed25519/ECDSA，rneter 交互接口禁用直接 RSA 私钥。`balanced` 使用现代算法，`legacy-compatible` 可在协商失败时回退；当前 rneter 交互接口不能强制 `secure`，该模式返回 `unsupported_security_profile`，不降级。需要客户端认证策略时使用隧道。
 

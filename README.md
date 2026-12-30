@@ -122,7 +122,7 @@ rauto web --bind 127.0.0.1 --port 3000
 - **Async Task Tracking**: Inspect queued/running/completed async jobs, events, artifacts, and recordings in Web UI.
 - **[Reusable timers](docs/en/timers.md)** let scheduled tasks share a cron expression and time zone.
 - **[Inventory and credential sync](docs/en/inventory-sync.md)** lets native clients such as Netterm track connections by stable ID. Sync is metadata-only by default, with opt-in [one-click credential sync](docs/en/inventory-sync.md#one-click-credential-sync).
-- **[Bastion access](docs/en/bastion.md)** offers opt-in managed SSH terminals and TCP tunnels. Shared terminals can also run commands, interactive templates, workflows and orchestration on the same PTY with live device output.
+- **[Bastion access](docs/en/bastion.md)** offers opt-in managed SSH terminals and TCP tunnels. Managed terminals pin SSH host keys on first use by default; use `--bastion-strict-host-key` to require preconfigured keys. Shared terminals can also run commands, interactive templates, workflows and orchestration on the same PTY with live device output.
 - **[Read-only gRPC preview](docs/en/integration-grpc.md)** optionally exposes three inventory RPCs on the same port as `serve` or `web`, using independent expiring tokens.
 - **Agent Mode** lets `rauto agent` report device inventory, receive tasks and return results.
 - **Multi-device Orchestration (Web + CLI)**: Run staged serial/parallel plans across multiple devices, reusing saved connections and current `tx` / `tx-workflow` capabilities.

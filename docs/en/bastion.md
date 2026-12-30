@@ -17,6 +17,7 @@ Enable only the modes you need. Embedded hosts set `ServeOptions.bastion` (`Bast
 | Flag | Environment | Default |
 | --- | --- | --- |
 | `--enable-terminal-proxy` | `RAUTO_ENABLE_TERMINAL_PROXY=1` | Off |
+| `--bastion-strict-host-key` | `RAUTO_BASTION_STRICT_HOST_KEY=true` | Off; trust on first use |
 | `--enable-shared-terminal-session` | `RAUTO_ENABLE_SHARED_TERMINAL_SESSION=1` | Off; also requires the terminal proxy |
 | `--shared-session-detach-grace-secs` | `RAUTO_SHARED_SESSION_DETACH_GRACE_SECS` | 30 seconds; 0 disables reattachment |
 | `--enable-connection-tunnel` | `RAUTO_ENABLE_CONNECTION_TUNNEL=1` | Off |
@@ -28,16 +29,20 @@ Session count, idle timeout and lifetime must be positive. Setup uses the saved 
 
 **Security boundary:** use a trusted HTTPS/WSS gateway in production. Forward HTTP/1.1 Upgrade and Cookie, disable caching and allow idle connections. Native clients omit `Origin`; the service rejects any request carrying it. Do not strip it at the gateway. Web managers can edit inventory, so stable IDs are not network access controls. Restrict outbound addresses and ports with network ACLs. Raw streams do not enforce command blacklists or workflow approvals. A managed terminal grants interactive access as the target account.
 
-### Pin the SSH host for managed terminals
+### SSH host trust for managed terminals
 
-Verify the algorithm and SHA-256 fingerprint through a trusted console or configuration system. Install one entry per endpoint in `$RAUTO_HOME/bastion_known_hosts` (default `~/.rauto/bastion_known_hosts`). This uses rneter fingerprints, not OpenSSH public key records. Example placeholders:
+**Default change:** isolated and shared terminals now use trust on first use (TOFU) for enabled inventory devices. On the first SSH handshake for a host and port, rauto saves the host key fingerprint in `$RAUTO_HOME/bastion_known_hosts` (default `~/.rauto/bastion_known_hosts`) **before sending login credentials**. The `host_key_tofu_pinned` audit event records the connection ID, host, port, algorithm and SHA-256 fingerprint. A failed login does not remove the pin. Subsequent connections must match it.
+
+Only the request that actually writes a new pin emits the first-use event. Cancelling a request while it waits for the file lock does not add a pin. Use `trace_id` to distinguish missing strict-mode entries (`host_key_missing`), conflicts (`host_key_changed`) and storage failures (`host_key_store_failed`).
+
+TOFU cannot detect an impostor on first contact. For untrusted networks or to keep the previous behavior, start `serve` or `web` with `--bastion-strict-host-key`, set `RAUTO_BASTION_STRICT_HOST_KEY=true`, or set `options.bastion.host_key_policy = rauto::HostKeyPolicy::Strict` when embedding. Strict mode rejects unknown endpoints without adding entries. Verify each fingerprint through a trusted console or configuration system and provision one entry per endpoint. Use rneter fingerprints, not OpenSSH public key records:
 
 ```text
 edge.example.net:22 ssh-ed25519 SHA256:<verified-fingerprint>
 [2001:db8::1]:2222 ssh-ed25519 SHA256:<verified-fingerprint>
 ```
 
-Match the inventory hostname exactly. Restrict read, write and locking access to the service account (`0600` on Unix). Backup and restore exclude this file. Missing, conflicting or changed pins prevent authentication. Verify rotations independently before replacing an entry.
+Match the inventory hostname exactly. Restrict read, write and locking access to the service account (`0600` on Unix). Backup and restore exclude this file; preserve it separately when moving the service. In both modes, a changed or conflicting key or a storage error blocks authentication with `host_key_untrusted`. Verify rotations independently before replacing an entry. Do not delete the file to resolve a mismatch: this would reset trust for every endpoint.
 
 Inventory currently identifies SSH endpoints only; ports do not imply Telnet. The terminal uses the bound login credential. Only shared mode loads the Enable password for automated mode changes. Supported methods are password, server-side key file, server-side SSH Agent on non-Windows systems and inline keys on Linux via `memfd` and `/proc/self/fd`. Use Ed25519/ECDSA for direct keys; rneter disables direct RSA keys in interactive sessions. `balanced` uses modern algorithms; `legacy-compatible` allows a fallback on negotiation failure. The interactive API cannot enforce `secure`, so this profile returns `unsupported_security_profile` rather than downgrading. Use a tunnel for client-managed policies.
 

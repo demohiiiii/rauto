@@ -230,19 +230,25 @@ async fn rejects_overrides_browser_origins_and_stale_or_disabled_connections() -
     }
     use crate::application::bastion::{Failure, Mode, Upstream};
     assert!(matches!(
-        Upstream::connect(&target, &Mode::Tunnel, None).await,
+        Upstream::connect(
+            &target,
+            &Mode::Tunnel,
+            None,
+            crate::HostKeyPolicy::default(),
+            "trace_test"
+        )
+        .await,
         Err(Failure::Changed)
     ));
     server.stop().await;
     Ok(())
 }
 
-async fn shared_fixture(root: &std::path::Path) -> anyhow::Result<(Server, FakeSshDevice, String)> {
-    shared_fixture_with_enable(root, None).await
+async fn shared_fixture() -> anyhow::Result<(Server, FakeSshDevice, String)> {
+    shared_fixture_with_enable(None).await
 }
 
 async fn shared_fixture_with_enable(
-    root: &std::path::Path,
     enable_password: Option<&str>,
 ) -> anyhow::Result<(Server, FakeSshDevice, String)> {
     db::init().await?;
@@ -266,17 +272,6 @@ async fn shared_fixture_with_enable(
     sqlx::query("UPDATE connections SET device_profile='cisco_ios' WHERE name='edge'")
         .execute(db::pool())
         .await?;
-    let mut fixture = InteractiveConnection::connect(
-        SshEndpoint {
-            user: DEFAULT_USERNAME.into(),
-            host: device.addr().ip().to_string(),
-            port: device.port(),
-        },
-        KnownHosts::new(root.join("bastion_known_hosts")),
-        Default::default(),
-    )
-    .await?;
-    fixture.accept_host_key()?;
     let server = Server::start(BastionOptions {
         enable_terminal_proxy: true,
         enable_shared_terminal_session: true,
@@ -316,7 +311,7 @@ async fn shared_terminal_orders_both_batch_routes_and_preserves_dirty_line_acros
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let caps = server
         .client
         .get(&format!("{BASE}/capabilities?include=bastion"))
@@ -329,9 +324,12 @@ async fn shared_terminal_orders_both_batch_routes_and_preserves_dirty_line_acros
     );
     assert_eq!(caps["limits"]["shared_session_detach_grace_secs"], 1);
     let path = format!("terminals/{id}?mode=shared");
+    let pins = root.path().join("bastion_known_hosts");
+    assert!(!pins.exists());
     let mut socket = server.open(&path).await?;
     let ready = control(&mut socket).await?;
     assert_eq!(ready["mode"], "shared", "{ready}");
+    assert!(std::fs::read_to_string(pins)?.starts_with(&format!("{} ", device.addr())));
     let shared = ready["shared_session_id"].as_str().unwrap();
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
     let exec = "/api/exec/batch-execute";
@@ -418,7 +416,7 @@ async fn shared_terminal_keeps_public_confirmations_but_mutes_sensitive_template
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -472,7 +470,7 @@ record_input = true"#
 async fn shared_terminal_checks_all_interactive_lines_before_writing() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -532,7 +530,7 @@ async fn shared_terminal_masks_workflow_variables_without_changing_transaction_s
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture_with_enable(root.path(), Some("succeeded")).await?;
+    let (server, device, id) = shared_fixture_with_enable(Some("succeeded")).await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -601,7 +599,7 @@ async fn shared_terminal_masks_workflow_variables_without_changing_transaction_s
 async fn shared_terminal_rejects_keys_and_cancels_at_step_boundary() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -651,7 +649,7 @@ async fn shared_terminal_cancels_while_waiting_for_device_without_sending_comman
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -726,7 +724,7 @@ async fn shared_terminal_cancels_while_waiting_for_device_without_sending_comman
 async fn shared_terminal_reports_shutdown_and_releases_slot() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     assert_eq!(control(&mut socket).await?["type"], "ready");
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -751,7 +749,7 @@ async fn shared_terminal_resume_retains_handoff_during_upgrade() -> anyhow::Resu
 
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -793,7 +791,7 @@ async fn shared_terminal_rejects_stale_settings_for_saved_workflows() -> anyhow:
 
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let mut socket = server.open(&format!("terminals/{id}?mode=shared")).await?;
     let ready = control(&mut socket).await?;
     assert!(matches!(next(&mut socket).await?, Message::Binary(_)));
@@ -830,7 +828,7 @@ async fn shared_terminal_workflows_and_orchestration_reuse_pty_through_rollback(
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
-    let (server, device, id) = shared_fixture(root.path()).await?;
+    let (server, device, id) = shared_fixture().await?;
     let path = format!("terminals/{id}?mode=shared");
     let mut socket = server.open(&path).await?;
     let ready = control(&mut socket).await?;
@@ -1018,14 +1016,9 @@ async fn tunnel_transfers_bytes_without_credentials_and_releases_shared_quota() 
     Ok(())
 }
 
-#[tokio::test]
-async fn terminal_requires_a_pin_bridges_pty_and_revokes_on_logout_without_logging_input()
--> anyhow::Result<()> {
-    let Some(mut logs) = super::isolated_audit_log()? else {
-        return Ok(());
-    };
-    let root = tempfile::tempdir()?;
-    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+async fn terminal_fixture(
+    options: BastionOptions,
+) -> anyhow::Result<(Server, FakeSshDevice, String, i64)> {
     db::init().await?;
     let device = FakeSshDevice::spawn(DevicePersona::builtin("cisco_ios")?).await?;
     let credential = db::device_credential_store::create(&DeviceCredentialInput {
@@ -1036,41 +1029,74 @@ async fn terminal_requires_a_pin_bridges_pty_and_revokes_on_logout_without_loggi
     })
     .await?;
     let (id, revision) = save(device.addr(), Some(&credential.meta.id)).await?;
-    let server = Server::start(BastionOptions {
+    sqlx::query("UPDATE connections SET device_profile='cisco_ios' WHERE name='edge'")
+        .execute(db::pool())
+        .await?;
+    Ok((Server::start(options).await?, device, id, revision))
+}
+
+fn check_pin(
+    pins: &std::path::Path,
+    device: &FakeSshDevice,
+    id: &str,
+    audit: &str,
+) -> anyhow::Result<()> {
+    let verified = std::fs::read_to_string(pins)?;
+    assert_eq!(verified.lines().count(), 1);
+    let fields: Vec<_> = verified.split_whitespace().collect();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], device.addr().to_string());
+    assert!(fields[2].starts_with("SHA256:"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(pins)?.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(audit.matches("host_key_tofu_pinned").count(), 1);
+    let pinned = audit
+        .lines()
+        .find(|line| line.contains("host_key_tofu_pinned"))
+        .unwrap();
+    for field in [
+        format!("connection_id={id}"),
+        format!("host={}", device.addr().ip()),
+        format!("port={}", device.port()),
+        format!("algorithm={}", fields[1]),
+        format!("fingerprint={}", fields[2]),
+    ] {
+        assert!(pinned.contains(&field), "missing {field}");
+    }
+    assert!(pinned.contains("trace_id="));
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_pins_once_bridges_pty_and_revokes_on_logout_without_logging_input()
+-> anyhow::Result<()> {
+    let Some(mut logs) = super::isolated_audit_log()? else {
+        return Ok(());
+    };
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id, revision) = terminal_fixture(BastionOptions {
         enable_terminal_proxy: true,
         ..Default::default()
     })
     .await?;
     let path = format!("terminals/{id}?expected_revision={revision}&term=xterm&cols=80&rows=24");
-    let mut rejected = server.open(&path).await?;
-    let error = control(&mut rejected).await?;
-    assert_eq!(error["code"], "host_key_untrusted");
-    assert!(error["trace_id"].as_str().unwrap().starts_with("trace_"));
-    assert!(!error.to_string().contains(DEFAULT_PASSWORD));
     let pins = root.path().join("bastion_known_hosts");
     assert!(!pins.exists());
-    let mut fixture = InteractiveConnection::connect(
-        SshEndpoint {
-            user: DEFAULT_USERNAME.into(),
-            host: device.addr().ip().to_string(),
-            port: device.port(),
-        },
-        KnownHosts::new(&pins),
-        Default::default(),
-    )
-    .await?;
-    fixture.accept_host_key()?;
-    drop(fixture);
+    let mut sockets =
+        futures_util::future::try_join_all((0..8).map(|_| server.open(&path))).await?;
+    for first in &mut sockets {
+        assert_eq!(control(first).await?["type"], "ready");
+        first.close(None).await?;
+    }
     let verified = std::fs::read_to_string(&pins)?;
-    let changed = verified.replace("SHA256:", "SHA256:changed");
-    std::fs::write(&pins, &changed)?;
-    let mut mismatch = server.open(&path).await?;
-    assert_eq!(control(&mut mismatch).await?["type"], "error");
-    assert_eq!(std::fs::read_to_string(&pins)?, changed);
-    std::fs::write(&pins, verified)?;
     let mut socket = server.open(&path).await?;
     let ready = control(&mut socket).await?;
     assert_eq!(ready["type"], "ready", "{ready}");
+    assert_eq!(std::fs::read_to_string(&pins)?, verified);
     assert_eq!(ready["connection_id"], id);
     assert_eq!(ready["protocol"], "ssh");
     assert_eq!(ready["device_name"], "edge");
@@ -1107,16 +1133,15 @@ async fn terminal_requires_a_pin_bridges_pty_and_revokes_on_logout_without_loggi
     logs.rewind()?;
     let mut audit = String::new();
     logs.read_to_string(&mut audit)?;
+    check_pin(&pins, &device, &id, &audit)?;
     for field in [
         "session_expired",
-        "host_key_untrusted",
         "terminal_proxy",
         "127.0.0.1",
         "started",
         "closed",
         &id,
         ready["session_id"].as_str().unwrap(),
-        error["trace_id"].as_str().unwrap(),
     ] {
         assert!(audit.contains(field), "missing {field}");
     }
@@ -1132,6 +1157,169 @@ async fn terminal_requires_a_pin_bridges_pty_and_revokes_on_logout_without_loggi
 }
 
 #[tokio::test]
+async fn strict_terminals_require_an_existing_pin_in_both_modes() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id, _) = terminal_fixture(BastionOptions {
+        enable_terminal_proxy: true,
+        enable_shared_terminal_session: true,
+        host_key_policy: crate::HostKeyPolicy::Strict,
+        ..Default::default()
+    })
+    .await?;
+    let pins = root.path().join("bastion_known_hosts");
+    for mode in ["isolated", "shared"] {
+        let mut socket = server.open(&format!("terminals/{id}?mode={mode}")).await?;
+        let error = control(&mut socket).await?;
+        assert_eq!(error["code"], "host_key_untrusted", "{error}");
+        assert!(!pins.exists());
+    }
+    assert_eq!(device.shell_count(), 0);
+    let mut fixture = InteractiveConnection::connect(
+        SshEndpoint {
+            user: DEFAULT_USERNAME.into(),
+            host: device.addr().ip().to_string(),
+            port: device.port(),
+        },
+        KnownHosts::new(&pins),
+        Default::default(),
+    )
+    .await?;
+    fixture.accept_host_key()?;
+    let verified = std::fs::read(&pins)?;
+    let mut socket = server.open(&format!("terminals/{id}")).await?;
+    assert_eq!(control(&mut socket).await?["type"], "ready");
+    assert_eq!(std::fs::read(pins)?, verified);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_store_failure_is_traced_without_disclosing_contents() -> anyhow::Result<()> {
+    let Some(mut logs) = super::isolated_audit_log()? else {
+        return Ok(());
+    };
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id, _) = terminal_fixture(BastionOptions {
+        enable_terminal_proxy: true,
+        ..Default::default()
+    })
+    .await?;
+    let pins = root.path().join("bastion_known_hosts");
+    let invalid = "malformed-private-record";
+    std::fs::write(&pins, invalid)?;
+    let mut socket = server.open(&format!("terminals/{id}")).await?;
+    let error = control(&mut socket).await?;
+    assert_eq!(error["code"], "host_key_untrusted");
+    assert_eq!(device.shell_count(), 0);
+    assert_eq!(std::fs::read_to_string(pins)?, invalid);
+    logs.rewind()?;
+    let mut audit = String::new();
+    logs.read_to_string(&mut audit)?;
+    let trace = error["trace_id"].as_str().unwrap();
+    assert!(
+        audit
+            .lines()
+            .any(|line| line.contains("host_key_store_failed")
+                && line.contains(trace)
+                && line.contains("InvalidData")
+                && line.contains(&id))
+    );
+    for sensitive in [
+        invalid,
+        DEFAULT_PASSWORD,
+        "malformed host-key record",
+        "bastion_known_hosts",
+    ] {
+        assert!(!audit.contains(sensitive));
+        assert!(!error.to_string().contains(sensitive));
+    }
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_lock_wait_ends_on_expiry_or_logout_without_authentication() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, device, id, _) = terminal_fixture(BastionOptions {
+        enable_terminal_proxy: true,
+        proxy_max_lifetime_secs: 1.try_into()?,
+        ..Default::default()
+    })
+    .await?;
+    let pins = root.path().join("bastion_known_hosts");
+    let lock = std::fs::File::create_new(&pins)?;
+    lock.lock()?;
+    for reason in ["max_lifetime", "session_expired"] {
+        let mut socket = server.open(&format!("terminals/{id}")).await?;
+        if reason == "session_expired" {
+            server
+                .client
+                .call("POST", "/api/auth/logout", Value::Null, StatusCode::OK)
+                .await;
+        }
+        assert_eq!(
+            control(&mut socket).await?,
+            json!({"type":"closed", "reason":reason})
+        );
+    }
+    server.state.bastion.drain().await;
+    drop(lock);
+    server.stop().await;
+    assert!(std::fs::read(pins)?.is_empty());
+    assert_eq!(device.shell_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_rejects_replacement_device_without_overwriting_the_pin() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+    let (server, original, id) = shared_fixture().await?;
+    let replacement = FakeSshDevice::spawn(DevicePersona::builtin("cisco_ios")?).await?;
+    let relay = TcpListener::bind("127.0.0.1:0").await?;
+    sqlx::query("UPDATE connections SET port=? WHERE name='edge'")
+        .bind(relay.local_addr()?.port())
+        .execute(db::pool())
+        .await?;
+    let pins = root.path().join("bastion_known_hosts");
+    let mut verified = None;
+    for (mode, device) in [
+        ("isolated", &original),
+        ("shared", &replacement),
+        ("isolated", &replacement),
+    ] {
+        let mut socket = server.open(&format!("terminals/{id}?mode={mode}")).await?;
+        let (mut upstream, _) = timeout(WAIT, relay.accept()).await??;
+        let mut downstream = TcpStream::connect(device.addr()).await?;
+        let forward = tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut upstream, &mut downstream).await
+        });
+        let event = control(&mut socket).await?;
+        if let Some(expected) = &verified {
+            assert_eq!(event["type"], "error");
+            assert_eq!(event["code"], "host_key_untrusted", "{event}");
+            assert!(event["trace_id"].as_str().unwrap().starts_with("trace_"));
+            assert!(!event.to_string().contains(DEFAULT_PASSWORD));
+            assert_eq!(&std::fs::read(&pins)?, expected);
+        } else {
+            assert_eq!(event["type"], "ready");
+            verified = Some(std::fs::read(&pins)?);
+            socket.close(None).await?;
+        }
+        server.state.bastion.drain().await;
+        forward.abort();
+    }
+    assert_eq!(original.shell_count(), 1);
+    assert_eq!(replacement.shell_count(), 0);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn terminal_rechecks_the_login_after_a_delayed_handshake() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let _guard = db::override_test_db_path(root.path().join("rauto.db"));
@@ -1139,22 +1327,6 @@ async fn terminal_rechecks_the_login_after_a_delayed_handshake() -> anyhow::Resu
     let device = FakeSshDevice::spawn(DevicePersona::builtin("cisco_ios")?).await?;
     let relay = TcpListener::bind("127.0.0.1:0").await?;
     let addr = relay.local_addr()?;
-    let fixture = InteractiveConnection::connect(
-        SshEndpoint {
-            user: DEFAULT_USERNAME.into(),
-            host: device.addr().ip().to_string(),
-            port: device.port(),
-        },
-        KnownHosts::new(root.path().join("fixture_hosts")),
-        Default::default(),
-    )
-    .await?;
-    let identity = fixture.host_identity();
-    std::fs::write(
-        root.path().join("bastion_known_hosts"),
-        format!("{addr} {} {}\n", identity.algorithm, identity.fingerprint),
-    )?;
-    drop(fixture);
     let credential = db::device_credential_store::create(&DeviceCredentialInput {
         name: "login".into(),
         username: DEFAULT_USERNAME.into(),
@@ -1183,6 +1355,7 @@ async fn terminal_rechecks_the_login_after_a_delayed_handshake() -> anyhow::Resu
         });
         let error = control(&mut socket).await?;
         assert_eq!(error["code"], "snapshot_changed");
+        assert!(!root.path().join("bastion_known_hosts").exists());
         timeout(WAIT, forward).await???;
     }
     server.stop().await;

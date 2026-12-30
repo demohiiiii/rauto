@@ -346,8 +346,16 @@ pub struct WebArgs {
     )]
     pub allow_credential_secret_export: bool,
 
-    #[arg(long, env = "RAUTO_ENABLE_TERMINAL_PROXY", value_parser = clap::builder::BoolishValueParser::new(), help = "Allow Web managers to open SSH terminals on pinned inventory devices")]
+    #[arg(long, env = "RAUTO_ENABLE_TERMINAL_PROXY", value_parser = clap::builder::BoolishValueParser::new(), help = "Allow managed SSH terminals (trust and pin host keys on first use by default)")]
     pub enable_terminal_proxy: bool,
+
+    #[arg(
+        long,
+        env = "RAUTO_BASTION_STRICT_HOST_KEY",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = "Require a preconfigured bastion_known_hosts entry for managed SSH terminals"
+    )]
+    pub bastion_strict_host_key: bool,
 
     #[arg(
         long,

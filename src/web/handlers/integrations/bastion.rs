@@ -291,7 +291,13 @@ impl Session {
     ) -> &'static str {
         let idle = Duration::from_secs(state.bastion.options.proxy_idle_timeout_secs.get().into());
         let connect_deadline = Instant::now() + idle;
-        let connecting = Upstream::connect(&self.target, &self.mode, state.defaults.ssh_security);
+        let connecting = Upstream::connect(
+            &self.target,
+            &self.mode,
+            state.defaults.ssh_security,
+            state.bastion.options.host_key_policy,
+            &self.trace_id,
+        );
         tokio::pin!(connecting);
         let connected = loop {
             tokio::select! {

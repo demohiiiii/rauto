@@ -58,7 +58,7 @@ mod agent;
 #[cfg(feature = "server")]
 mod web;
 #[cfg(feature = "server")]
-pub use application::bastion::BastionOptions;
+pub use application::bastion::{BastionOptions, HostKeyPolicy};
 #[cfg(feature = "server")]
 pub use interfaces::grpc::{IntegrationGrpcConfig, IntegrationGrpcConfigError};
 #[cfg(feature = "server")]

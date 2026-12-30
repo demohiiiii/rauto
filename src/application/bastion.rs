@@ -3,16 +3,28 @@ use crate::infrastructure::db::{
     self, device_credential_store,
     inventory_catalog::{self, BastionTarget},
 };
+use rneter::error::ConnectError;
 use rneter::session::SshAuthMethod;
 use rneter::session::interactive::{
-    HostKeyStatus, InteractiveAlgorithms, InteractiveConnection, InteractiveOptions,
-    InteractiveShell, KeyAuthOutcome, KnownHosts, PtySize, SshEndpoint,
+    HostKeyAcceptance, HostKeyStatus, InteractiveAlgorithms, InteractiveConnection,
+    InteractiveOptions, InteractiveShell, KeyAuthOutcome, KnownHosts, PtySize, SshEndpoint,
 };
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Host key verification for managed SSH terminals. Both policies reject changed keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostKeyPolicy {
+    /// Pin unknown keys before login. The first connection must use a trusted network.
+    #[default]
+    TrustOnFirstUse,
+    /// Require the operator to preconfigure a matching fingerprint in `bastion_known_hosts`.
+    Strict,
+}
 
 /// Proxy capabilities for Web managers. Both modes are disabled by default.
 /// Use a trusted transport and restrict outbound access to managed devices.
@@ -21,6 +33,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub struct BastionOptions {
     /// Open SSH terminals using server credentials and pinned host keys.
     pub enable_terminal_proxy: bool,
+    /// Applies to isolated and shared terminals, not TCP tunnels. Defaults to first-use trust.
+    pub host_key_policy: HostKeyPolicy,
     pub enable_shared_terminal_session: bool,
     pub shared_session_detach_grace_secs: u32,
     /// Forward raw TCP to enabled inventory endpoints. Clients verify host keys.
@@ -37,6 +51,7 @@ impl Default for BastionOptions {
     fn default() -> Self {
         Self {
             enable_terminal_proxy: false,
+            host_key_policy: HostKeyPolicy::default(),
             enable_shared_terminal_session: false,
             shared_session_detach_grace_secs: 30,
             enable_connection_tunnel: false,
@@ -149,6 +164,8 @@ impl Upstream {
         target: &BastionTarget,
         mode: &Mode,
         default_security: Option<SshSecurityProfile>,
+        host_key_policy: HostKeyPolicy,
+        trace_id: &str,
     ) -> Result<Self, Failure> {
         let timeout = Duration::from_secs(target.timeout.unwrap_or(60).min(300));
         tokio::time::timeout(timeout, async {
@@ -163,9 +180,15 @@ impl Upstream {
                 }
                 Mode::Terminal { term, size } => {
                     let login = target.login.as_ref().ok_or(Failure::Credentials)?;
-                    let mut ssh =
-                        verified_transport(target, &login.username, timeout, default_security)
-                            .await?;
+                    let mut ssh = terminal_transport(
+                        target,
+                        &login.username,
+                        timeout,
+                        default_security,
+                        trace_id,
+                    )
+                    .await?;
+                    verify_host_key(&mut ssh, target, mode, host_key_policy, trace_id).await?;
                     let auth = device_credential_store::terminal_auth(login)
                         .await
                         .map_err(|_| Failure::Credentials)?
@@ -192,11 +215,12 @@ impl Upstream {
     }
 }
 
-async fn verified_transport(
+async fn terminal_transport(
     target: &BastionTarget,
     username: &str,
     timeout: Duration,
     default_security: Option<SshSecurityProfile>,
+    trace_id: &str,
 ) -> Result<InteractiveConnection, Failure> {
     let algorithms = match target.security.or(default_security).unwrap_or_default() {
         SshSecurityProfile::Secure => return Err(Failure::SecurityProfile),
@@ -216,17 +240,75 @@ async fn verified_transport(
         connect_timeout: timeout,
         ..Default::default()
     };
-    let ssh = InteractiveConnection::connect(endpoint, store, options)
+    InteractiveConnection::connect(endpoint, store, options)
         .await
         .map_err(|error| match error {
-            rneter::error::ConnectError::HostKeyChanged { .. }
-            | rneter::error::ConnectError::HostKeyStore { .. } => Failure::HostKey,
+            ConnectError::HostKeyChanged { .. } | ConnectError::HostKeyStore { .. } => {
+                host_key_failure(target, trace_id, "verify", error)
+            }
             _ => Failure::Unreachable,
-        })?;
-    if ssh.host_identity().status != HostKeyStatus::Known {
+        })
+}
+
+fn host_key_failure(
+    target: &BastionTarget,
+    trace_id: &str,
+    stage: &str,
+    error: ConnectError,
+) -> Failure {
+    match error {
+        ConnectError::HostKeyChanged { .. } => tracing::warn!(
+            action = "host_key_changed", trace_id, connection_id = %target.id,
+            host = %target.host, port = target.port, stage, "bastion host key rejected"
+        ),
+        ConnectError::HostKeyStore { source, .. } => tracing::warn!(
+            action = "host_key_store_failed", trace_id, connection_id = %target.id,
+            stage, error_kind = ?source.kind(), "bastion host key store unavailable"
+        ),
+        _ => tracing::warn!(action = "host_key_accept_failed", trace_id,
+            connection_id = %target.id, stage, "bastion host key acceptance failed"),
+    }
+    Failure::HostKey
+}
+
+async fn verify_host_key(
+    ssh: &mut InteractiveConnection,
+    target: &BastionTarget,
+    mode: &Mode,
+    policy: HostKeyPolicy,
+    trace_id: &str,
+) -> Result<(), Failure> {
+    if ssh.host_identity().status == HostKeyStatus::Known {
+        return Ok(());
+    }
+    if policy == HostKeyPolicy::Strict {
+        tracing::warn!(action = "host_key_missing", trace_id, connection_id = %target.id,
+            "bastion strict policy requires a trusted key");
         return Err(Failure::HostKey);
     }
-    Ok(ssh)
+    mode.ensure_current(target).await?;
+    let pending = ssh
+        .prepare_host_key_acceptance()
+        .await
+        .map_err(|error| host_key_failure(target, trace_id, "prepare", error))?;
+    mode.ensure_current(target).await?;
+    let commit = || {
+        pending
+            .commit()
+            .map_err(|error| host_key_failure(target, trace_id, "commit", error))
+    };
+    let accepted = match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(commit),
+        _ => commit(),
+    }?;
+    if accepted == HostKeyAcceptance::Pinned {
+        let identity = ssh.host_identity();
+        tracing::info!(action = "host_key_tofu_pinned", trace_id, connection_id = %target.id,
+            host = %target.host, port = target.port,
+            algorithm = %identity.algorithm, fingerprint = %identity.fingerprint,
+            "bastion host key pinned");
+    }
+    Ok(())
 }
 
 async fn authenticate(ssh: &mut InteractiveConnection, auth: SshAuthMethod) -> Result<(), Failure> {
@@ -256,4 +338,75 @@ async fn authenticate(ssh: &mut InteractiveConnection, auth: SshAuthMethod) -> R
         return Err(Failure::Authentication);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rneter::testkit::{DevicePersona, FakeSshDevice};
+
+    #[tokio::test]
+    async fn first_use_rechecks_inventory_after_lock_wait_and_drops_cancelled_writes()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let _guard = db::override_test_db_path(root.path().join("rauto.db"));
+        db::init().await?;
+        let device = FakeSshDevice::spawn(DevicePersona::builtin("cisco_ios")?).await?;
+        sqlx::query("INSERT INTO connections(name,host,port,created_at_ms,updated_at_ms) VALUES ('edge','127.0.0.1',?,1,1)")
+            .bind(device.port()).execute(db::pool()).await?;
+        let id: String =
+            sqlx::query_scalar("SELECT connection_id FROM connections WHERE name='edge'")
+                .fetch_one(db::pool())
+                .await?;
+        let mode = Mode::Terminal {
+            term: "xterm".into(),
+            size: PtySize {
+                cols: 80,
+                rows: 24,
+                width: 0,
+                height: 0,
+            },
+        };
+        let target = mode.target(&id).await?.unwrap();
+        let pins = root.path().join("bastion_known_hosts");
+        let mut ssh = InteractiveConnection::connect(
+            SshEndpoint {
+                host: target.host.clone(),
+                port: target.port,
+                user: device.persona().username.clone(),
+            },
+            KnownHosts::new(&pins),
+            InteractiveOptions::default(),
+        )
+        .await?;
+        let lock = std::fs::File::create_new(&pins)?;
+        lock.lock()?;
+        let policy = HostKeyPolicy::TrustOnFirstUse;
+        let wait = Duration::from_millis(80);
+        assert!(
+            tokio::time::timeout(
+                wait,
+                verify_host_key(&mut ssh, &target, &mode, policy, "trace_cancelled")
+            )
+            .await
+            .is_err()
+        );
+        {
+            let pending = verify_host_key(&mut ssh, &target, &mode, policy, "trace_disabled");
+            tokio::pin!(pending);
+            assert!(tokio::time::timeout(wait, &mut pending).await.is_err());
+            sqlx::query("UPDATE connections SET enabled=0")
+                .execute(db::pool())
+                .await?;
+            drop(lock);
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), pending).await?,
+                Err(Failure::Changed)
+            ));
+        }
+        assert_eq!(ssh.host_identity().status, HostKeyStatus::FirstUse);
+        assert!(std::fs::read(pins)?.is_empty());
+        db::close_test_db(&db::db_path()).await;
+        Ok(())
+    }
 }

@@ -108,6 +108,7 @@ fn option_order(path: &[&str], id: &str) -> (OptionSection, usize) {
                 "port",
                 "allow_credential_secret_export",
                 "enable_terminal_proxy",
+                "bastion_strict_host_key",
                 "enable_shared_terminal_session",
                 "shared_session_detach_grace_secs",
                 "enable_connection_tunnel",
@@ -1006,6 +1007,28 @@ mod tests {
                 "{args:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn bastion_strict_host_key_is_a_web_service_option() {
+        for service in service_commands().filter(|service| *service != "agent") {
+            let cli = Cli::try_parse_from([
+                "rauto",
+                service,
+                "--enable-terminal-proxy",
+                "--bastion-strict-host-key",
+            ])
+            .unwrap();
+            let args = match cli.command {
+                Commands::Serve(args) => args,
+                #[cfg(feature = "web")]
+                Commands::Web(args) => args,
+                _ => unreachable!(),
+            };
+            assert!(args.enable_terminal_proxy && args.bastion_strict_host_key);
+        }
+        assert!(Cli::try_parse_from(["rauto", "exec", "id", "--bastion-strict-host-key"]).is_err());
     }
 
     #[test]
