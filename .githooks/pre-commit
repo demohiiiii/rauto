@@ -1,13 +1,12 @@
 #!/bin/sh
 set -eu
 
-npm run format
-
-if ! git diff --quiet; then
-  echo "Formatting changed files. Review and stage the changes, then commit again."
+if ! command -v npm >/dev/null 2>&1; then
+  echo "pre-commit: npm is required to run repository checks." >&2
   exit 1
 fi
 
+npm run format:check
 npm run clippy
-
 npm run test
+git diff --check

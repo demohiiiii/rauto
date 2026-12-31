@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+message_file=$1
+subject=$(awk 'NF && substr($0, 1, 1) != "#" { print; exit }' "$message_file")
+
+if ! printf '%s\n' "$subject" | grep -Eq '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]*\))?!?: .+'; then
+  echo "commit-msg: use a Conventional Commit subject, for example 'fix: handle prompt state'." >&2
+  exit 1
+fi
+
+if ! awk '
+/^## Changes[[:space:]]*$/ { in_changes = 1; next }
+in_changes && /^[[:space:]]*-[[:space:]]+[^[:space:]]/ { found_change = 1 }
+END { exit (in_changes && found_change) ? 0 : 1 }
+' "$message_file"; then
+  echo "commit-msg: add a '## Changes' section with at least one bullet." >&2
+  exit 1
+fi

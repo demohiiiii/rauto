@@ -116,7 +116,7 @@ rand = { version = "0.10.3", optional = true }
 ratatui = { version = "0.30.2", optional = true }
 regex = { version = "1.13.1", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
-rneter = "0.6.0"
+rneter = { git = "https://github.com/demohiiiii/rneter.git", rev = "38987d6b1d954e18124573f88b8ad826928b10a9" }
 rpassword = { version = "7.5.4", optional = true }
 rust-embed = { version = "8.12.0", features = ["compression"], optional = true }
 rust_xlsxwriter = { version = "0.99.1", optional = true }
@@ -159,5 +159,5 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tokio-tungstenite = "0.29"
 tokio = { version = "1.53.1", features = ["macros", "rt", "time"] }
 toml = "1.1.6"
-rneter = { version = "0.6.0", features = ["testkit"] }
+rneter = { git = "https://github.com/demohiiiii/rneter.git", rev = "38987d6b1d954e18124573f88b8ad826928b10a9", features = ["testkit"] }
 tower = { version = "0.5.3", features = ["util"] }
