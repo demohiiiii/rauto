@@ -7,12 +7,12 @@ use std::collections::{BTreeSet, HashSet};
 /// undeclared_variables omits slice operands and several block expressions.
 pub(super) fn undeclared_variables(source: &str) -> Result<BTreeSet<String>, Error> {
     let template = parse(source, "<string>", Default::default(), Default::default())?;
-    let mut scanner = VariableScanner {
-        names: BTreeSet::new(),
-        scopes: vec![HashSet::from(["self".to_string()])],
-    };
-    scanner.statement(&template);
-    Ok(scanner.names)
+    let mut names = BTreeSet::new();
+    VariableScanner::new(&mut |path, _, _, _| {
+        names.insert(path.into_dotted());
+    })
+    .statement(&template);
+    Ok(names)
 }
 
 /// Scans only the branches that can be reached with the supplied context.
@@ -29,20 +29,86 @@ where
     F: Fn(&str) -> Option<Value>,
 {
     let template = parse(source, "<string>", Default::default(), Default::default())?;
-    let mut scanner = VariableScanner {
-        names: BTreeSet::new(),
-        scopes: vec![HashSet::from(["self".to_string()])],
-    };
-    scanner.active_statement(&template, source, &evaluate);
-    Ok(scanner.names)
+    let mut names = BTreeSet::new();
+    VariableScanner::new(&mut |path, _, _, _| {
+        names.insert(path.into_dotted());
+    })
+    .active_statement(&template, source, &evaluate);
+    Ok(names)
 }
 
-struct VariableScanner {
-    names: BTreeSet<String>,
+pub(crate) struct VariablePath {
+    pub root: String,
+    pub segments: Vec<String>,
+}
+
+impl VariablePath {
+    fn into_dotted(mut self) -> String {
+        for segment in self.segments {
+            self.root.push('.');
+            self.root.push_str(&segment);
+        }
+        self.root
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hint {
+    Condition,
+    Text,
+    #[cfg(feature = "server")]
+    Boolean,
+    #[cfg(feature = "server")]
+    MultilineMode,
+    Integer,
+    Json,
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn inspect_variables(
+    source: &str,
+    hint: Hint,
+    bare: bool,
+    mut visit: impl FnMut(VariablePath, Hint, bool),
+) -> Result<(), Error> {
+    let mut uses = Vec::new();
+    let mut record = |path, kind, optional, offset| uses.push((offset, path, kind, optional));
+    let mut scanner = VariableScanner::new(&mut record);
+    if bare {
+        scanner.expression_with_hint(&minijinja::machinery::parse_expr(source)?, hint, false);
+    } else {
+        let template = parse(source, "<string>", Default::default(), Default::default())?;
+        if let ast::Stmt::Template(root) = &template
+            && let mut nodes = root.children.iter().filter(
+                |node| !matches!(node, ast::Stmt::EmitRaw(raw) if raw.raw.trim().is_empty()),
+            )
+            && let (Some(ast::Stmt::EmitExpr(emit)), None) = (nodes.next(), nodes.next())
+        {
+            scanner.expression_with_hint(&emit.expr, hint, false);
+        } else {
+            scanner.statement(&template);
+        }
+    }
+    uses.sort_by_key(|entry| entry.0);
+    for (_, path, kind, optional) in uses {
+        visit(path, kind, optional);
+    }
+    Ok(())
+}
+
+struct VariableScanner<'a> {
+    visit: &'a mut dyn FnMut(VariablePath, Hint, bool, u32),
     scopes: Vec<HashSet<String>>,
 }
 
-impl VariableScanner {
+impl<'a> VariableScanner<'a> {
+    fn new(visit: &'a mut dyn FnMut(VariablePath, Hint, bool, u32)) -> Self {
+        Self {
+            visit,
+            scopes: vec![HashSet::from(["self".to_string()])],
+        }
+    }
+
     fn is_local(&self, name: &str) -> bool {
         self.scopes.iter().rev().any(|scope| scope.contains(name))
     }
@@ -82,40 +148,57 @@ impl VariableScanner {
         }
     }
 
-    fn arguments(&mut self, args: &[ast::CallArg<'_>]) {
+    fn arguments(&mut self, args: &[ast::CallArg<'_>], hint: Hint) {
         for arg in args {
             let (ast::CallArg::Pos(expr)
             | ast::CallArg::Kwarg(_, expr)
             | ast::CallArg::PosSplat(expr)
             | ast::CallArg::KwargSplat(expr)) = arg;
-            self.expression(expr);
+            self.expression_with_hint(expr, hint, false);
         }
     }
 
     fn call(&mut self, call: &ast::Call<'_>) {
         self.expression(&call.expr);
-        self.arguments(&call.args);
+        let range = matches!(&call.expr, ast::Expr::Var(var) if var.id == "range" && !self.is_local(var.id));
+        self.arguments(&call.args, if range { Hint::Integer } else { Hint::Text });
     }
 
     fn expression(&mut self, expression: &ast::Expr<'_>) {
+        self.expression_with_hint(expression, Hint::Text, false);
+    }
+
+    fn expression_with_hint(&mut self, expression: &ast::Expr<'_>, hint: Hint, optional: bool) {
         if let Some(path) = attribute_path(expression) {
-            if !self.is_local(path.split('.').next().unwrap_or(&path)) {
-                self.names.insert(path);
+            if !self.is_local(&path.root) {
+                (self.visit)(path, hint, optional, expression.span().start_offset);
             }
             return;
         }
         match expression {
             ast::Expr::Var(_) | ast::Expr::Const(_) => {}
             ast::Expr::Slice(slice) => {
-                self.expression(&slice.expr);
+                self.expression_with_hint(&slice.expr, Hint::Json, false);
                 self.optional_expression(&slice.start);
                 self.optional_expression(&slice.stop);
                 self.optional_expression(&slice.step);
             }
-            ast::Expr::UnaryOp(unary) => self.expression(&unary.expr),
+            ast::Expr::UnaryOp(unary) => {
+                let kind = match unary.op {
+                    ast::UnaryOpKind::Not => Hint::Condition,
+                    ast::UnaryOpKind::Neg => Hint::Integer,
+                };
+                self.expression_with_hint(&unary.expr, kind, false);
+            }
             ast::Expr::BinOp(binary) => {
-                self.expression(&binary.left);
-                self.expression(&binary.right);
+                let kind = match binary.op {
+                    ast::BinOpKind::ScAnd | ast::BinOpKind::ScOr if hint == Hint::Condition => {
+                        Hint::Condition
+                    }
+                    _ => Hint::Text,
+                };
+                self.expression_with_hint(&binary.left, kind, false);
+                self.expression_with_hint(&binary.right, kind, false);
             }
             ast::Expr::Compare(comparison) => {
                 self.expression(&comparison.expr);
@@ -124,21 +207,39 @@ impl VariableScanner {
                 }
             }
             ast::Expr::IfExpr(conditional) => {
-                self.expression(&conditional.test_expr);
-                self.expression(&conditional.true_expr);
-                self.optional_expression(&conditional.false_expr);
+                self.expression_with_hint(&conditional.test_expr, Hint::Condition, false);
+                self.expression_with_hint(&conditional.true_expr, hint, false);
+                if let Some(otherwise) = &conditional.false_expr {
+                    self.expression_with_hint(otherwise, hint, false);
+                }
             }
             ast::Expr::Filter(filter) => {
-                self.optional_expression(&filter.expr);
-                self.arguments(&filter.args);
+                let default = filter.name == "default";
+                if let Some(input) = &filter.expr {
+                    let input_hint = match filter.name {
+                        "default" => hint,
+                        "length" | "count" | "list" | "join" | "items" | "dictsort" | "sort"
+                        | "first" | "last" | "map" | "select" | "selectattr" | "reject"
+                        | "rejectattr" | "unique" | "sum" | "batch" | "slice" | "groupby"
+                        | "reverse" | "tojson" => Hint::Json,
+                        _ => Hint::Text,
+                    };
+                    self.expression_with_hint(input, input_hint, default);
+                }
+                if default && let Some((fallback, rest)) = filter.args.split_first() {
+                    self.arguments(std::slice::from_ref(fallback), hint);
+                    self.arguments(rest, Hint::Condition);
+                } else {
+                    self.arguments(&filter.args, Hint::Text);
+                }
             }
             ast::Expr::Test(test) => {
                 self.expression(&test.expr);
-                self.arguments(&test.args);
+                self.arguments(&test.args, Hint::Text);
             }
-            ast::Expr::GetAttr(attr) => self.expression(&attr.expr),
+            ast::Expr::GetAttr(attr) => self.expression_with_hint(&attr.expr, Hint::Json, false),
             ast::Expr::GetItem(item) => {
-                self.expression(&item.expr);
+                self.expression_with_hint(&item.expr, Hint::Json, false);
                 self.expression(&item.subscript_expr);
             }
             ast::Expr::Call(call) => self.call(call),
@@ -174,17 +275,19 @@ impl VariableScanner {
             ast::Stmt::EmitExpr(emit) => self.expression(&emit.expr),
             ast::Stmt::EmitRaw(_) => {}
             ast::Stmt::ForLoop(loop_stmt) => {
-                self.expression(&loop_stmt.iter);
+                self.expression_with_hint(&loop_stmt.iter, Hint::Json, false);
                 self.scopes.push(HashSet::new());
                 self.bind("loop");
                 self.assign(&loop_stmt.target);
-                self.optional_expression(&loop_stmt.filter_expr);
+                if let Some(filter) = &loop_stmt.filter_expr {
+                    self.expression_with_hint(filter, Hint::Condition, false);
+                }
                 self.body(&loop_stmt.body);
                 self.scopes.pop();
                 self.scoped_body(&loop_stmt.else_body);
             }
             ast::Stmt::IfCond(conditional) => {
-                self.expression(&conditional.expr);
+                self.expression_with_hint(&conditional.expr, Hint::Condition, false);
                 // An if statement does not introduce a scope. Only assignments
                 // made in both branches are guaranteed to exist afterwards.
                 let before = self.scopes.clone();
@@ -276,8 +379,8 @@ impl VariableScanner {
         F: Fn(&str) -> Option<Value>,
     {
         if let Some(path) = attribute_path(expression) {
-            if !optional && !self.is_local(path.split('.').next().unwrap_or(&path)) {
-                self.names.insert(path);
+            if !optional && !self.is_local(&path.root) {
+                (self.visit)(path, Hint::Text, false, expression.span().start_offset);
             }
             return;
         }
@@ -499,15 +602,26 @@ impl JsonValueTruthiness for Value {
     }
 }
 
-fn attribute_path(expression: &ast::Expr<'_>) -> Option<String> {
-    match expression {
-        ast::Expr::Var(var) => Some(var.id.to_string()),
-        ast::Expr::GetAttr(attr) => Some(format!("{}.{}", attribute_path(&attr.expr)?, attr.name)),
-        ast::Expr::GetItem(item) => {
-            let key = item.subscript_expr.as_const()?;
-            let key = key.as_str()?;
-            Some(format!("{}.{}", attribute_path(&item.expr)?, key))
+fn attribute_path(mut expression: &ast::Expr<'_>) -> Option<VariablePath> {
+    let mut segments = Vec::new();
+    loop {
+        match expression {
+            ast::Expr::Var(var) => {
+                segments.reverse();
+                return Some(VariablePath {
+                    root: var.id.to_owned(),
+                    segments,
+                });
+            }
+            ast::Expr::GetAttr(attr) => {
+                segments.push(attr.name.to_owned());
+                expression = &attr.expr;
+            }
+            ast::Expr::GetItem(item) => {
+                segments.push(item.subscript_expr.as_const()?.as_str()?.to_owned());
+                expression = &item.expr;
+            }
+            _ => return None,
         }
-        _ => None,
     }
 }

@@ -6,6 +6,21 @@ use rneter::session::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+#[cfg(any(test, feature = "server"))]
+pub(crate) const IMPLICIT_RUNTIME_VAR_NAMES: &[&str] = &[
+    "connection_name",
+    "default_mode",
+    "device_profile",
+    "enable_password",
+    "host",
+    "linux_shell_flavor",
+    "name",
+    "password",
+    "port",
+    "ssh_security",
+    "username",
+];
+
 const CISCO_LIKE_COPY_TEMPLATE_TOML: &str =
     include_str!("../../../templates/examples/cisco-like-interactive.toml");
 

@@ -1528,6 +1528,22 @@ and rendering template variables before execution:
 - `tx workflow templates`: `/api/tx-workflow-templates`
 - `orchestration templates`: `/api/orchestration-templates`
 
+For each of these paths, `GET {path}/{name}` returns `name`, `content` and
+`vars_schema`. To inspect an unsaved draft, send `POST {path}/inspect` with
+`{"content":"{\"fail_fast\":\"{{ vars.stop }}\"}"}`. The response contains
+`vars_schema` only, with `stop` inferred as a required `boolean`. Inspection
+uses the same Web permissions as template access and never saves or executes the draft.
+
+Fields follow first use in the JSON source. The scanner includes bare loop and
+choice expressions, but excludes local bindings, implicit connection fields and
+the contents of referenced templates. Use `vars.host` to request explicit input.
+`vars['site.name']` requests one literal key, while `vars.site.name` requests a
+JSON object named `site`. A `default` on a nested field does not make the parent
+optional. Only inputs protected by `default` at every use are optional. Types are hints:
+send actual JSON values (for example, an array or integer for loop iterations).
+No inputs yields `[]`. Saved templates with invalid syntax remain readable with
+`vars_schema: []`; use `/inspect` for an HTTP 400 diagnostic.
+
 Execution APIs support template-based inputs (inline JSON / saved template name / template content):
 
 - `POST /api/tx/workflow`:

@@ -51,6 +51,7 @@ required-features = ["web", "agent"]
 [features]
 default = ["cli", "web", "agent"]
 cli = [
+    "dep:indexmap",
     "tokio/full", "dep:aes-gcm", "dep:base64", "dep:calamine", "dep:chrono",
     "dep:chrono-tz", "dep:cron", "dep:csv", "dep:dirs", "dep:flate2",
     "dep:futures-util", "dep:hostname", "dep:ipnet", "dep:keyring-core", "dep:log",
@@ -63,6 +64,7 @@ cli = [
     "dep:ratatui", "dep:rpassword", "dep:tracing-log", "dep:tracing-subscriber",
 ]
 server = [
+    "dep:indexmap",
     "nix/fs", "futures-util/sink",
     "tokio/full", "dep:aes-gcm", "dep:base64", "dep:calamine", "dep:chrono",
     "dep:chrono-tz", "dep:cron", "dep:csv", "dep:dirs", "dep:flate2",
@@ -101,6 +103,7 @@ futures-util = { version = "0.3.34", optional = true }
 hex = { version = "0.4.3", optional = true }
 hmac = { version = "0.13", optional = true }
 hostname = { version = "0.4.2", optional = true }
+indexmap = { version = "2", features = ["serde"], optional = true }
 indicatif = { version = "0.18.6", optional = true }
 ipnet = { version = "2.12.2", optional = true }
 keyring-core = { version = "1", optional = true }
@@ -113,7 +116,7 @@ rand = { version = "0.10.3", optional = true }
 ratatui = { version = "0.30.2", optional = true }
 regex = { version = "1.13.1", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
-rneter = { git = "https://github.com/demohiiiii/rneter.git", rev = "6371d60a093fe25339520ea54c04f6c8d47215e0" }
+rneter = "0.6.0"
 rpassword = { version = "7.5.4", optional = true }
 rust-embed = { version = "8.12.0", features = ["compression"], optional = true }
 rust_xlsxwriter = { version = "0.99.1", optional = true }
@@ -156,5 +159,5 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tokio-tungstenite = "0.29"
 tokio = { version = "1.53.1", features = ["macros", "rt", "time"] }
 toml = "1.1.6"
-rneter = { git = "https://github.com/demohiiiii/rneter.git", rev = "6371d60a093fe25339520ea54c04f6c8d47215e0", features = ["testkit"] }
+rneter = { version = "0.6.0", features = ["testkit"] }
 tower = { version = "0.5.3", features = ["util"] }

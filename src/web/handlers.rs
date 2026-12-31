@@ -101,9 +101,9 @@ pub use json_templates::{
     create_orchestration_template, create_tx_block_template, create_tx_workflow_template,
     delete_orchestration_template, delete_tx_block_template, delete_tx_workflow_template,
     get_orchestration_template, get_tx_block_template, get_tx_workflow_template,
-    list_orchestration_templates, list_tx_block_templates, list_tx_workflow_templates,
-    preview_tx_workflow_template, update_orchestration_template, update_tx_block_template,
-    update_tx_workflow_template,
+    inspect_json_template, list_orchestration_templates, list_tx_block_templates,
+    list_tx_workflow_templates, preview_tx_workflow_template, update_orchestration_template,
+    update_tx_block_template, update_tx_workflow_template,
 };
 pub use maintenance::{
     add_blacklist_pattern, check_blacklist_command, create_backup, delete_blacklist_pattern,

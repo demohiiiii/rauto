@@ -137,6 +137,7 @@ import type {
 import type {
   InteractiveTemplateDetail,
   CommandTemplateInspection,
+  JsonTemplatePath,
   CustomShowObjectApiRow,
   TemplateResourceApiMeta,
   TemplateResourceDetail as TemplateRecord,
@@ -940,6 +941,13 @@ export function inspectCommandTemplate(
   content: string,
 ): Promise<CommandTemplateInspection> {
   return apiRequest("POST", "/api/templates/inspect", { content });
+}
+
+export function inspectJsonTemplate(
+  basePath: JsonTemplatePath,
+  content: string,
+): Promise<CommandTemplateInspection> {
+  return apiRequest("POST", `${basePath}/inspect`, { content });
 }
 
 export function getInteractiveTemplate(

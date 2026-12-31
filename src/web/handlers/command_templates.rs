@@ -1,6 +1,6 @@
 use crate::application::storage;
 use crate::config::content_store::Content;
-use crate::config::interactive_vars::inline_runtime_var_names;
+use crate::domain::template::schema::command_inputs;
 use crate::web::error::ApiError;
 use crate::web::models::{
     CommandTemplateInspection, CreateTemplateRequest, InspectCommandTemplateRequest,
@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 fn inspect_command_template_content(content: &str) -> Result<CommandTemplateInspection, ApiError> {
     Ok(CommandTemplateInspection {
-        vars_schema: inline_runtime_var_names(content)
+        vars_schema: command_inputs(content)
             .map_err(|error| ApiError::bad_request(error.to_string()))?
             .into_iter()
-            .map(|name| InteractiveTemplateVarField::inferred(name, false))
+            .map(InteractiveTemplateVarField::from)
             .collect(),
     })
 }
@@ -140,6 +140,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["description", "enabled", "iface", "vlans"]
         );
+        assert_eq!(detail.vars_schema[1].kind, "boolean");
+        assert_eq!(detail.vars_schema[3].kind, "json");
+    }
+
+    #[test]
+    fn command_inspection_preserves_literal_keys_and_unbound_loop() {
+        let detail = inspect_command_template_content(
+            "{% for row in rows %}{{ loop.index }} {{ row }}{% endfor %} {{ loop }} {{ vars['region.token'] }}",
+        ).unwrap();
+        assert_eq!(
+            detail
+                .vars_schema
+                .iter()
+                .map(|field| (field.name.as_str(), field.kind.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("loop", "string"),
+                ("region.token", "secret"),
+                ("rows", "json")
+            ]
+        );
+    }
+
+    #[test]
+    fn command_inspection_recognizes_range_and_optional_inputs() {
+        let detail = inspect_command_template_content(
+            "{% for i in range(count | default(1)) %}{{ value | default('') }} {{ value }}{% endfor %}",
+        ).unwrap();
+        assert_eq!(detail.vars_schema.len(), 2);
+        assert_eq!(detail.vars_schema[0].kind, "integer");
+        assert!(!detail.vars_schema[0].required);
+        assert!(detail.vars_schema[1].required);
     }
 
     #[test]

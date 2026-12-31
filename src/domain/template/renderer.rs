@@ -193,7 +193,7 @@ impl Default for Renderer<'static> {
     }
 }
 
-fn strict_environment<'source>() -> Environment<'source> {
+pub(crate) fn strict_environment<'source>() -> Environment<'source> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
     // Keep existing command and JSON-template scalar spelling after MiniJinja's

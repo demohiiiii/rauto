@@ -703,7 +703,7 @@ impl AgentTaskService for AgentTaskGrpcService {
                 .await
                 .map_err(api_error_to_status)?;
 
-        Ok(Response::new(map_template_detail(response)))
+        Ok(Response::new(map_template_detail(response.template)))
     }
 
     async fn create_tx_block_template(
@@ -784,7 +784,7 @@ impl AgentTaskService for AgentTaskGrpcService {
         .await
         .map_err(api_error_to_status)?;
 
-        Ok(Response::new(map_template_detail(response)))
+        Ok(Response::new(map_template_detail(response.template)))
     }
 
     async fn create_tx_workflow_template(
@@ -865,7 +865,7 @@ impl AgentTaskService for AgentTaskGrpcService {
         .await
         .map_err(api_error_to_status)?;
 
-        Ok(Response::new(map_template_detail(response)))
+        Ok(Response::new(map_template_detail(response.template)))
     }
 
     async fn create_orchestration_template(

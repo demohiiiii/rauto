@@ -218,6 +218,105 @@ test("command edits refresh inferred variables through backend inspection", asyn
   );
 });
 
+test("JSON templates use saved schemas and ignore stale draft inspections", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let release!: () => void;
+  const stale = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: string[] = [];
+  const workspace = createContentTemplateWorkspace({
+    api: {
+      listTemplateResource: async () => [resourceMeta("saved")],
+      getTemplateResource: async (base) => ({
+        name: "saved",
+        content: "{}",
+        vars_schema: base.includes("block") ? [] : [variableField("saved")],
+      }),
+      inspectJsonTemplate: async (base, content) => {
+        calls.push(base);
+        if (content === "old") {
+          await stale;
+          return { vars_schema: [variableField("stale")] };
+        }
+        if (content === "broken") throw new Error("invalid expression");
+        return { vars_schema: [variableField("latest")] };
+      },
+    },
+  });
+  for (const kind of ["tx-workflow", "tx-block", "orchestration"] as const) {
+    await workspace.activate(kind);
+    assert.deepEqual(
+      get(workspace.stateStore).varsSchema,
+      kind === "tx-block" ? [] : [variableField("saved")],
+    );
+  }
+  assert.deepEqual(calls, []);
+  workspace.setContent("old");
+  context.mock.timers.tick(300);
+  workspace.setContent("broken");
+  context.mock.timers.tick(300);
+  await Promise.resolve();
+  assert.equal(get(workspace.stateStore).errorMessage, "invalid expression");
+  assert.deepEqual(get(workspace.stateStore).varsSchema, []);
+  workspace.setContent("{}");
+  context.mock.timers.tick(300);
+  await Promise.resolve();
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(get(workspace.stateStore).errorMessage, "");
+  assert.deepEqual(get(workspace.stateStore).varsSchema, [
+    variableField("latest"),
+  ]);
+  assert.deepEqual(calls, Array(3).fill("/api/orchestration-templates"));
+});
+
+test("switching JSON templates invalidates draft errors before the next detail arrives", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let finishInspection!: () => void;
+  const pendingInspection = new Promise<void>((resolve) => {
+    finishInspection = resolve;
+  });
+  let finishDetail!: () => void;
+  const pendingDetail = new Promise<void>((resolve) => {
+    finishDetail = resolve;
+  });
+  const workspace = createContentTemplateWorkspace({
+    confirmDiscard: async () => true,
+    api: {
+      listTemplateResource: async () => [
+        resourceMeta("alpha"),
+        resourceMeta("beta"),
+      ],
+      getTemplateResource: async (_, name) => {
+        if (name === "beta") await pendingDetail;
+        return { name, content: "{}", vars_schema: [variableField(name)] };
+      },
+      inspectJsonTemplate: async () => {
+        await pendingInspection;
+        throw new Error("invalid alpha draft");
+      },
+    },
+  });
+  await workspace.activate("tx-workflow");
+  workspace.setContent("{");
+  context.mock.timers.tick(300);
+  const switching = workspace.selectResource(
+    get(workspace.stateStore).items[1].key,
+  );
+  await Promise.resolve();
+  assert.equal(get(workspace.stateStore).loadingAction, "detail");
+  finishInspection();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(get(workspace.stateStore).errorMessage, "");
+  finishDetail();
+  assert.equal(await switching, true);
+  const state = get(workspace.stateStore);
+  assert.equal(state.selected?.name, "beta");
+  assert.equal(state.errorMessage, "");
+  assert.deepEqual(state.varsSchema, [variableField("beta")]);
+});
+
 test("changing a TextFSM mapping identity removes the previous mapping", async () => {
   const writes: TextfsmMappingApiPayload[] = [];
   const deletes: Array<Omit<TextfsmMappingApiPayload, "template_name">> = [];

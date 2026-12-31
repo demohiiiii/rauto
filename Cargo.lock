@@ -2343,6 +2343,8 @@ checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -4017,6 +4019,7 @@ dependencies = [
  "hex",
  "hmac",
  "hostname",
+ "indexmap",
  "indicatif",
  "ipnet",
  "keyring-core",
@@ -4230,8 +4233,9 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 
 [[package]]
 name = "rneter"
-version = "0.5.3"
-source = "git+https://github.com/demohiiiii/rneter.git?rev=6371d60a093fe25339520ea54c04f6c8d47215e0#6371d60a093fe25339520ea54c04f6c8d47215e0"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6452f5084c566a19a6248377a0e562e4c2c0c7d2edf5ccae3599eca8b4a8207f"
 dependencies = [
  "async-ssh2-tokio",
  "bytes",

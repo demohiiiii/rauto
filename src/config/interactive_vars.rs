@@ -2,27 +2,12 @@ use crate::config::connection_resolver::{ResolvedConnection, named_connection};
 use crate::config::interactive_template::InteractiveTemplate;
 use crate::config::linux_shell::LinuxShellFlavor;
 use crate::config::ssh_security::SshSecurityProfile;
+#[cfg(any(test, feature = "server"))]
+use crate::domain::template::interactive::IMPLICIT_RUNTIME_VAR_NAMES;
 use crate::domain::template::redaction::Redactor;
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
-#[cfg(any(test, feature = "server"))]
-use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
-
-#[cfg(any(test, feature = "server"))]
-const IMPLICIT_RUNTIME_VAR_NAMES: &[&str] = &[
-    "connection_name",
-    "default_mode",
-    "device_profile",
-    "enable_password",
-    "host",
-    "linux_shell_flavor",
-    "name",
-    "password",
-    "port",
-    "ssh_security",
-    "username",
-];
 
 #[derive(Debug, Clone)]
 pub struct ConnectionParamContext {
@@ -295,25 +280,6 @@ pub fn interactive_runtime_var_names(template: &InteractiveTemplate) -> Vec<Stri
 }
 
 #[cfg(any(test, feature = "server"))]
-pub fn inline_runtime_var_names(text: &str) -> Result<Vec<String>> {
-    let references =
-        crate::domain::template::renderer::Renderer::new().undeclared_variables(text)?;
-    let mut names = BTreeSet::new();
-    for reference in references {
-        // Explicit vars fields are user input even when named like connection fields.
-        if let Some(name) = reference.strip_prefix("vars.") {
-            names.insert(name.split('.').next().unwrap_or(name).to_string());
-            continue;
-        }
-        let root = reference.split('.').next().unwrap_or(&reference);
-        if !matches!(root, "connection" | "now") && !IMPLICIT_RUNTIME_VAR_NAMES.contains(&root) {
-            names.insert(root.to_string());
-        }
-    }
-    Ok(names.into_iter().collect())
-}
-
-#[cfg(any(test, feature = "server"))]
 fn runtime_var_names_from_references(references: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut names = references
         .into_iter()
@@ -391,6 +357,15 @@ mod tests {
     use crate::db;
     use serde_json::json;
 
+    #[cfg(feature = "server")]
+    fn inline_runtime_var_names(text: &str) -> Result<Vec<String>> {
+        Ok(crate::domain::template::schema::command_inputs(text)?
+            .into_iter()
+            .map(|input| input.name)
+            .collect())
+    }
+
+    #[cfg(feature = "server")]
     #[test]
     fn derives_runtime_names_from_inline_command_content() {
         assert_eq!(
@@ -406,6 +381,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn discovers_variables_in_filters_and_conditions() {
         assert_eq!(
@@ -417,6 +393,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn command_template_fields_resolve_namespaces_and_omit_runtime_context() {
         assert_eq!(

@@ -3697,14 +3697,153 @@ fn http_block_local_controls_preview_and_rollback_inside_one_transaction() {
 }
 
 #[test]
+fn json_template_inspection_matches_saved_details_and_handles_invalid_drafts() {
+    run_route_test(|context| async move {
+        for kind in ["tx-workflow", "tx-block", "orchestration"] {
+            let base = format!("/api/{kind}-templates");
+            let inspect = format!("{base}/inspect");
+            let content = r#"{"name":"{{ vars.z }}","fail_fast":"{{ vars.a | default(false) }}"}"#;
+            let draft = context
+                .post_json(&inspect, json!({"content":content}))
+                .await;
+            let schema = &draft.assert_ok()["vars_schema"];
+            assert_eq!(
+                schema[0],
+                json!({
+                    "name":"z", "label":"z", "description":null, "type":"string", "required":true,
+                    "allow_empty":false, "placeholder":null, "options":[], "default":null
+                })
+            );
+            assert_eq!(schema[1]["type"], "boolean");
+            assert_eq!(schema[1]["required"], false);
+            assert_eq!(context.get_json(&base).await.assert_ok(), &json!([]));
+            context
+                .post_json(&base, json!({"name":"inspect", "content":content}))
+                .await
+                .assert_ok();
+            let saved = context.get_json(&inspect).await;
+            assert_eq!(saved.assert_ok()["name"], "inspect");
+            assert_eq!(saved.body["vars_schema"], *schema);
+            let empty = r#"{"name":"{{ connection.host }}"}"#;
+            context
+                .post_json(&base, json!({"name":"empty", "content":empty}))
+                .await
+                .assert_ok();
+            assert_eq!(
+                context.get_json(&format!("{base}/empty")).await.assert_ok()["vars_schema"],
+                json!([])
+            );
+            let broken = r#"{"blocks":[{"kind":"loop","iterations":"vars.files |","blocks":[]}]}"#;
+            for invalid in [
+                "{",
+                broken,
+                r#"{"command":"{{ foo | }}"}"#,
+                r#"{"steps":[{"kind":"choice","branches":[{"condition":"vars."}]}]}"#,
+            ] {
+                let result = context
+                    .post_json(&inspect, json!({"content": invalid}))
+                    .await;
+                assert_eq!(result.status, StatusCode::BAD_REQUEST);
+                assert_eq!(result.body["error"]["code"], "invalid_request");
+                if invalid == broken {
+                    assert!(
+                        result.body["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("iterations")
+                    );
+                }
+            }
+            context
+                .post_json(&base, json!({"name":"broken", "content":broken}))
+                .await
+                .assert_ok();
+            let saved = context.get_json(&format!("{base}/broken")).await;
+            assert_eq!(saved.assert_ok()["vars_schema"], json!([]));
+            assert!(
+                saved.body["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("vars.files |")
+            );
+        }
+    });
+}
+
+#[test]
+fn inspected_workflow_inputs_render_in_dry_run_without_a_device() {
+    run_route_test(|context| async move {
+        let child = json!({"name":"read", "fail_fast":true, "rollback_policy":"none", "steps":[{
+            "run":{"kind":"command", "mode":"Enable", "command":"show {{ vars.iterations }}"}
+        }]});
+        let workflow = json!({"name":"report", "fail_fast":true, "blocks":[{
+            "kind":"choice", "name":"{{ diagnostic }}", "condition":"vars.settings.enabled", "then":[{
+                "name":"{{ vars['site.name'] }}", "fail_fast":true, "rollback_policy":"none", "steps":[{
+                    "run":{"kind":"command", "mode":"Enable", "command":"show {{ vars.settings.object }}",
+                        "multiline_mode":"{{ vars.lines }}", "timeout":"{{ vars.commands | length }}"}
+                }]
+            }]
+        }, {
+            "tx_block_template_content":child.to_string(),
+            "tx_block_template_vars":{"kind":"loop","iterations":"{{ vars.object }}"}
+        }]});
+        let draft = context
+            .post_json(
+                "/api/tx-workflow-templates/inspect",
+                json!({"content":workflow.to_string()}),
+            )
+            .await;
+        let schema = draft.assert_ok()["vars_schema"].as_array().unwrap();
+        assert_eq!(schema.len(), 5);
+        for (name, kind) in [
+            ("settings", "json"),
+            ("site.name", "string"),
+            ("lines", "string"),
+            ("commands", "json"),
+            ("object", "string"),
+        ] {
+            assert!(
+                schema
+                    .iter()
+                    .any(|field| field["name"] == name && field["type"] == kind)
+            );
+        }
+        let modes = schema
+            .iter()
+            .find(|field| field["name"] == "lines")
+            .unwrap()["options"]
+            .as_array()
+            .unwrap();
+        assert_eq!(modes.len(), 2);
+        for mode in modes {
+            let result = context.post_json("/api/tx/workflow", json!({
+                "workflow":workflow, "dry_run":true, "workflow_vars":{
+                    "settings":{"enabled":true,"object":"clock"}, "site.name":"east", "lines":mode,
+                    "commands":["clock","inventory"], "object":"inventory"
+                }
+            })).await;
+            let blocks = &result.assert_ok()["workflow"]["blocks"];
+            assert_eq!(blocks[0]["name"], "east");
+            let run = &blocks[0]["steps"][0]["run"];
+            assert_eq!(run["command"], "show clock");
+            assert_eq!(run["multiline_mode"], *mode);
+            assert_eq!(run["timeout"], 2);
+            assert_eq!(blocks[1]["steps"][0]["run"]["command"], "show inventory");
+        }
+    });
+}
+
+#[test]
 fn saved_workflow_supports_both_dry_runs_and_direct_execution() {
     run_route_test(|context| async move {
         let device = context
             .spawn_cisco("saved-workflow", FaultInjection::new())
             .await;
-        let workflow = json!({"name":"report", "fail_fast":true, "blocks":[{
+        let workflow = json!({"name":"report", "fail_fast":"{{ vars.stop }}", "blocks":[{
+            "kind":"loop", "iterations":"vars.objects", "blocks":[{
             "name":"read", "fail_fast":true, "rollback_policy":"none",
-            "steps":[{"run":{"kind":"command","mode":"Enable","command":"show {{ vars.object }}","timeout":10}}]
+            "steps":[{"run":{"kind":"command","mode":"Enable","command":"show {{ item }}","timeout":"{{ vars.seconds }}"}}]
+            }]
         }]});
         context
             .post_json(
@@ -3713,11 +3852,25 @@ fn saved_workflow_supports_both_dry_runs_and_direct_execution() {
             )
             .await
             .assert_ok();
+        let detail = context.get_json("/api/tx-workflow-templates/report").await;
+        let schema = detail.assert_ok()["vars_schema"].as_array().unwrap();
+        assert_eq!(schema.len(), 3);
+        for (name, kind) in [
+            ("stop", "boolean"),
+            ("objects", "json"),
+            ("seconds", "integer"),
+        ] {
+            assert!(
+                schema
+                    .iter()
+                    .any(|field| field["name"] == name && field["type"] == kind)
+            );
+        }
         let mut cursor = 0;
         for (dry_run, preview_commands) in [(true, true), (true, false), (false, false)] {
             let response = context.post_json("/api/tx/workflow", json!({
                 "connection":{"connection_name":device.connection_name}, "workflow_template_name":"report",
-                "workflow_vars":{"object":"clock"}, "dry_run":dry_run, "preview_commands":preview_commands
+                "workflow_vars":{"objects":["clock"],"stop":true,"seconds":10}, "dry_run":dry_run, "preview_commands":preview_commands
             })).await;
             let result = response.assert_ok();
             assert_eq!(

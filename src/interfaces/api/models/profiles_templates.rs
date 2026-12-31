@@ -67,6 +67,13 @@ pub struct TemplateDetail {
 }
 
 #[derive(Debug, Serialize)]
+pub struct JsonTemplateDetail {
+    #[serde(flatten)]
+    pub template: TemplateDetail,
+    pub vars_schema: Vec<InteractiveTemplateVarField>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct InteractiveTemplateMeta {
     pub name: String,
     pub kind: String,
@@ -94,10 +101,7 @@ pub struct InteractiveTemplateVarField {
 
 impl InteractiveTemplateVarField {
     pub fn inferred(name: String, allow_empty: bool) -> Self {
-        let normalized_name = name.to_ascii_lowercase();
-        let secret = ["password", "passwd", "secret", "token"]
-            .iter()
-            .any(|marker| normalized_name.contains(marker));
+        let secret = crate::domain::template::redaction::is_sensitive_key_name(&name);
         Self {
             label: name.clone(),
             name,
@@ -112,6 +116,29 @@ impl InteractiveTemplateVarField {
     }
 }
 
+#[cfg(feature = "server")]
+impl From<crate::domain::template::schema::Input> for InteractiveTemplateVarField {
+    fn from(input: crate::domain::template::schema::Input) -> Self {
+        use crate::variables::Hint;
+        let mut field = Self::inferred(input.name, false);
+        field.required = input.required;
+        if field.kind != "secret" {
+            field.kind = match input.hint {
+                Hint::Text => "string",
+                Hint::MultilineMode => {
+                    field.options = vec!["split_lines".into(), "whole".into()];
+                    "string"
+                }
+                Hint::Condition | Hint::Boolean => "boolean",
+                Hint::Integer => "integer",
+                Hint::Json => "json",
+            }
+            .into();
+        }
+        field
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InspectCommandTemplateRequest {
     pub content: String,
@@ -121,6 +148,9 @@ pub struct InspectCommandTemplateRequest {
 pub struct CommandTemplateInspection {
     pub vars_schema: Vec<InteractiveTemplateVarField>,
 }
+
+pub type InspectJsonTemplateRequest = InspectCommandTemplateRequest;
+pub type JsonTemplateInspection = CommandTemplateInspection;
 
 #[derive(Debug, Serialize)]
 pub struct InteractiveTemplateDetail {

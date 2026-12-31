@@ -1,9 +1,10 @@
 use serde_json::Value;
 
-fn is_sensitive_key_name(key: &str) -> bool {
+pub(crate) fn is_sensitive_key_name(key: &str) -> bool {
     let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
     normalized.contains("password")
         || normalized.contains("passwd")
+        || normalized.contains("passphrase")
         || normalized == "pass"
         || normalized.ends_with("_pass")
         || normalized.contains("secret")

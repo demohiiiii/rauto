@@ -23,12 +23,18 @@ export interface TemplateManagerSection {
   labelKey: string;
 }
 
-export interface TemplateResourceDefinition {
-  apiBase: string;
+export type JsonTemplatePath =
+  | "/api/tx-block-templates"
+  | "/api/tx-workflow-templates"
+  | "/api/orchestration-templates";
+
+export type TemplateResourceDefinition = {
   builtinApiBase?: string;
   contentType: string;
-  format: "jinja" | "json" | "textfsm" | "toml";
-}
+} & (
+  | { apiBase: JsonTemplatePath; format: "json" }
+  | { apiBase: string; format: "jinja" | "textfsm" | "toml" }
+);
 
 export interface TemplateResourceApiMeta {
   content_type: string;
@@ -49,6 +55,7 @@ export interface TemplateResourceMeta extends TemplateResourceApiMeta {
 export interface TemplateResourceDetail {
   content: string;
   name: string;
+  vars_schema?: TemplateVariableField[];
 }
 
 export interface TemplateVariableField {
@@ -196,6 +203,10 @@ export interface TemplateApi {
     content: string,
   ): Promise<InteractiveTemplateDetail>;
   inspectCommandTemplate(content: string): Promise<CommandTemplateInspection>;
+  inspectJsonTemplate(
+    base: JsonTemplatePath,
+    content: string,
+  ): Promise<CommandTemplateInspection>;
   listCustomShowObjects(): Promise<CustomShowObjectApiRow[]>;
   listTemplateResource(base: string): Promise<TemplateResourceApiMeta[]>;
   listTextfsmMappings(profile?: string): Promise<TextfsmMappingApiRow[]>;

@@ -109,8 +109,7 @@ pub(crate) fn read_json_template_body(
     content: Option<String>,
 ) -> Result<String> {
     let body = crate::cli::exec::read_text_body(kind.label(), file, content)?;
-    let value: Value = serde_json::from_str(&body)?;
-    serde_json::to_string_pretty(&value).map_err(Into::into)
+    crate::domain::template::json_template::normalize(&body).map_err(Into::into)
 }
 
 pub(crate) fn read_json_vars(vars_file: Option<&Path>, vars_json: Option<&str>) -> Result<Value> {

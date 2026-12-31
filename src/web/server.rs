@@ -38,15 +38,15 @@ use crate::web::handlers::{
     get_schedule, get_session_history_detail, get_task_run_detail, get_template,
     get_textfsm_template, get_tx_block_template, get_tx_workflow_template, health,
     import_connections, import_credentials, import_device_discovery_results,
-    inspect_command_template, inspect_interactive_template, list_backups, list_bindings,
-    list_blacklist_patterns, list_builtin_interactive_templates, list_config_commands,
-    list_config_volatile_patterns, list_connections, list_custom_show_objects, list_deliveries,
-    list_device_config_history, list_device_config_history_devices, list_device_discovery_runs,
-    list_interactive_templates, list_inventory_groups, list_inventory_labels,
-    list_orchestration_templates, list_profiles, list_schedule_runs, list_schedules,
-    list_session_history, list_session_history_devices, list_show_objects, list_sinks,
-    list_task_runs, list_templates, list_textfsm_mappings, list_textfsm_templates,
-    list_tx_block_templates, list_tx_workflow_templates, preview_schedule,
+    inspect_command_template, inspect_interactive_template, inspect_json_template, list_backups,
+    list_bindings, list_blacklist_patterns, list_builtin_interactive_templates,
+    list_config_commands, list_config_volatile_patterns, list_connections,
+    list_custom_show_objects, list_deliveries, list_device_config_history,
+    list_device_config_history_devices, list_device_discovery_runs, list_interactive_templates,
+    list_inventory_groups, list_inventory_labels, list_orchestration_templates, list_profiles,
+    list_schedule_runs, list_schedules, list_session_history, list_session_history_devices,
+    list_show_objects, list_sinks, list_task_runs, list_templates, list_textfsm_mappings,
+    list_textfsm_templates, list_tx_block_templates, list_tx_workflow_templates, preview_schedule,
     preview_tx_workflow_template, profiles_overview, remove_config_volatile_pattern,
     render_interactive_template, render_template, replay_session, restore_backup, retry_delivery,
     run_schedule_now, status, test_connection, update_credential, update_interactive_template,
@@ -583,6 +583,7 @@ fn local_api_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/tx-block-templates/{name}",
             get(get_tx_block_template)
+                .post(inspect_json_template)
                 .put(update_tx_block_template)
                 .delete(delete_tx_block_template),
         )
@@ -593,6 +594,7 @@ fn local_api_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/tx-workflow-templates/{name}",
             get(get_tx_workflow_template)
+                .post(inspect_json_template)
                 .put(update_tx_workflow_template)
                 .delete(delete_tx_workflow_template),
         )
@@ -607,6 +609,7 @@ fn local_api_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/orchestration-templates/{name}",
             get(get_orchestration_template)
+                .post(inspect_json_template)
                 .put(update_orchestration_template)
                 .delete(delete_orchestration_template),
         )

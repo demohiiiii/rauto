@@ -99,6 +99,12 @@ export function createContentTemplateWorkspace({
     countsStore.update((counts) => ({ ...counts, [kind]: count }));
   }
 
+  function invalidateInspection(): void {
+    inspectionVersion += 1;
+    if (inspectionTimer !== null) clearTimeout(inspectionTimer);
+    inspectionTimer = null;
+  }
+
   async function inspectSelectedContent(
     session: TemplateContentSession,
   ): Promise<void> {
@@ -125,6 +131,7 @@ export function createContentTemplateWorkspace({
     version: number,
   ): Promise<boolean> {
     const session = sessionFor(kind);
+    invalidateInspection();
     session.loadingAction = "detail";
     session.errorMessage = "";
     publish(kind);
@@ -142,7 +149,12 @@ export function createContentTemplateWorkspace({
       };
       session.content = detail.content;
       session.originalContent = session.content;
-      await inspectSelectedContent(session);
+      session.errorMessage = "";
+      if (definition.format === "json") {
+        session.varsSchema = detail.vars_schema ?? [];
+      } else {
+        await inspectSelectedContent(session);
+      }
       session.loadingAction = "";
       publish(kind);
       return true;
@@ -166,6 +178,7 @@ export function createContentTemplateWorkspace({
       publish(kind);
       return true;
     }
+    invalidateInspection();
     const version = ++requestVersion;
     const definition = resourceDefinition(kind);
     session.loadingAction = "list";
@@ -226,6 +239,7 @@ export function createContentTemplateWorkspace({
     ) {
       return false;
     }
+    if (kindValue !== activeKind) invalidateInspection();
     activeKind = kindValue;
     publish(kindValue);
     return load(kindValue);
@@ -246,32 +260,43 @@ export function createContentTemplateWorkspace({
   }
 
   function scheduleContentInspection(session: TemplateContentSession): void {
-    inspectionVersion += 1;
+    invalidateInspection();
     const version = inspectionVersion;
-    if (inspectionTimer) clearTimeout(inspectionTimer);
+    const definition = resourceDefinition(session.kind);
     if (
       session.kind !== TEMPLATE_MANAGER_KIND.command &&
-      session.kind !== TEMPLATE_MANAGER_KIND.interactive
+      session.kind !== TEMPLATE_MANAGER_KIND.interactive &&
+      definition.format !== "json"
     ) {
       session.varsSchema = [];
       publish();
       return;
     }
     const content = session.content;
+    const selected = session.selected;
+    const isCurrent = () =>
+      version === inspectionVersion &&
+      session.selected === selected &&
+      session.content === content;
     inspectionTimer = setTimeout(async () => {
+      inspectionTimer = null;
+      if (!isCurrent()) return;
       try {
         const inspection =
-          session.kind === TEMPLATE_MANAGER_KIND.interactive
-            ? await api.inspectInteractiveTemplate(content)
-            : await api.inspectCommandTemplate(content);
-        if (version !== inspectionVersion || session.content !== content)
-          return;
+          definition.format === "json"
+            ? await api.inspectJsonTemplate(definition.apiBase, content)
+            : session.kind === TEMPLATE_MANAGER_KIND.interactive
+              ? await api.inspectInteractiveTemplate(content)
+              : await api.inspectCommandTemplate(content);
+        if (!isCurrent()) return;
         session.varsSchema = inspection.vars_schema;
         publish(session.kind);
-      } catch {
-        if (version !== inspectionVersion || session.content !== content)
-          return;
+      } catch (error) {
+        if (!isCurrent()) return;
         session.varsSchema = [];
+        if (definition.format === "json") {
+          session.errorMessage = workspaceErrorMessage(error);
+        }
         publish(session.kind);
       }
     }, 300);
@@ -314,6 +339,7 @@ export function createContentTemplateWorkspace({
       return { ok: false, cancelled: true };
     }
     const definition = resourceDefinition(activeKind);
+    invalidateInspection();
     session.selected = {
       key: resourceKey(normalizedName, false),
       name: normalizedName,
@@ -356,6 +382,7 @@ export function createContentTemplateWorkspace({
         "Built-in templates are read-only",
       );
     }
+    invalidateInspection();
     session.loadingAction = create || selected.isDraft ? "create" : "save";
     session.errorMessage = "";
     publish();
@@ -431,6 +458,7 @@ export function createContentTemplateWorkspace({
         "This resource cannot be deleted",
       );
     }
+    invalidateInspection();
     session.loadingAction = "delete";
     session.errorMessage = "";
     publish();
@@ -442,6 +470,7 @@ export function createContentTemplateWorkspace({
       session.selected = null;
       session.content = "";
       session.originalContent = "";
+      session.varsSchema = [];
       session.loadingAction = "";
       publish();
       await load(activeKind, { force: true });
@@ -458,9 +487,7 @@ export function createContentTemplateWorkspace({
     const session = sessionFor();
     if (resourceDefinition(activeKind).format !== "json") return { ok: false };
     try {
-      session.content = JSON.stringify(JSON.parse(session.content), null, 2);
-      session.errorMessage = "";
-      publish();
+      setContent(JSON.stringify(JSON.parse(session.content), null, 2));
       return { ok: true };
     } catch (error) {
       session.errorMessage = workspaceErrorMessage(error);

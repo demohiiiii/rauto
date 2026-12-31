@@ -1507,6 +1507,19 @@ stage 中其它已经成功的目标执行补偿回滚。`rollback_completed_sta
 - `tx workflow templates`：`/api/tx-workflow-templates`
 - `orchestration templates`：`/api/orchestration-templates`
 
+以上三个路径都支持 `GET {路径}/{name}`，返回 `name`、`content` 和 `vars_schema`。
+检查未保存的草稿时，可向 `POST {路径}/inspect` 发送
+`{"content":"{\"fail_fast\":\"{{ vars.stop }}\"}"}`。响应只包含 `vars_schema`，
+其中 `stop` 是必填的 `boolean` 字段。检查沿用模板访问权限，不保存草稿，也不连接设备。
+
+字段按 JSON 源码首次引用的顺序排列，包含循环和条件分支中的裸表达式，
+不包含局部变量、隐式连接字段或被引用模板内部的变量。显式写成 `vars.host` 则保留为用户输入。
+`vars['site.name']` 对应完整键名 `site.name`，`vars.site.name` 则需要传入名为 `site` 的 JSON 对象。
+只有每次引用都带 `default` 的变量才标为选填，子字段有默认值并不代表可以省略父对象。
+类型是表单提示，提交时请使用真实 JSON 值，
+例如循环次数传整数，循环项列表传数组。无需输入时返回 `[]`。
+已保存模板即使存在语法错误也可读取，此时 `vars_schema` 为 `[]`，可通过 `/inspect` 获取 HTTP 400 错误详情。
+
 执行接口新增模板输入（三选一模式：内联 JSON / 已保存模板名 / 模板内容）：
 
 - `POST /api/tx/workflow`：
